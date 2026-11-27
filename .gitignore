@@ -1,0 +1,46 @@
+# API キーなどの環境変数。.env.example は除外しない
+.env
+# 撮影した本の画像、OCR の結果、出力
+books/
+# カメラ検証の出力
+s5_probe_out/
+# 検知用の録画
+recordings/
+# ログファイル
+*.log
+# ログディレクトリ
+logs/
+# モデルの重みを置くディレクトリ
+models/
+# ONNX の重み
+*.onnx
+# PyTorch の重み
+*.pt
+# PyTorch の重み
+*.pth
+# PaddlePaddle の重み
+*.pdparams
+# Safetensors の重み
+*.safetensors
+# メーカーの SDK とドライバー
+vendor/
+# Claude Code の個人設定
+.claude/settings.local.json
+# Python のバイトコードキャッシュ
+__pycache__/
+# Python のバイトコード
+*.pyc
+# Python の仮想環境
+.venv/
+# pytest のキャッシュ
+.pytest_cache/
+# Windows のサムネイルキャッシュ
+Thumbs.db
+# Windows のフォルダ表示設定
+desktop.ini
+# macOS のフォルダメタデータ
+.DS_Store
+# Visual Studio Code の設定
+.vscode/
+# JetBrains IDE の設定
+.idea/

@@ -1,0 +1,11 @@
+#!/bin/sh
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "gitleaks が見つからないためコミットを止めた。インストールしてから再実行する" >&2
+  exit 1
+fi
+gitleaks git --pre-commit --staged --redact --verbose --no-banner
+status=$?
+if [ "$status" -ne 0 ]; then
+  echo "秘密情報の可能性がある内容が見つかったためコミットを止めた。誤検知なら .gitleaksignore に指紋を追加する" >&2
+fi
+exit "$status"
