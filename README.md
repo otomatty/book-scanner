@@ -34,6 +34,21 @@ uv run tools/probe_camera.py
 
 実行前に Windows の「カメラ」アプリなど、カメラを使うアプリを閉じる。
 
+## 正解テキストを作る（OCR の評価用）
+
+撮影した本のページから下書きを作り、画面で添削して正解テキストにします。ファイルは `books/<id>/gt/` に保存され、リポジトリには入りません。
+
+1. 撮影する: `uv run skills/book-scan/scripts/capture.py --book <id>`（撮影画像は `books/<id>/raw/`）
+2. 下書きを作る: `uv run tools/gt_draft.py --book <id>`
+   - 見開きを左右のページに切り出し、NDLOCR-Lite（ローカル）と Claude Haiku でそれぞれ下書きを作ります。
+   - Claude Haiku を使うには、`.env` に `ANTHROPIC_API_KEY` を入れます。ないときはローカルの下書きだけを作ります。
+   - NDLOCR-Lite は初回にモデル（約 157MB）を取得します。
+   - 対象を絞るときは `--pages 1-5,8`、作り直すときは `--force`。
+3. 添削する: `uv run tools/gt_review.py --book <id>`
+   - ブラウザで添削画面が開きます（このパソコンからだけ接続できます）。
+   - ページ画像、2 つの下書きの食い違い、編集欄が並びます。直したら「保存」（Ctrl+S）。
+   - 各ページを「調整用」か「評価用」に分けます（目安は 10 ページずつ）。
+
 ## スキルとして使う
 
 スキルは `skills/book-scan/` に置く予定（準備中）。使うエージェントのスキルフォルダからリンクする。
