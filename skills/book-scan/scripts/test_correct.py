@@ -67,17 +67,16 @@ def test_find_page_regions_with_hands_and_no_gutter_shadow() -> None:
             for x in range(left + row % 3 * 4, right - 12, 18):
                 spread[y : y + height, x : x + 12] = 0
 
-    hand_left, hand_right = 20, 1180
-    spread[270:430, hand_left:155] = (140, 170, 230)
-    spread[290:450, 1045:hand_right] = (140, 170, 230)
+    spread[270:430, :155] = (140, 170, 230)
+    spread[290:450, 1045:] = (140, 170, 230)
     spread[y1:735, 420:780] = (190, 190, 190)
 
     result = correct.find_page_regions(spread)
     assert result["gutter"] is not None
     assert abs(result["gutter"] - gutter) <= 0.03 * (x1 - x0)
     left, top, right, bottom = result["paper"]
-    assert left > (hand_left + x0) / 2
-    assert right < (hand_right + x1) / 2
+    assert left > (0 + x0) / 2
+    assert right < (1200 + x1) / 2
     assert abs(top - y0) <= 24
     assert abs(bottom - y1) <= 24
 
@@ -90,6 +89,14 @@ def test_find_page_regions_with_yellow_page() -> None:
     assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
 
 
+def test_find_page_regions_with_partly_yellowed_page() -> None:
+    spread, (x0, y0, _, y1), gutter = make_spread()
+    spread[y0:y1, x0 : x0 + (gutter - 2 - x0) // 3] = (170, 205, 225)
+    result = correct.find_page_regions(spread)
+    assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
+    assert x0 - 24 <= result["pages"][0]["box"][0] <= x0
+
+
 def test_find_page_regions_with_yellowed_spread() -> None:
     spread, rect, gutter = make_spread()
     spread[spread[:, :, 0] == 255] = (170, 205, 225)
@@ -97,6 +104,12 @@ def test_find_page_regions_with_yellowed_spread() -> None:
     assert all(abs(got - expected) <= 24 for got, expected in zip(result["paper"], rect))
     assert result["gutter"] is not None
     assert abs(result["gutter"] - gutter) <= 0.02 * (rect[2] - rect[0])
+    assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
+
+    # 黄ばんだ紙が画像の左右端に触れていても、紙の上下端を検出できる。
+    x0, y0, x1, y1 = rect
+    result = correct.find_page_regions(spread[:, x0:x1])
+    assert all(abs(got - expected) <= 24 for got, expected in zip(result["paper"], (0, y0, x1 - x0, y1)))
     assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
 
 
@@ -146,7 +159,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 3
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 4
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -232,6 +245,7 @@ if __name__ == "__main__":
     test_find_page_regions()
     test_find_page_regions_with_hands_and_no_gutter_shadow()
     test_find_page_regions_with_yellow_page()
+    test_find_page_regions_with_partly_yellowed_page()
     test_find_page_regions_with_yellowed_spread()
     test_parse_pages_checks_bounds_before_expanding()
     test_main()

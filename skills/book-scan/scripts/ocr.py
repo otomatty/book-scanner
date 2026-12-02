@@ -222,11 +222,12 @@ def run(args: argparse.Namespace) -> int:
             fingerprint = source_fingerprint(path)
             if not args.force and layout_matches(layout_dir / f"{path.stem}.json", fingerprint):
                 current_stat = source_stat(path)
-                if current_stat == initial_stat:
+                current_fingerprint = source_fingerprint(path)
+                if current_stat == initial_stat and current_fingerprint == fingerprint:
                     skipped.append(path.stem)
                     continue
                 initial_stat = current_stat
-                fingerprint = source_fingerprint(path)
+                fingerprint = current_fingerprint
         except OSError as exc:
             failed.append(path.stem)
             notes.append(f"{args.book}/pages/{path.name} の情報を読めませんでした（{safe_message(exc)}）")

@@ -24,7 +24,8 @@ import numpy as np
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 3
+# 画像の端に触れる肌色だけを除外し、紙の一部の黄ばみを残す。
+CROP_VERSION = 4
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 
@@ -69,15 +70,22 @@ def find_page_regions(img: np.ndarray) -> dict:
 def _paper_bounds(small: np.ndarray) -> tuple[int, int, int, int]:
     if small.ndim == 2:
         value = small
-        skin = False
+        skin = None
     else:
         hsv = cv2.cvtColor(small[:, :, :3], cv2.COLOR_BGR2HSV)
         hue, saturation, value = cv2.split(hsv)
         skin = ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
     _, bright = cv2.threshold(value, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
     mask = bright
-    if np.count_nonzero(skin & (bright != 0)) <= MAX_BRIGHT_SKIN_FRACTION * np.count_nonzero(bright):
-        mask = np.where(skin, 0, bright).astype(np.uint8)
+    if skin is not None and (
+        np.count_nonzero(skin & (bright != 0)) <= MAX_BRIGHT_SKIN_FRACTION * np.count_nonzero(bright)
+    ):
+        count, labels = cv2.connectedComponents(skin.astype(np.uint8), connectivity=8)
+        touches_edge = np.zeros(count, dtype=bool)
+        touches_edge[labels[[0, -1], :]] = True
+        touches_edge[labels[:, [0, -1]]] = True
+        touches_edge[0] = False  # 肌色以外の画素は除外しない。
+        mask = np.where(touches_edge[labels], 0, bright).astype(np.uint8)
     opening = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening)
     height, width = mask.shape

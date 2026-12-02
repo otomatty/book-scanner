@@ -18,6 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ocr  # noqa: E402
 
+BLACK_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+)
+WHITE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+)
+
 
 def test_convert_ndlocr() -> None:
     first = {
@@ -87,13 +94,7 @@ def test_partial_ocr_and_source_changes() -> None:
         pages.mkdir(parents=True)
         left = pages / "0001L.png"
         right = pages / "0001R.png"
-        black_png = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
-        )
-        white_png = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
-        )
-        left.write_bytes(black_png)
+        left.write_bytes(BLACK_PNG)
         right.write_bytes(b"image B")
         layout = book / "layout"
         args = ["--book", book.name, "--books-dir", tmp]
@@ -116,7 +117,7 @@ def test_partial_ocr_and_source_changes() -> None:
         left_layout = layout / f"{left.stem}.json"
         old_stat = left.stat()
         old_source = json.loads(left_layout.read_text(encoding="utf-8"))["source"]
-        assert old_source == {"bytes": old_stat.st_size, "sha256": hashlib.sha256(black_png).hexdigest()}
+        assert old_source == {"bytes": old_stat.st_size, "sha256": hashlib.sha256(BLACK_PNG).hexdigest()}
 
         right.unlink()
         with patch.object(ocr.subprocess, "run", side_effect=AssertionError("unexpected OCR")):
@@ -125,14 +126,14 @@ def test_partial_ocr_and_source_changes() -> None:
             os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 2_000_000_000))
             assert run_ocr(args)["skipped"] == [left.stem]
 
-        left.write_bytes(white_png)
+        left.write_bytes(WHITE_PNG)
         os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
         new_stat = left.stat()
         assert (new_stat.st_size, new_stat.st_mtime_ns) == (old_stat.st_size, old_stat.st_mtime_ns)
 
         def succeed(command: list[str], **kwargs) -> CompletedProcess:
             source = Path(command[command.index("--sourcedir") + 1])
-            assert (source / left.name).read_bytes() == white_png
+            assert (source / left.name).read_bytes() == WHITE_PNG
             write_result(Path(command[command.index("--output") + 1]), left.stem)
             return CompletedProcess(command, 0)
 
@@ -141,7 +142,7 @@ def test_partial_ocr_and_source_changes() -> None:
         assert summary["pages"] == [left.stem]
         assert summary["skipped"] == summary["failed"] == []
         new_source = json.loads(left_layout.read_text(encoding="utf-8"))["source"]
-        assert new_source == {"bytes": old_source["bytes"], "sha256": hashlib.sha256(white_png).hexdigest()}
+        assert new_source == {"bytes": old_source["bytes"], "sha256": hashlib.sha256(WHITE_PNG).hexdigest()}
 
 
 def test_rebuild_rejects_layout_so_ocr_reprocesses_it() -> None:
@@ -245,10 +246,48 @@ def test_source_changes_during_skip_check() -> None:
         assert layout_matches(layout, ocr.source_fingerprint(page))
 
 
+def test_content_changes_during_skip_check_with_same_stat() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        page = book / "pages" / "0001.png"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(BLACK_PNG)
+        old_stat = page.stat()
+        fingerprint = ocr.source_fingerprint
+        old_source = fingerprint(page)
+        layout = book / "layout" / "0001.json"
+        layout.parent.mkdir()
+        layout.write_text(json.dumps({"source": old_source, "lines": []}), encoding="utf-8")
+
+        def replace_after_first_hash(path: Path) -> dict[str, int | str]:
+            source = fingerprint(path)
+            if path == page and source == old_source:
+                page.write_bytes(WHITE_PNG)
+                os.utime(page, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+                assert ocr.source_stat(page) == (old_stat.st_size, old_stat.st_mtime_ns)
+            return source
+
+        def succeed(command: list[str], **kwargs) -> CompletedProcess:
+            source_dir = Path(command[command.index("--sourcedir") + 1])
+            assert (source_dir / page.name).read_bytes() == WHITE_PNG
+            write_result(Path(command[command.index("--output") + 1]), page.stem)
+            return CompletedProcess(command, 0)
+
+        with (
+            patch.object(ocr, "source_fingerprint", side_effect=replace_after_first_hash),
+            patch.object(ocr.subprocess, "run", side_effect=succeed),
+        ):
+            summary = run_ocr(["--book", book.name, "--books-dir", tmp])
+        assert summary["pages"] == [page.stem]
+        assert summary["skipped"] == summary["failed"] == []
+        assert ocr.layout_matches(layout, fingerprint(page))
+
+
 if __name__ == "__main__":
     test_convert_ndlocr()
     test_partial_ocr_and_source_changes()
     test_rebuild_rejects_layout_so_ocr_reprocesses_it()
     test_copy_with_different_content_fails_only_that_page()
     test_source_changes_during_skip_check()
+    test_content_changes_during_skip_check_with_same_stat()
     print("OK")
