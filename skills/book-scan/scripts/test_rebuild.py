@@ -218,6 +218,10 @@ def test_render_fallback() -> None:
     assert "katex" not in html
 
 
+def _page_source(png: bytes) -> dict:
+    return {"bytes": len(png), "sha256": hashlib.sha256(png).hexdigest()}
+
+
 def _make_book(tmp: str) -> Path:
     book = Path(tmp) / "テスト" / "book-1"
     (book / "pages").mkdir(parents=True)
@@ -225,11 +229,12 @@ def _make_book(tmp: str) -> Path:
     image = np.arange(234 * 117 * 3, dtype=np.uint8).reshape(234, 117, 3)
     ok, png = cv2.imencode(".png", image)
     assert ok
-    (book / "pages" / "0001L.png").write_bytes(png.tobytes())
+    png_bytes = png.tobytes()
+    (book / "pages" / "0001L.png").write_bytes(png_bytes)
     layout = {
         "page": "0001L", "image": "pages/0001L.png", "width": 117, "height": 234,
         "engine": "ndlocr-lite", "lines": [line(0, "テスト")], "text": "テスト",
-        "source": {"mtime_ns": 123},
+        "source": _page_source(png_bytes),
     }
     (book / "layout" / "0001L.json").write_text(json.dumps(layout), encoding="utf-8")
     return book
@@ -388,6 +393,40 @@ def test_backfill_existing_haiku_page() -> None:
         assert not (html_dir / "0002.fallback.html").exists()
 
 
+def test_rejects_unverified_layout_source() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        layout_path = book / "layout" / "0001L.json"
+        layout = json.loads(layout_path.read_text(encoding="utf-8"))
+        valid = layout.pop("source")
+        html_path = book / "html" / "0001L.html"
+        fallback_path = html_path.with_suffix(".fallback.html")
+        reason = "layout が今のページ画像のものではありません。ocr.py をやり直してください"
+        bad_sources = (
+            {},
+            {"source": "legacy"},
+            {"source": {"mtime_ns": 123}},
+            {"source": {**valid, "bytes": float(valid["bytes"])}},
+            {"source": {**valid, "bytes": valid["bytes"] + 1}},
+            {"source": {**valid, "sha256": "0" * 64}},
+        )
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            for bad_source in bad_sources:
+                layout_path.write_text(json.dumps({**layout, **bad_source}), encoding="utf-8")
+                summary = _run(book, "--no-haiku", expected_status=1)
+                assert summary["failed"] == [{"page": "0001L", "reason": reason}]
+                assert not html_path.exists()
+                assert not fallback_path.exists()
+
+            haiku = '<meta name="rebuild" content="haiku">'
+            html_path.write_text(haiku, encoding="utf-8")
+            summary = _run(book)
+            assert summary["failed"] == summary["fallback_written"] == []
+            assert any(reason in note for note in summary["notes"])
+            assert html_path.read_text(encoding="utf-8") == haiku
+            assert not fallback_path.exists()
+
+
 def test_missing_key() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
@@ -502,11 +541,15 @@ def test_reuse_rejects_changed_inputs() -> None:
             patch.object(rebuild.os, "environ", {}),
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
-            page_path.write_bytes(changed_png.tobytes())
-            changed_page = _run(book, "--force", "--reuse")
-            page_path.write_bytes(original_png)
+            changed_bytes = changed_png.tobytes()
+            page_path.write_bytes(changed_bytes)
             layout_path = book / "layout" / "0001L.json"
             layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"] = _page_source(changed_bytes)
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_page = _run(book, "--force", "--reuse")
+            page_path.write_bytes(original_png)
+            layout["source"] = _page_source(original_png)
             layout["lines"][0]["text"] = "変更後の OCR"
             layout_path.write_text(json.dumps(layout), encoding="utf-8")
             changed_layout = _run(book, "--force", "--reuse")
@@ -533,6 +576,7 @@ if __name__ == "__main__":
     test_haiku_response()
     test_no_haiku_cli()
     test_backfill_existing_haiku_page()
+    test_rejects_unverified_layout_source()
     test_missing_key()
     test_reuse_without_key()
     test_reuse_rejects_missing_or_invalid_meta()

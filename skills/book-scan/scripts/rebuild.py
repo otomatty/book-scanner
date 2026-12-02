@@ -633,10 +633,17 @@ def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray, str]:
                 or type(line.get("confidence")) not in (float, int)):
             raise ValueError("layout に不正な OCR 行があります")
     data = np.fromfile(book / "pages" / f"{page_id}.png", dtype=np.uint8)
+    page_sha256 = hashlib.sha256(data).hexdigest()
+    source = layout.get("source")
+    if (not isinstance(source, dict)
+            or type(source.get("bytes")) is not int
+            or source["bytes"] != data.nbytes
+            or source.get("sha256") != page_sha256):
+        raise ValueError("layout が今のページ画像のものではありません。ocr.py をやり直してください")
     image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if image is None:
         raise ValueError("ページ画像を読めませんでした")
-    return layout, image, hashlib.sha256(data).hexdigest()
+    return layout, image, page_sha256
 
 
 def _layout_sha256(lines: list[dict]) -> str:
