@@ -60,8 +60,12 @@ def overflow_action(overflowed: bool, fallback_exists: bool) -> Literal["print",
     return "fallback" if fallback_exists else "clipped"
 
 
+def can_write_pdf(clipped: list[str]) -> bool:
+    return not clipped
+
+
 def exit_code(missing: list[str], clipped: list[str]) -> int:
-    return 1 if missing or clipped else 0
+    return 1 if missing or not can_write_pdf(clipped) else 0
 
 
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
@@ -83,7 +87,7 @@ def resolve_books_dir(arg: str | None) -> Path:
 
 def emit_error(
     message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
-    missing: list[str] | None = None, overflow: list[str] | None = None,
+    missing: list[str] | None = None, overflow: list[str] | None = None, clipped: list[str] | None = None,
 ) -> int:
     summary = {"error": message}
     if notes is not None:
@@ -94,6 +98,8 @@ def emit_error(
         summary["missing"] = missing
     if overflow is not None:
         summary["overflow"] = overflow
+    if clipped is not None:
+        summary["clipped"] = clipped
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1
 
@@ -156,7 +162,7 @@ def run(args: argparse.Namespace) -> int:
                 try:
                     page.wait_for_function("window.__pageReady === true", timeout=15_000)
                 except PlaywrightTimeoutError:
-                    notes.append(f"{args.book}/html/{path.name} の準備を 15 秒待ち、そのまま印刷しました")
+                    notes.append(f"{args.book}/html/{path.name} の準備が 15 秒以内に完了しませんでした")
 
             for page_id in page_ids:
                 path = html_files[page_id]
@@ -172,7 +178,9 @@ def run(args: argparse.Namespace) -> int:
                     open_page(path)
                 elif action == "clipped":
                     clipped.append(page_id)
-                    notes.append(f"{page_id}: 縮小しても収まらず、一部が切れている可能性があります")
+                    notes.append(f"{page_id}: 縮小しても収まらず、差し替え用の画像ページがありません")
+                if not can_write_pdf(clipped):
+                    continue
                 relative = f"{args.book}/html/{path.name}"
                 size = read_page_size_mm(path.read_text(encoding="utf-8-sig"))
                 if size is None:
@@ -198,6 +206,14 @@ def run(args: argparse.Namespace) -> int:
                 writer.add_page(printed[0])
         finally:
             browser.close()
+
+    if not can_write_pdf(clipped):
+        numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in clipped))
+        return emit_error(
+            "差し替え用の画像ページがないため PDF を書き出せません。"
+            f"rebuild.py --book {args.book} --pages {numbers} --force で作り直してください。",
+            notes, skipped=skipped, missing=missing, overflow=overflow, clipped=clipped,
+        )
 
     output = book / "pdf" / args.output
     output.parent.mkdir(exist_ok=True)

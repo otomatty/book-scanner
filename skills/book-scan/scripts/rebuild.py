@@ -21,6 +21,7 @@ import tempfile
 import time
 from datetime import datetime
 from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
 
@@ -693,6 +694,34 @@ def _read_saved_response(
     return data, float(meta["scale"]), ""
 
 
+class RebuildModeParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.haiku = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "meta":
+            meta = dict(attrs)
+            if meta.get("name") == "rebuild" and meta.get("content") == "haiku":
+                self.haiku = True
+
+
+def _write_missing_fallback(book: Path, html_path: Path) -> bool:
+    fallback_path = html_path.with_suffix(".fallback.html")
+    if fallback_path.is_file():
+        return False
+    parser = RebuildModeParser()
+    parser.feed(html_path.read_text(encoding="utf-8-sig"))
+    parser.close()
+    if not parser.haiku:
+        return False
+    page_id = html_path.stem
+    layout, image, _ = _read_page(book, page_id)
+    height, width = image.shape[:2]
+    _write_text(fallback_path, render_fallback(page_id, layout, width, height))
+    return True
+
+
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     book = resolve_books_dir(args.books_dir) / args.book
@@ -707,10 +736,16 @@ def run(args: argparse.Namespace) -> int:
     notes: list[str] = []
     pages = _page_ids(pages_dir, numbers, notes)
     html_dir = book / "html"
-    skipped, pending = [], []
+    skipped, pending, fallback_written = [], [], []
     for page in pages:
-        if not args.force and (html_dir / f"{page}.html").is_file():
+        html_path = html_dir / f"{page}.html"
+        if not args.force and html_path.is_file():
             skipped.append(page)
+            try:
+                if _write_missing_fallback(book, html_path):
+                    fallback_written.append(page)
+            except (ValueError, OSError, cv2.error) as exc:
+                notes.append(f"{page}: 差し替え用の画像ページを書けませんでした（{safe_message(exc)}）")
         else:
             pending.append(page)
     client = None
@@ -781,6 +816,7 @@ def run(args: argparse.Namespace) -> int:
         "rebuilt": rebuilt,
         "reused": reused,
         "fallback": fallback,
+        "fallback_written": fallback_written,
         "skipped": skipped,
         "failed": failed,
         "figures": figures,

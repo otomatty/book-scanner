@@ -354,6 +354,40 @@ def test_no_haiku_cli() -> None:
         assert "テスト</span>" in html
 
 
+def test_backfill_existing_haiku_page() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        haiku = '<meta name="rebuild" content="haiku">'
+        haiku_path = html_dir / "0001L.html"
+        haiku_path.write_text(haiku, encoding="utf-8")
+        (html_dir / "0001R.html").write_text('<meta name="rebuild" content="fallback">', encoding="utf-8")
+        (html_dir / "0002.html").write_text(haiku, encoding="utf-8")
+        image = (book / "pages" / "0001L.png").read_bytes()
+        for page_id in ("0001R", "0002"):
+            (book / "pages" / f"{page_id}.png").write_bytes(image)
+
+        with (
+            patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book)
+            repeated = _run(book)
+        assert summary["skipped"] == ["0001L", "0001R", "0002"]
+        assert summary["fallback_written"] == ["0001L"]
+        assert summary["failed"] == []
+        assert any(note.startswith("0002:") and "layout がありません" in note for note in summary["notes"])
+        assert repeated["fallback_written"] == []
+        assert haiku_path.read_text(encoding="utf-8") == haiku
+        layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+        assert (html_dir / "0001L.fallback.html").read_text(encoding="utf-8") == rebuild.render_fallback(
+            "0001L", layout, 117, 234,
+        )
+        assert not (html_dir / "0001R.fallback.html").exists()
+        assert not (html_dir / "0002.fallback.html").exists()
+
+
 def test_missing_key() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
@@ -498,6 +532,7 @@ if __name__ == "__main__":
     test_render_fallback()
     test_haiku_response()
     test_no_haiku_cli()
+    test_backfill_existing_haiku_page()
     test_missing_key()
     test_reuse_without_key()
     test_reuse_rejects_missing_or_invalid_meta()

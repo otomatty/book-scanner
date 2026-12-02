@@ -6,8 +6,10 @@ import io
 import json
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -42,7 +44,53 @@ def test_overflow_and_exit_code() -> None:
     ):
         action = export.overflow_action(overflowed, fallback_exists)
         assert action == expected_action
-        assert export.exit_code([], ["0001R"] if action == "clipped" else []) == expected_code
+        clipped = ["0001R"] if action == "clipped" else []
+        assert export.can_write_pdf(clipped) == (expected_code == 0)
+        assert export.exit_code([], clipped) == expected_code
+
+
+def test_clipped_pages_preserve_existing_pdf() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        html, pages, pdf = (book / name for name in ("html", "pages", "pdf"))
+        for directory in (html, pages, pdf):
+            directory.mkdir(parents=True, exist_ok=True)
+        for page_id in ("0001L", "0002", "0003R", "0004"):
+            (pages / f"{page_id}.png").touch()
+        for filename in ("0001L.html", "0002.html", "0002.fallback.html", "0003R.html"):
+            (html / filename).touch()
+        original = pdf / "book.pdf"
+        original.write_bytes(b"original PDF")
+
+        page = Mock()
+        page.evaluate.side_effect = [True, True, True]
+        browser = Mock()
+        browser.new_page.return_value = page
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+        writer = Mock()
+        modules = {
+            "playwright.sync_api": SimpleNamespace(
+                Error=RuntimeError, TimeoutError=TimeoutError,
+                sync_playwright=Mock(return_value=nullcontext(playwright)),
+            ),
+            "pypdf": SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock(return_value=writer)),
+        }
+        output = io.StringIO()
+        with patch.dict(sys.modules, modules), redirect_stdout(output):
+            assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+        assert page.goto.call_args_list == [call((html / name).resolve().as_uri()) for name in (
+            "0001L.html", "0002.html", "0002.fallback.html", "0003R.html",
+        )]
+        page.pdf.assert_not_called()
+        writer.write.assert_not_called()
+        assert original.read_bytes() == b"original PDF"
+        assert list(pdf.iterdir()) == [original]
+        summary = json.loads(output.getvalue())
+        assert summary["clipped"] == ["0001L", "0003R"]
+        assert summary["overflow"] == ["0001L", "0002", "0003R"]
+        assert summary["missing"] == ["0004"]
+        assert "rebuild.py --book sample --pages 0001,0003 --force" in summary["error"]
+        assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["notes"])
 
 
 def test_export_reports_missing_when_no_html() -> None:
@@ -82,6 +130,7 @@ if __name__ == "__main__":
     test_page_sort_key()
     test_select_pages()
     test_overflow_and_exit_code()
+    test_clipped_pages_preserve_existing_pdf()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()
     print("OK")
