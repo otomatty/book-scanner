@@ -153,7 +153,7 @@ def _make_book(tmp: str) -> Path:
     book = Path(tmp) / "テスト" / "book-1"
     (book / "pages").mkdir(parents=True)
     (book / "layout").mkdir()
-    image = np.full((234, 117, 3), 255, dtype=np.uint8)
+    image = np.arange(234 * 117 * 3, dtype=np.uint8).reshape(234, 117, 3)
     ok, png = cv2.imencode(".png", image)
     assert ok
     (book / "pages" / "0001L.png").write_bytes(png.tobytes())
@@ -218,6 +218,12 @@ def test_haiku_response() -> None:
             assert summary["rebuilt"] == ["0001L"]
             assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
+            meta_path = raw_path.with_suffix(".meta.json")
+            assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+                "sent_width": 117, "sent_height": 234, "scale": 1.0,
+                "page_width": 117, "page_height": 234,
+                "model": "claude-haiku-5-5", "effort": "medium",
+            }
             for content, reason in [("{", "JSON"), ('{"blocks":[{}]}', "スキーマ")]:
                 response.content = [{"type": "text", "text": content}]
                 summary = _run(book, "--force")
@@ -264,6 +270,16 @@ def test_missing_key() -> None:
         assert any("API キーがない" in note for note in summary["notes"])
 
 
+def _write_saved_meta(path: Path, **overrides) -> None:
+    meta = {
+        "sent_width": 58, "sent_height": 117, "scale": 0.5,
+        "page_width": 117, "page_height": 234,
+        "model": "claude-haiku-5-5", "effort": "medium",
+        **overrides,
+    }
+    path.write_text(json.dumps(meta), encoding="utf-8")
+
+
 def test_reuse_without_key() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
@@ -276,13 +292,14 @@ def test_reuse_without_key() -> None:
             block("list_item", "l0"),
         ]}
         saved.write_text(json.dumps(data), encoding="utf-8")
+        _write_saved_meta(saved.with_suffix(".meta.json"))
         with (
             patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
             patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
             patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
         ):
-            summary = _run(book, "--force", "--reuse", "--max-edge", "117")
+            summary = _run(book, "--force", "--reuse", "--max-edge", "234")
         assert summary["rebuilt"] == summary["reused"] == ["0001L"]
         assert summary["fallback"] == summary["failed"] == []
         assert summary["input_tokens"] == summary["output_tokens"] == 0
@@ -296,7 +313,36 @@ def test_reuse_without_key() -> None:
             np.fromfile(book / "figures" / "0001L-fig1.png", dtype=np.uint8),
             cv2.IMREAD_COLOR,
         )
-        assert crop.shape == (70, 60, 3)
+        source = cv2.imdecode(np.fromfile(book / "pages" / "0001L.png", np.uint8), cv2.IMREAD_COLOR)
+        assert np.array_equal(crop, source[10:80, 10:70])
+
+
+def test_reuse_rejects_missing_or_invalid_meta() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        (html_dir / "0001L.haiku.json").write_text('{"blocks": []}', encoding="utf-8")
+        meta_path = html_dir / "0001L.haiku.meta.json"
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            missing = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, page_height=236)
+            mismatched = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, scale=0)
+            invalid = _run(book, "--force", "--reuse")
+        for summary, note in (
+            (missing, "メタデータがありません"),
+            (mismatched, "ページ画像の寸法が一致しません"),
+            (invalid, "メタデータが壊れています"),
+        ):
+            assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+            assert any(note in message for message in summary["notes"])
+        assert '<meta name="rebuild" content="fallback">' in (html_dir / "0001L.html").read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
@@ -310,4 +356,5 @@ if __name__ == "__main__":
     test_no_haiku_cli()
     test_missing_key()
     test_reuse_without_key()
+    test_reuse_rejects_missing_or_invalid_meta()
     print("OK")

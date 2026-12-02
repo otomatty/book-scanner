@@ -16,6 +16,12 @@ def test_page_sort_key() -> None:
     ]
 
 
+def test_select_pages() -> None:
+    selected, skipped = export.select_pages(["0001R", "0001L", "0001"], {"0001"})
+    assert selected == ["0001"]
+    assert skipped == ["0001L", "0001R"]
+
+
 def test_read_page_size_mm() -> None:
     assert export.read_page_size_mm(
         '<head><meta name="page-size-mm" content="148.0 210.0"></head>'
@@ -28,5 +34,6 @@ def test_read_page_size_mm() -> None:
 
 if __name__ == "__main__":
     test_page_sort_key()
+    test_select_pages()
     test_read_page_size_mm()
     print("OK")

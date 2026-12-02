@@ -266,6 +266,7 @@ def ocr_prompt(lines: list[dict], width: int, height: int, scale: float) -> str:
 
 def request_haiku(
     client, jpeg: bytes, prompt: str, book: Path, page_id: str, model: str, effort: str,
+    image_meta: dict,
 ) -> tuple[dict | None, str, int, int]:
     started = time.perf_counter()
     try:
@@ -311,7 +312,13 @@ def request_haiku(
         }, ensure_ascii=False) + "\n")
     content = _response_text(response)
     if content:
-        (book / "html" / f"{page_id}.haiku.json").write_bytes(content.encode("utf-8"))
+        html_dir = book / "html"
+        meta_path = html_dir / f"{page_id}.haiku.meta.json"
+        meta = json.dumps({**image_meta, "model": model, "effort": effort})
+        # Publish metadata last so an interrupted write cannot leave old coordinates in use.
+        meta_path.unlink(missing_ok=True)
+        _write_text(html_dir / f"{page_id}.haiku.json", content)
+        _write_text(meta_path, meta)
     if stop_reason in ("refusal", "max_tokens"):
         return None, stop_reason, in_tok, out_tok
     try:
@@ -539,7 +546,7 @@ def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray]:
     return layout, image
 
 
-def _write_html(path: Path, content: str) -> None:
+def _write_text(path: Path, content: str) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
         temp_path = Path(handle.name)
     try:
@@ -549,12 +556,37 @@ def _write_html(path: Path, content: str) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _read_saved_response(path: Path) -> dict | None:
+def _read_saved_response(
+    html_dir: Path, page_id: str, width: int, height: int,
+) -> tuple[dict | None, float, str]:
+    meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    invalid_meta = "保存済み Haiku 応答のメタデータが壊れています"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None, 1.0, "保存済み Haiku 応答のメタデータがありません"
+    except (OSError, ValueError):
+        return None, 1.0, invalid_meta
+    if (
+        not isinstance(meta, dict)
+        or any(type(meta.get(key)) is not int or meta[key] <= 0
+               for key in ("sent_width", "sent_height", "page_width", "page_height"))
+        or any(not isinstance(meta.get(key), str) for key in ("model", "effort"))
+        or type(meta.get("scale")) not in (int, float)
+        or not 0 < meta["scale"] < math.inf
+    ):
+        return None, 1.0, invalid_meta
+    if (meta["page_width"], meta["page_height"]) != (width, height):
+        return None, 1.0, "保存時と現在のページ画像の寸法が一致しません"
+
+    path = html_dir / f"{page_id}.haiku.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return None
-    return data if valid_blocks(data) else None
+        return None, 1.0, "保存済み Haiku 応答を読めませんでした"
+    if not valid_blocks(data):
+        return None, 1.0, "保存済み Haiku 応答がスキーマに合いませんでした"
+    return data, float(meta["scale"]), ""
 
 
 def run(args: argparse.Namespace) -> int:
@@ -589,10 +621,12 @@ def run(args: argparse.Namespace) -> int:
         try:
             layout, image = _read_page(book, page_id)
             height, width = image.shape[:2]
-            scale = _image_scale(width, height, args.max_edge)
+            scale = 1.0
             data = None
             if args.reuse and not args.no_haiku:
-                data = _read_saved_response(html_dir / f"{page_id}.haiku.json")
+                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height)
+                if cache_note:
+                    notes.append(f"{page_id}: {cache_note}")
             used_saved = data is not None
             if not used_saved and not client_checked:
                 load_dotenv()
@@ -608,6 +642,10 @@ def run(args: argparse.Namespace) -> int:
                 prompt = ocr_prompt(layout["lines"], sent_width, sent_height, scale)
                 data, fallback_reason, in_tok, out_tok = request_haiku(
                     client, jpeg, prompt, book, page_id, args.model, args.effort,
+                    {
+                        "sent_width": sent_width, "sent_height": sent_height, "scale": scale,
+                        "page_width": width, "page_height": height,
+                    },
                 )
                 input_tokens += in_tok
                 output_tokens += out_tok
@@ -616,7 +654,7 @@ def run(args: argparse.Namespace) -> int:
             else:
                 crops = save_figures(page_id, data["blocks"], image, scale, book / "figures", notes)
                 html = render_haiku(page_id, layout, data, width, height, crops, notes, scale=scale)
-            _write_html(html_dir / f"{page_id}.html", html)
+            _write_text(html_dir / f"{page_id}.html", html)
         except (ValueError, OSError, cv2.error) as exc:
             failed.append({"page": page_id, "reason": safe_message(exc)})
             continue

@@ -44,6 +44,13 @@ def page_sort_key(page_id: str) -> tuple[int, str]:
     return int(page_id[:4]), page_id[4:]
 
 
+def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], list[str]]:
+    selected, skipped = [], []
+    for page_id in sorted(html_ids, key=page_sort_key):
+        (selected if page_id in page_ids else skipped).append(page_id)
+    return selected, skipped
+
+
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
     parser = PageSizeParser()
     parser.feed(html_text)
@@ -61,10 +68,14 @@ def resolve_books_dir(arg: str | None) -> Path:
     return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
 
 
-def emit_error(message: str, notes: list[str] | None = None) -> int:
+def emit_error(
+    message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
+) -> int:
     summary = {"error": message}
     if notes is not None:
         summary["notes"] = notes
+    if skipped:
+        summary["skipped"] = skipped
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1
 
@@ -88,31 +99,36 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     book = resolve_books_dir(args.books_dir) / args.book
-    html_files = sorted(
-        (
-            path for path in (book / "html").glob("*.html")
-            if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
-        ),
-        key=lambda path: page_sort_key(path.stem),
-    )
+    html_files = {
+        path.stem: path for path in (book / "html").glob("*.html")
+        if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
+    }
     if not html_files:
         return emit_error(f"{args.book}/html にページ HTML がありません")
+
+    pages_dir = book / "pages"
+    page_ids, skipped = select_pages(
+        list(html_files), {page_id for page_id in html_files if (pages_dir / f"{page_id}.png").is_file()},
+    )
+    notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
+    if not page_ids:
+        return emit_error(f"{args.book}/html に書き出すページ HTML がありません", notes, skipped=skipped)
 
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
     from pypdf import PdfReader, PdfWriter
 
-    notes: list[str] = []
     writer = PdfWriter()
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
         except (PlaywrightError, OSError):
-            return emit_error(INSTALL_NOTE, [INSTALL_NOTE])
+            return emit_error(INSTALL_NOTE, [*notes, INSTALL_NOTE], skipped=skipped)
         try:
             page = browser.new_page()
-            for path in html_files:
+            for page_id in page_ids:
+                path = html_files[page_id]
                 relative = f"{args.book}/html/{path.name}"
                 size = read_page_size_mm(path.read_text(encoding="utf-8-sig"))
                 if size is None:
@@ -134,7 +150,7 @@ def run(args: argparse.Namespace) -> int:
                 printed = PdfReader(io.BytesIO(pdf)).pages
                 count = len(printed)
                 if count == 0:
-                    return emit_error(f"{relative} を印刷しましたがページがありません", notes)
+                    return emit_error(f"{relative} を印刷しましたがページがありません", notes, skipped=skipped)
                 if count > 1:
                     notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
                 writer.add_page(printed[0])
@@ -143,7 +159,6 @@ def run(args: argparse.Namespace) -> int:
 
     output = book / "pdf" / args.output
     output.parent.mkdir(exist_ok=True)
-    page_ids = [path.stem for path in html_files]
     text_chars = {}
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         staged = Path(tmp) / output.name
@@ -158,7 +173,7 @@ def run(args: argparse.Namespace) -> int:
         staged.replace(output)
     summary = {
         "pages": page_ids,
-        "skipped": [],
+        "skipped": skipped,
         "failed": [],
         "pdf": output.relative_to(book).as_posix(),
         "pdf_bytes": pdf_bytes,
