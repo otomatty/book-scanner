@@ -23,7 +23,18 @@ from typing import Literal
 
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
-PAGE_OVERFLOW_JS = 'document.body.dataset.overflow === "1"'
+PAGE_OVERFLOW_JS = """\
+() => {
+  if (document.querySelector('meta[name="rebuild"][content="fallback"]')) return false;
+  if (document.body.dataset.overflow === "1") return true;
+  const page = document.querySelector(".page");
+  if (!page) return false;
+  const overflowsWidth = element => element.scrollWidth > element.clientWidth + 1;
+  return page.scrollHeight > page.clientHeight + 1 ||
+    overflowsWidth(page) ||
+    Array.from(page.querySelectorAll("pre, table")).some(overflowsWidth);
+}
+"""
 INSTALL_NOTE = (
     "Chromium を起動できませんでした。"
     "uv run --with playwright python -m playwright install chromium を実行してください"

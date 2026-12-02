@@ -6,7 +6,7 @@ import io
 import json
 import sys
 import tempfile
-from contextlib import nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -47,6 +47,53 @@ def test_overflow_and_exit_code() -> None:
         clipped = ["0001R"] if action == "clipped" else []
         assert export.can_write_pdf(clipped) == (expected_code == 0)
         assert export.exit_code([], clipped) == expected_code
+
+
+def test_page_overflow_in_chromium() -> None:
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError:
+        print("SKIP: Playwright がないため Chromium のはみ出しテストを実行できません")
+        return
+
+    tall = '<div style="height:200px"></div>'
+    fallback_meta = '<meta name="rebuild" content="fallback">'
+    wide_pre = '<pre style="width:30px;overflow:hidden">' + "x" * 60 + "</pre>"
+    wide_table = (
+        '<table style="display:block;width:30px;overflow:hidden">'
+        '<tr><td style="min-width:200px">文字</td></tr></table>'
+    )
+    cases = [
+        ("高さ超過", "", "", tall, True),
+        ("幅超過", "", "", '<div style="width:200px"></div>', True),
+        ("pre の幅超過", "", "", wide_pre, True),
+        ("table の幅超過", "", "", wide_table, True),
+        ("範囲内", "", "", '<div style="height:50px">本文</div>', False),
+        ("1px の超過", "", "", '<div style="height:101px"></div>', False),
+        ("画像ページ", fallback_meta, "", tall, False),
+        ("印がある画像ページ", fallback_meta, 'data-overflow="1"', "", False),
+        (".page がない場合", "", "", None, False),
+        (".page がなく印がある場合", "", 'data-overflow="1"', None, True),
+    ]
+    with ExitStack() as stack:
+        try:
+            playwright = stack.enter_context(sync_playwright())
+            browser = playwright.chromium.launch(headless=True)
+        except (PlaywrightError, OSError):
+            print("SKIP: Chromium を起動できないため、はみ出しテストを実行できません")
+            return
+        stack.callback(browser.close)
+        page = browser.new_page()
+        for label, meta, body_attrs, content, expected in cases:
+            wrapper = "" if content is None else (
+                f'<div class="page" style="height:100px;width:100px;overflow:hidden">{content}</div>'
+            )
+            page.set_content(
+                f'<!doctype html><head>{meta}</head><body {body_attrs}>{wrapper}'
+                '<script>window.__pageReady = true;</script></body>'
+            )
+            page.wait_for_function("window.__pageReady === true")
+            assert page.evaluate(export.PAGE_OVERFLOW_JS) is expected, label
 
 
 def test_clipped_pages_preserve_existing_pdf() -> None:
@@ -130,6 +177,7 @@ if __name__ == "__main__":
     test_page_sort_key()
     test_select_pages()
     test_overflow_and_exit_code()
+    test_page_overflow_in_chromium()
     test_clipped_pages_preserve_existing_pdf()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()
