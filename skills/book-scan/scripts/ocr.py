@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -81,12 +82,22 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def source_fingerprint(path: Path) -> dict[str, int]:
+def source_fingerprint(path: Path) -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def source_stat(path: Path) -> tuple[int, int]:
     stat = path.stat()
-    return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    return stat.st_size, stat.st_mtime_ns
 
 
-def layout_matches(path: Path, source: dict[str, int]) -> bool:
+def layout_matches(path: Path, source: dict[str, int | str]) -> bool:
     try:
         layout = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -94,7 +105,7 @@ def layout_matches(path: Path, source: dict[str, int]) -> bool:
     return isinstance(layout, dict) and layout.get("source") == source
 
 
-def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, int]) -> dict:
+def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, int | str]) -> dict:
     raw = json.loads((output / f"{page_id}.json").read_text(encoding="utf-8"))
     imginfo = raw["imginfo"]
     layout = convert_ndlocr(raw, page_id, int(imginfo["img_width"]), int(imginfo["img_height"]))
@@ -117,7 +128,7 @@ def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, in
 
 
 def recognize(
-    inputs: dict[Path, dict[str, int]], layout_dir: Path, book_id: str,
+    inputs: dict[Path, tuple[dict[str, int | str], tuple[int, int]]], layout_dir: Path, book_id: str,
     stats: dict, failed: list[str], notes: list[str],
 ) -> float:
     with tempfile.TemporaryDirectory() as tmp:
@@ -126,10 +137,10 @@ def recognize(
         source.mkdir()
         output.mkdir()
         ready = {}
-        for path, fingerprint in inputs.items():
+        for path, (fingerprint, initial_stat) in inputs.items():
             try:
                 shutil.copyfile(path, source / path.name)
-                if source_fingerprint(path) != fingerprint:
+                if source_stat(path) != initial_stat:
                     raise ValueError("コピー中にページ画像が変更されました")
             except (OSError, ValueError) as exc:
                 failed.append(path.stem)
@@ -187,6 +198,7 @@ def run(args: argparse.Namespace) -> int:
     notes: list[str] = []
     for path in images:
         try:
+            initial_stat = source_stat(path)
             fingerprint = source_fingerprint(path)
         except OSError as exc:
             failed.append(path.stem)
@@ -195,7 +207,7 @@ def run(args: argparse.Namespace) -> int:
         if not args.force and layout_matches(layout_dir / f"{path.stem}.json", fingerprint):
             skipped.append(path.stem)
         else:
-            inputs[path] = fingerprint
+            inputs[path] = fingerprint, initial_stat
     stats: dict = {}
     ndlocr_s = recognize(inputs, layout_dir, args.book, stats, failed, notes) if inputs else 0.0
     summary = {

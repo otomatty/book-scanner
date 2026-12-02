@@ -6,9 +6,13 @@
 #   "cv2-enumerate-cameras",
 # ]
 # ///
+import io
+import json
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -47,8 +51,45 @@ def test_save_jpeg() -> None:
         assert decoded.shape[:2] == image.shape[:2]
 
 
+def test_publish_no_overwrite() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        temporary = Path(tmp) / "shot.tmp"
+        destination = Path(tmp) / "0001.jpg"
+        temporary.write_bytes(b"new image")
+        destination.write_bytes(b"existing image")
+
+        try:
+            capture.publish_no_overwrite(temporary, destination)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("expected FileExistsError")
+        assert destination.read_bytes() == b"existing image"
+        assert temporary.read_bytes() == b"new image"
+
+        destination.unlink()
+        capture.publish_no_overwrite(temporary, destination)
+        assert destination.read_bytes() == b"new image"
+        assert not temporary.exists()
+
+
+def test_capture_refuses_locked_book() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "example"
+        output = io.StringIO()
+        with capture.book_lock(book), redirect_stdout(output), patch.object(capture, "Camera") as camera:
+            assert capture.main(["--books-dir", tmp, "--book", "example"]) == 1
+            camera.assert_not_called()
+            assert not (book / "raw").exists()
+        error = json.loads(output.getvalue())["error"]
+        assert "scan.py または capture.py" in error
+        assert "scan.lock を削除" in error and tmp not in error
+
+
 if __name__ == "__main__":
     test_is_settled()
     test_next_index()
     test_save_jpeg()
+    test_publish_no_overwrite()
+    test_capture_refuses_locked_book()
     print("OK")

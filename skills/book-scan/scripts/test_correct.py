@@ -5,6 +5,7 @@
 #   "numpy",
 # ]
 # ///
+import hashlib
 import io
 import json
 import os
@@ -119,7 +120,10 @@ def test_main() -> None:
         meta_path = pages / "pages.json"
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         shot_stat = shot.stat()
-        assert metadata["0001"]["source"] == {"bytes": shot_stat.st_size, "mtime_ns": shot_stat.st_mtime_ns}
+        assert metadata["0001"]["source"] == {
+            "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
+        }
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 2
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -133,6 +137,16 @@ def test_main() -> None:
         summary = run_correct(args)
         assert summary["pages"] == []
         assert summary["skipped"] == page_ids
+
+        outdated = {**metadata["0001"], "crop_version": correct.CROP_VERSION - 1}
+        legacy = {**metadata["0001"], "source": {"bytes": shot_stat.st_size, "mtime_ns": shot_stat.st_mtime_ns}}
+        del legacy["crop_version"]
+        for cached in (outdated, legacy):
+            meta_path.write_text(json.dumps({"0001": cached}), encoding="utf-8")
+            summary = run_correct(args)
+            assert summary["pages"] == page_ids
+            assert summary["skipped"] == []
+            assert json.loads(meta_path.read_text(encoding="utf-8"))["0001"] == metadata["0001"]
 
         (pages / "0001R.png").unlink()
         summary = run_correct(args)
@@ -166,9 +180,35 @@ def test_main() -> None:
         assert metadata["0001"]["pages"][0]["id"] == "0001"
 
 
+def test_replaced_shot_with_same_size_and_mtime() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "sample" / "raw"
+        raw.mkdir(parents=True)
+        shot = raw / "0001.jpg"
+        replacement = Path(tmp) / "single.jpg"
+        write_jpeg(shot, make_spread()[0])
+        write_jpeg(replacement, make_single()[0])
+        spread, single = shot.read_bytes(), replacement.read_bytes()
+        size = max(len(spread), len(single))
+        # JPEG の終端マーカーの後ろを埋めて、両方のファイルサイズをそろえる。
+        shot.write_bytes(spread.ljust(size, b"\0"))
+        before = shot.stat()
+        args = ["--book", "sample", "--books-dir", tmp]
+        assert run_correct(args)["pages"] == ["0001L", "0001R"]
+
+        shot.write_bytes(single.ljust(size, b"\0"))
+        os.utime(shot, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = shot.stat()
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        summary = run_correct(args)
+        assert summary["pages"] == ["0001"]
+        assert summary["skipped"] == summary["failed"] == []
+
+
 if __name__ == "__main__":
     test_find_page_regions()
     test_find_page_regions_with_hands_and_no_gutter_shadow()
     test_find_page_regions_with_yellow_page()
     test_main()
+    test_replaced_shot_with_same_size_and_mtime()
     print("OK")

@@ -2,6 +2,8 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
+import base64
+import hashlib
 import io
 import json
 import os
@@ -85,7 +87,13 @@ def test_partial_ocr_and_source_changes() -> None:
         pages.mkdir(parents=True)
         left = pages / "0001L.png"
         right = pages / "0001R.png"
-        left.write_bytes(b"image A")
+        black_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+        )
+        white_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+        )
+        left.write_bytes(black_png)
         right.write_bytes(b"image B")
         layout = book / "layout"
         args = ["--book", book.name, "--books-dir", tmp]
@@ -108,19 +116,23 @@ def test_partial_ocr_and_source_changes() -> None:
         left_layout = layout / f"{left.stem}.json"
         old_stat = left.stat()
         old_source = json.loads(left_layout.read_text(encoding="utf-8"))["source"]
-        assert old_source == {"bytes": old_stat.st_size, "mtime_ns": old_stat.st_mtime_ns}
+        assert old_source == {"bytes": old_stat.st_size, "sha256": hashlib.sha256(black_png).hexdigest()}
 
         right.unlink()
         with patch.object(ocr.subprocess, "run", side_effect=AssertionError("unexpected OCR")):
             summary = run_ocr(args)
-        assert summary["skipped"] == [left.stem]
+            assert summary["skipped"] == [left.stem]
+            os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 2_000_000_000))
+            assert run_ocr(args)["skipped"] == [left.stem]
 
-        left.write_bytes(b"image C")
-        os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 2_000_000_000))
+        left.write_bytes(white_png)
+        os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        new_stat = left.stat()
+        assert (new_stat.st_size, new_stat.st_mtime_ns) == (old_stat.st_size, old_stat.st_mtime_ns)
 
         def succeed(command: list[str], **kwargs) -> CompletedProcess:
             source = Path(command[command.index("--sourcedir") + 1])
-            assert (source / left.name).read_bytes() == b"image C"
+            assert (source / left.name).read_bytes() == white_png
             write_result(Path(command[command.index("--output") + 1]), left.stem)
             return CompletedProcess(command, 0)
 
@@ -129,8 +141,7 @@ def test_partial_ocr_and_source_changes() -> None:
         assert summary["pages"] == [left.stem]
         assert summary["skipped"] == summary["failed"] == []
         new_source = json.loads(left_layout.read_text(encoding="utf-8"))["source"]
-        assert new_source["bytes"] == old_source["bytes"]
-        assert new_source["mtime_ns"] != old_source["mtime_ns"]
+        assert new_source == {"bytes": old_source["bytes"], "sha256": hashlib.sha256(white_png).hexdigest()}
 
 
 if __name__ == "__main__":

@@ -280,7 +280,7 @@ def test_scan_lock():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "example"
         lock = book / "scan.lock"
-        with scan.scan_lock(book):
+        with scan.capture.book_lock(book):
             content = lock.read_text(encoding="utf-8")
             metadata = json.loads(content)
             assert metadata["pid"] == os.getpid()
@@ -290,14 +290,14 @@ def test_scan_lock():
                 assert scan.main(["--books-dir", tmp, "--book", "example", "--no-browser"]) == 1
                 make_server.assert_not_called()
             error = json.loads(output.getvalue())["error"]
-            assert error.startswith("この本は別の撮影画面で撮影中です（scan.lock）。")
+            assert error.startswith("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）。")
             assert "scan.lock を削除" in error and tmp not in error
             assert lock.read_text(encoding="utf-8") == content
         assert not lock.exists()
 
         for interruption in (RuntimeError, KeyboardInterrupt):
             try:
-                with scan.scan_lock(book):
+                with scan.capture.book_lock(book):
                     raise interruption
             except interruption:
                 pass
@@ -309,16 +309,22 @@ def test_shot_does_not_overwrite():
         scanner = scan.Scanner(Path(tmp), record=False, sound=False)
         detector = FakeDetector([FakeDecision("captured", True)] * 2)
         collision = scanner.raw_dir / "0001.jpg"
-        save_jpeg = scan.capture.save_jpeg
+        existing_image = scan.jpeg_bytes(frame(120), 95)
+        publish = scan.capture.publish_no_overwrite
+        attempted = []
 
-        def save_with_collision(image, path, quality=95):
-            if not collision.exists():
-                collision.write_bytes(b"existing image")
-            return save_jpeg(image, path, quality)
+        def publish_with_collision(temporary, destination):
+            attempted.append(destination.name)
+            if len(attempted) == 1:
+                assert destination == collision
+                with destination.open("xb") as image:
+                    image.write(existing_image)
+            publish(temporary, destination)
 
-        with patch.object(scan.capture, "save_jpeg", save_with_collision):
+        with patch.object(scan.capture, "publish_no_overwrite", publish_with_collision):
             scanner.run(nullcontext(map(frame, [30, 80])), detector, downscale, FakeConfig())
-        assert scanner.error is None and collision.read_bytes() == b"existing image"
+        assert scanner.error is None and collision.read_bytes() == existing_image
+        assert attempted == ["0001.jpg", "0002.jpg", "0003.jpg"]
         result = scanner.summary()
         assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
         assert any("0001.jpg" in note and "0002.jpg" in note for note in result["notes"])

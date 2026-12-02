@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,8 @@ import numpy as np
 
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
+# find_page_regions やマスクなど、切り出し処理を変更したら上げる。
+CROP_VERSION = 2
 
 
 def find_page_regions(img: np.ndarray) -> dict:
@@ -223,9 +226,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def source_fingerprint(path: Path) -> dict[str, int]:
+def source_fingerprint(path: Path) -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def source_stat(path: Path) -> tuple[int, int]:
     stat = path.stat()
-    return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    return stat.st_size, stat.st_mtime_ns
 
 
 def prepare_crops(raw_path: Path) -> tuple[dict, dict[str, list[int]], dict[str, bytes]]:
@@ -272,12 +285,13 @@ def write_crops(stem: str, pages_dir: Path, pending: dict[str, bytes]) -> None:
 
 
 def existing_page_ids(
-    stem: str, pages_dir: Path, metadata: object, source: dict[str, int],
+    stem: str, pages_dir: Path, metadata: object, source: dict[str, int | str],
 ) -> list[str]:
     if (
         not isinstance(metadata, dict)
         or metadata.get("complete") is not True
         or metadata.get("source") != source
+        or metadata.get("crop_version") != CROP_VERSION
         or not isinstance(metadata.get("pages"), list)
     ):
         return []
@@ -326,6 +340,7 @@ def run(args: argparse.Namespace) -> int:
     for raw_path in shots:
         try:
             stem = raw_path.stem
+            initial_stat = source_stat(raw_path)
             source = source_fingerprint(raw_path)
             if not args.force:
                 page_ids = existing_page_ids(stem, pages_dir, metadata.get(stem), source)
@@ -333,10 +348,10 @@ def run(args: argparse.Namespace) -> int:
                     skipped.extend(page_ids)
                     continue
             meta, shot_sizes, pending = prepare_crops(raw_path)
-            metadata[stem] = {**meta, "source": source, "complete": False}
+            metadata[stem] = {**meta, "source": source, "crop_version": CROP_VERSION, "complete": False}
             write_metadata(meta_path, metadata)
             write_crops(stem, pages_dir, pending)
-            if source_fingerprint(raw_path) != source:
+            if source_stat(raw_path) != initial_stat:
                 raise ValueError("切り出し中に撮影画像が変更されました")
             completed = {**metadata, stem: {**metadata[stem], "complete": True}}
             write_metadata(meta_path, completed)

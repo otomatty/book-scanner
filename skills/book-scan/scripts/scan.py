@@ -333,14 +333,12 @@ class Scanner:
                             raise RuntimeError("撮影番号が 9999 を超えました")
                         filename = f"{index:04d}.jpg"
                         destination = self.raw_dir / filename
-                        if not destination.exists():
-                            try:
-                                temporary.rename(destination)
-                            except FileExistsError:
-                                pass
-                            else:
-                                break
-                        index += 1
+                        try:
+                            capture.publish_no_overwrite(temporary, destination)
+                        except FileExistsError:
+                            index += 1
+                        else:
+                            break
                     if filename != shot.info["file"]:
                         self.notes.append(
                             f"撮影番号が重複したため {shot.info['file']} を {filename} に変更しました"
@@ -702,30 +700,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-@contextmanager
-def scan_lock(book_dir: Path):
-    book_dir.mkdir(parents=True, exist_ok=True)
-    path = book_dir / "scan.lock"
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except OSError as exc:
-        raise RuntimeError(
-            "この本は別の撮影画面で撮影中です（scan.lock）。"
-            "撮影を終了してもロックが残っている場合は、本のフォルダ内の scan.lock を削除してください。"
-        ) from exc
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as lock:
-            lock.write(json_text({
-                "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
-            }) + "\n")
-        yield
-    finally:
-        path.unlink(missing_ok=True)
-
-
 def run(args: argparse.Namespace) -> int:
     scanner = Scanner(capture.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record)
-    with scan_lock(scanner.book_dir):
+    with capture.book_lock(scanner.book_dir):
         return _run_locked(scanner, args)
 
 
