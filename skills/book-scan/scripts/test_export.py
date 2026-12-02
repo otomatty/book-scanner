@@ -34,6 +34,15 @@ def test_overflow_and_exit_code() -> None:
     assert export.exit_code(["0001L"], []) == 1
     assert export.exit_code([], ["0001R"]) == 1
     assert export.exit_code(["0001L"], ["0001R"]) == 1
+    for overflowed, fallback_exists, expected_action, expected_code in (
+        (False, False, "print", 0),
+        (False, True, "print", 0),
+        (True, True, "fallback", 0),
+        (True, False, "clipped", 1),
+    ):
+        action = export.overflow_action(overflowed, fallback_exists)
+        assert action == expected_action
+        assert export.exit_code([], ["0001R"] if action == "clipped" else []) == expected_code
 
 
 def test_export_reports_missing_when_no_html() -> None:
@@ -44,10 +53,14 @@ def test_export_reports_missing_when_no_html() -> None:
         for filename in ("0001R.png", "0001L.png", "cover.png"):
             (pages / filename).touch()
         (pages / "0002.png").mkdir()
+        html = book / "html"
+        html.mkdir()
+        (html / "0001L.fallback.html").touch()
         output = io.StringIO()
         with redirect_stdout(output):
             assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
         summary = json.loads(output.getvalue())
+        assert summary["error"].endswith("/html にページ HTML がありません")
         assert summary["missing"] == ["0001L", "0001R"]
         assert summary["notes"] == [
             f"{page}: HTML がないため PDF に入っていません" for page in summary["missing"]

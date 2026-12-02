@@ -74,6 +74,33 @@ heading_level は見出しなら 1〜4、それ以外は 0 にしてください
 box は送った画像の画素座標 [x0,y0,x1,y1] です。figure と table には必ず入れ、ほかの領域で分からない場合は空配列にしてください。
 """
 
+OCR_SCRIPT = """\
+<script>
+function fitOcrText() {
+  for (const box of document.querySelectorAll(".ocr-box")) {
+    const text = box.firstElementChild;
+    const rect = box.getBoundingClientRect();
+    const vertical = box.dataset.vertical === "true";
+    const length = vertical ? text.scrollHeight : text.scrollWidth;
+    if (length > 0) {
+      const scale = (vertical ? rect.height : rect.width) / length;
+      text.style.transform = vertical ? `scale(1, ${scale})` : `scale(${scale}, 1)`;
+    }
+  }
+}
+</script>
+"""
+
+FALLBACK_SCRIPT = """\
+<script>
+Promise.all([document.fonts.ready, ...Array.from(document.images, img => img.decode().catch(() => {}))])
+  .then(() => {
+    fitOcrText();
+    window.__pageReady = true;
+  });
+</script>
+"""
+
 KATEX_SCRIPT = """\
 <script>
 (() => {
@@ -100,6 +127,7 @@ KATEX_SCRIPT = """\
     }
     if (overflows()) document.body.dataset.overflow = "1";
     document.body.dataset.fitScale = String(scale);
+    fitOcrText();
     window.__pageReady = true;
   }
   function load(asset) {
@@ -141,11 +169,16 @@ FLOW_CSS = """\
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 table { border-collapse: collapse; margin-bottom: 0.5em; }
 td { border: 1px solid #888; padding: 0.1em 0.3em; }
-figure img { max-width: 100%; height: auto; display: block; }
+.ocr-figure { position: relative; max-width: 100%; container-type: inline-size; }
+.ocr-figure img { width: 100%; height: auto; display: block; }
 """
 FALLBACK_CSS = """\
 .page img { display: block; }
-.page span { position: absolute; color: transparent; white-space: nowrap; line-height: 1; }
+"""
+OCR_CSS = """\
+.ocr-box { position: absolute; color: transparent; white-space: nowrap; line-height: 1; overflow: hidden; }
+.ocr-text { display: block; width: max-content; height: max-content; transform-origin: 0 0; }
+.ocr-hidden { position: absolute; left: 0; top: 0; color: transparent; font-size: 1px; overflow-wrap: anywhere; }
 """
 
 
@@ -382,7 +415,7 @@ def _join_lines(texts: list[str]) -> str:
     return "".join(parts)
 
 
-def _block_html(block: dict, texts: list[str], figure: tuple[str, float] | None) -> str:
+def _block_html(block: dict, texts: list[str]) -> str:
     kind = block["kind"]
     joined = escape(_join_lines(texts))
     if kind == "heading":
@@ -407,10 +440,7 @@ def _block_html(block: dict, texts: list[str], figure: tuple[str, float] | None)
             rows.append(f"<tr>{cells}</tr>")
         return "<table>" + "".join(rows) + "</table>"
     if kind == "figure":
-        if figure is None:
-            return f"<p>{joined}</p>" if joined else ""
-        name, width = figure
-        return f'<figure><img src="../figures/{escape(name)}" style="width: {width:.2f}mm"></figure>'
+        return f"<p>{joined}</p>" if joined else ""
     if kind in ("running_head", "page_number"):
         return f'<div class="running">{joined}</div>'
     css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
@@ -418,11 +448,60 @@ def _block_html(block: dict, texts: list[str], figure: tuple[str, float] | None)
     return f"<p{attribute}>{joined}</p>"
 
 
+def _ocr_span(
+    line: dict, box: tuple[int, int, int, int], *, crop_size: tuple[int, int] | None = None,
+) -> str:
+    x0, y0, x1, y1 = box
+    width, height = x1 - x0, y1 - y0
+    orientation = line.get("vertical")
+    vertical = orientation is True or (isinstance(orientation, str) and orientation.strip().lower() == "true")
+    font_size = width if vertical else height
+    if crop_size is None:
+        left, top, w, h = (f"{value / PX_PER_MM:.2f}mm" for value in (x0, y0, width, height))
+        font = f"{font_size / PX_PER_MM:.2f}mm"
+    else:
+        crop_width, crop_height = crop_size
+        left, top, w, h = (
+            f"{value / extent:.6%}" for value, extent in
+            ((x0, crop_width), (y0, crop_height), (width, crop_width), (height, crop_height))
+        )
+        font = f"{100 * font_size / crop_width:.6f}cqw"
+    style = f"left:{left};top:{top};width:{w};height:{h};font-size:{font}"
+    if vertical:
+        style += ";writing-mode:vertical-rl"
+    return (
+        f'<span class="ocr-box" data-vertical="{str(vertical).lower()}" style="{style}">'
+        f'<span class="ocr-text">{escape(line["text"])}</span></span>'
+    )
+
+
+def _figure_html(
+    figure: tuple[str, float], lines: list[dict], crop: tuple[int, int, int, int],
+) -> str:
+    name, width = figure
+    x0, y0, x1, y1 = crop
+    overlays, hidden = [], []
+    for line in lines:
+        left, top, right, bottom = line["box"]
+        left, top = max(left, x0), max(top, y0)
+        right, bottom = min(right, x1), min(bottom, y1)
+        if right <= left or bottom <= top:
+            hidden.append(f'<span class="ocr-hidden">{escape(line["text"])}</span>')
+        else:
+            box = (left - x0, top - y0, right - x0, bottom - y0)
+            overlays.append(_ocr_span(line, box, crop_size=(x1 - x0, y1 - y0)))
+    image = f'<img src="../figures/{escape(name)}">'
+    return (
+        f'<figure class="ocr-figure" style="width: {width:.2f}mm">'
+        f'{image}{"".join(overlays)}</figure>{"".join(hidden)}'
+    )
+
+
 def _document(
     width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
 ) -> str:
     w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
-    script = KATEX_SCRIPT if mode == "haiku" else "<script>window.__pageReady = true;</script>"
+    script = KATEX_SCRIPT if mode == "haiku" else FALLBACK_SCRIPT
     body = "\n".join(content)
     return f"""<!doctype html>
 <html lang="ja">
@@ -431,14 +510,14 @@ def _document(
 <meta name="page-size-mm" content="{w} {h}">
 <meta name="rebuild" content="{mode}">
 <style>
-{BASE_CSS}{css}
+{BASE_CSS}{css}{OCR_CSS}
 </style>
 </head>
 <body>
 <div class="page" style="width: {w}mm; height: {h}mm;{page_style}">
 {body}
 </div>
-{script}
+{OCR_SCRIPT}{script}
 </body>
 </html>
 """
@@ -481,7 +560,7 @@ def render_haiku(
     content = []
     body_lines = []
     for index, block in enumerate(data["blocks"]):
-        texts = []
+        block_lines = []
         for line_id in block["line_ids"]:
             if line_id not in lines:
                 unknown.add(line_id)
@@ -490,10 +569,14 @@ def render_haiku(
                 continue
             placed.add(line_id)
             line = lines[line_id]
-            texts.append(line["text"])
+            block_lines.append(line)
             if block["kind"] in ("paragraph", "list_item"):
                 body_lines.append(line)
-        content.append(_block_html(block, texts, figures.get(index)))
+        if index in figures:
+            crop = source_box(block["box"], scale, width, height)
+            content.append(_figure_html(figures[index], block_lines, crop))
+        else:
+            content.append(_block_html(block, [line["text"] for line in block_lines]))
     unplaced = [line["text"] for line_id, line in lines.items() if line_id not in placed]
     if unplaced:
         content.append(f'<p class="unplaced">{escape(_join_lines(unplaced))}</p>')
@@ -511,11 +594,7 @@ def render_haiku(
 
 def render_fallback(page_id: str, layout: dict, width: int, height: int) -> str:
     content = [f'<img src="../pages/{escape(page_id)}.png" style="width:100%;height:100%">']
-    for line in layout["lines"]:
-        x0, y0, x1, y1 = line["box"]
-        left, top, w, h = (value / PX_PER_MM for value in (x0, y0, x1 - x0, y1 - y0))
-        style = f"left:{left:.2f}mm;top:{top:.2f}mm;width:{w:.2f}mm;height:{h:.2f}mm;font-size:{h:.2f}mm"
-        content.append(f'<span style="{style}">{escape(line["text"])}</span>')
+    content.extend(_ocr_span(line, tuple(line["box"])) for line in layout["lines"])
     return _document(width, height, "fallback", content, FALLBACK_CSS)
 
 
@@ -675,12 +754,17 @@ def run(args: argparse.Namespace) -> int:
                 )
                 input_tokens += in_tok
                 output_tokens += out_tok
+            fallback_path = html_dir / f"{page_id}.fallback.html"
+            fallback_html = render_fallback(page_id, layout, width, height)
             if data is None:
-                html = render_fallback(page_id, layout, width, height)
+                html = fallback_html
             else:
                 crops = save_figures(page_id, data["blocks"], image, scale, book / "figures", notes)
                 html = render_haiku(page_id, layout, data, width, height, crops, notes, scale=scale)
+                _write_text(fallback_path, fallback_html)
             _write_text(html_dir / f"{page_id}.html", html)
+            if data is None:
+                fallback_path.unlink(missing_ok=True)
         except (ValueError, OSError, cv2.error) as exc:
             failed.append({"page": page_id, "reason": safe_message(exc)})
             continue

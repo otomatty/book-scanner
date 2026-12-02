@@ -19,6 +19,7 @@ import tempfile
 import time
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Literal
 
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
@@ -53,8 +54,14 @@ def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], li
     return selected, skipped, missing
 
 
-def exit_code(missing: list[str], overflow: list[str]) -> int:
-    return 1 if missing or overflow else 0
+def overflow_action(overflowed: bool, fallback_exists: bool) -> Literal["print", "fallback", "clipped"]:
+    if not overflowed:
+        return "print"
+    return "fallback" if fallback_exists else "clipped"
+
+
+def exit_code(missing: list[str], clipped: list[str]) -> int:
+    return 1 if missing or clipped else 0
 
 
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
@@ -135,6 +142,7 @@ def run(args: argparse.Namespace) -> int:
 
     writer = PdfWriter()
     overflow = []
+    clipped = []
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
@@ -142,22 +150,35 @@ def run(args: argparse.Namespace) -> int:
             return emit_error(INSTALL_NOTE, [*notes, INSTALL_NOTE], skipped=skipped, missing=missing)
         try:
             page = browser.new_page()
+
+            def open_page(path: Path) -> None:
+                page.goto(path.resolve().as_uri())
+                try:
+                    page.wait_for_function("window.__pageReady === true", timeout=15_000)
+                except PlaywrightTimeoutError:
+                    notes.append(f"{args.book}/html/{path.name} の準備を 15 秒待ち、そのまま印刷しました")
+
             for page_id in page_ids:
                 path = html_files[page_id]
+                open_page(path)
+                overflowed = page.evaluate(PAGE_OVERFLOW_JS)
+                fallback = path.with_suffix(".fallback.html")
+                action = overflow_action(overflowed, overflowed and fallback.is_file())
+                if overflowed:
+                    overflow.append(page_id)
+                if action == "fallback":
+                    notes.append(f"{page_id}: 縮小しても収まらないため画像のページに差し替えた")
+                    path = fallback
+                    open_page(path)
+                elif action == "clipped":
+                    clipped.append(page_id)
+                    notes.append(f"{page_id}: 縮小しても収まらず、一部が切れている可能性があります")
                 relative = f"{args.book}/html/{path.name}"
                 size = read_page_size_mm(path.read_text(encoding="utf-8-sig"))
                 if size is None:
                     size = (148.0, 210.0)
                     notes.append(f"{relative} の用紙寸法を読めなかったため A5 で印刷しました")
                 width, height = size
-                page.goto(path.resolve().as_uri())
-                try:
-                    page.wait_for_function("window.__pageReady === true", timeout=15_000)
-                except PlaywrightTimeoutError:
-                    notes.append(f"{relative} の準備を 15 秒待ち、そのまま印刷しました")
-                if page.evaluate(PAGE_OVERFLOW_JS):
-                    overflow.append(page_id)
-                    notes.append(f"{page_id}: 縮小しても収まらず、一部が切れている可能性があります")
                 pdf = page.pdf(
                     width=f"{width}mm",
                     height=f"{height}mm",
@@ -205,7 +226,7 @@ def run(args: argparse.Namespace) -> int:
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return exit_code(missing, overflow)
+    return exit_code(missing, clipped)
 
 
 def main(argv: list[str] | None = None) -> int:

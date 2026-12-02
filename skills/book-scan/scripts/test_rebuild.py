@@ -68,7 +68,10 @@ def test_render_haiku() -> None:
     assert "<pre><code>if x &lt; 2:\n    print(x)</code></pre>" in html
     assert 'data-latex="x &lt; &quot;y&quot;"><span class="ocr">x &lt; &quot;y&quot;</span>' in html
     assert "<table><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>" in html
-    assert '<figure><img src="../figures/0001L-fig1.png" style="width: 10.26mm"></figure>' in html
+    assert (
+        '<figure class="ocr-figure" style="width: 10.26mm">'
+        '<img src="../figures/0001L-fig1.png"></figure>'
+    ) in html
     assert '<p class="unplaced">余った &amp; 行</p>' in html
     assert "l999" not in html
     assert any("未配置の OCR 行が 1 件" in note for note in notes)
@@ -119,6 +122,28 @@ def test_figure_sets_top_padding() -> None:
     assert "padding: 20.00mm" in html
 
 
+def test_figure_preserves_ocr_lines() -> None:
+    layout = {"lines": [
+        {**line(0, "縦 & ラベル", (10, 10, 40, 100)), "vertical": "true"},
+        line(1, "図の外", (0, 0, 10, 10)),
+    ]}
+    data = {"blocks": [block("figure", "l0", "l1", box=[10, 10, 50, 60])]}
+    figures = {0: ("0001L-fig1.png", 6.84)}
+    html = rebuild.render_haiku("0001L", layout, data, 150, 200, figures, [], scale=0.5)
+    assert '.ocr-figure { position: relative;' in html
+    figure = html.split('<figure class="ocr-figure"', 1)[1].split('</figure>', 1)[0]
+    assert '<span class="ocr-box" data-vertical="true"' in figure
+    assert 'left:0.000000%;top:0.000000%;width:25.000000%;height:80.000000%;' in figure
+    assert 'font-size:25.000000cqw;writing-mode:vertical-rl' in figure
+    assert '<span class="ocr-text">縦 &amp; ラベル</span>' in figure
+    assert '.ocr-box { position: absolute; color: transparent;' in html
+    assert '</figure><span class="ocr-hidden">図の外</span>' in html
+    assert '.ocr-hidden { position: absolute; left: 0; top: 0; color: transparent;' in html
+    assert 'fitOcrText();' in html
+    without_crop = rebuild.render_haiku("0001L", layout, data, 150, 200, {}, [], scale=0.5)
+    assert '<p>縦 &amp; ラベル図の外</p>' in without_crop
+
+
 def test_estimate_font_size_mm() -> None:
     lines = [
         line(i, "文" * 33, (10, 20, 10 + width, 49))
@@ -166,16 +191,30 @@ def test_image_and_prompt() -> None:
 
 
 def test_render_fallback() -> None:
-    lines = [line(0, "<1>"), line(1, "日本語 & OCR")]
+    horizontal = line(0, "<1>")
+    del horizontal["vertical"]
+    lines = [
+        horizontal,
+        {**line(1, "日本語 & OCR"), "vertical": "false"},
+        {**line(2, "縦書き", (100, 100, 140, 900)), "vertical": True},
+    ]
     html = rebuild.render_fallback("0001R", {"lines": lines}, 2456, 3720)
     assert '<meta name="page-size-mm" content="209.9 317.9">' in html
     assert '<meta name="rebuild" content="fallback">' in html
     assert '<img src="../pages/0001R.png" style="width:100%;height:100%">' in html
     assert "position: absolute; color: transparent; white-space: nowrap" in html
     assert 'left:0.85mm;top:1.71mm;width:7.69mm;height:2.56mm;font-size:2.56mm' in html
-    assert html.count("<span ") == len(lines)
+    assert html.count('<span class="ocr-box" data-vertical="false"') == 2
+    assert (
+        'data-vertical="true" style="left:8.55mm;top:8.55mm;'
+        'width:3.42mm;height:68.38mm;font-size:3.42mm;writing-mode:vertical-rl"'
+    ) in html
+    assert html.count('<span class="ocr-text">') == len(lines)
     assert all(f'>{escape(item["text"])}</span>' in html for item in lines)
-    assert "window.__pageReady = true;" in html
+    assert 'text.scrollHeight : text.scrollWidth' in html
+    assert 'transform-origin: 0 0' in html
+    assert '`scale(1, ${scale})` : `scale(${scale}, 1)`' in html
+    assert html.index('fitOcrText();') < html.index('window.__pageReady = true;')
     assert "katex" not in html
 
 
@@ -241,6 +280,7 @@ def test_haiku_response() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
         html_path = book / "html" / "0001L.html"
+        fallback_path = html_path.with_suffix(".fallback.html")
         raw_path = book / "html" / "0001L.haiku.json"
         meta_path = raw_path.with_suffix(".meta.json")
         with (
@@ -256,12 +296,15 @@ def test_haiku_response() -> None:
                 assert summary["output_tokens"] == 40
                 assert summary["cost_usd"] == 0.00003
                 assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
+                assert not fallback_path.exists()
                 assert not raw_path.exists()
                 assert not meta_path.exists()
             response.stop_reason = "end_turn"
             summary = _run(book, "--force")
             assert summary["rebuilt"] == ["0001L"]
             assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
+            layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+            assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback("0001L", layout, 117, 234)
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
             assert json.loads(meta_path.read_text(encoding="utf-8")) == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
@@ -280,6 +323,7 @@ def test_haiku_response() -> None:
                 response.content = [{"type": "text", "text": content}]
                 summary = _run(book, "--force", "--effort", "high")
                 assert reason in summary["fallback"][0]["reason"]
+                assert not fallback_path.exists()
                 assert raw_path.read_bytes() == b' {"blocks": []}\n'
                 assert meta_path.read_bytes() == original_meta
         usage = [
@@ -447,6 +491,7 @@ if __name__ == "__main__":
     test_empty_table_preserves_ocr_lines()
     test_empty_latex_preserves_ocr_lines()
     test_figure_sets_top_padding()
+    test_figure_preserves_ocr_lines()
     test_estimate_font_size_mm()
     test_figure_box()
     test_image_and_prompt()
