@@ -28,6 +28,10 @@ import anthropic
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "book-scan" / "scripts"))
+
+from correct import find_page_regions  # noqa: E402
+
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_JPEG_QUALITY = 92
 HAIKU_JPEG_QUALITY = 90
@@ -46,60 +50,6 @@ SYSTEM_PROMPT = """\
 """
 NO_KEY_NOTE = "API キーがないため Haiku の下書きを飛ばした"
 LOCAL_FAIL_NOTE = "NDLOCR-Lite を実行できなかったため、ローカルの下書きを作れませんでした"
-
-
-def find_page_regions(img: np.ndarray) -> dict:
-    """紙の範囲と、見開きならのどを、元の解像度の座標で返す。"""
-    gray = _to_gray(img)
-    height, width = gray.shape[:2]
-    small_w = max(1, width // 8)
-    small_h = max(1, height // 8)
-    small = cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
-    _, binary = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    # ponytail: 核は短辺の約 1/15。これより広いのどや行間は 1 枚の紙にまとまらない。核を広げる。
-    kernel_size = max(5, min(small_w, small_h) // 15)
-    if kernel_size % 2 == 0:
-        kernel_size += 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_size, kernel_size))
-    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-    count, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
-    if count <= 1:
-        left = top = 0
-        box_w, box_h = small_w, small_h
-    else:
-        index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        left = int(stats[index, cv2.CC_STAT_LEFT])
-        top = int(stats[index, cv2.CC_STAT_TOP])
-        box_w = int(stats[index, cv2.CC_STAT_WIDTH])
-        box_h = int(stats[index, cv2.CC_STAT_HEIGHT])
-    x0 = int(np.floor(left * width / small_w))
-    y0 = int(np.floor(top * height / small_h))
-    x1 = int(np.ceil((left + box_w) * width / small_w))
-    y1 = int(np.ceil((top + box_h) * height / small_h))
-    x0 = min(max(0, x0), width)
-    y0 = min(max(0, y0), height)
-    x1 = min(max(x0, x1), width)
-    y1 = min(max(y0, y1), height)
-    margin_x = (x1 - x0) * 0.01
-    margin_y = (y1 - y0) * 0.01
-    x0 = max(0, int(np.floor(x0 - margin_x)))
-    y0 = max(0, int(np.floor(y0 - margin_y)))
-    x1 = min(width, int(np.ceil(x1 + margin_x)))
-    y1 = min(height, int(np.ceil(y1 + margin_y)))
-    paper = [x0, y0, x1, y1]
-    paper_w = x1 - x0
-    paper_h = y1 - y0
-    if paper_h <= 0 or paper_w < 2 or paper_w / paper_h < 1.1:
-        return {"paper": paper, "gutter": None, "pages": [{"id_suffix": "", "box": [x0, y0, x1, y1]}]}
-    gutter = _gutter_x(gray, x0, y0, x1, y1)
-    return {
-        "paper": paper,
-        "gutter": gutter,
-        "pages": [
-            {"id_suffix": "L", "box": [x0, y0, gutter, y1]},
-            {"id_suffix": "R", "box": [gutter, y0, x1, y1]},
-        ],
-    }
 
 
 def parse_pages(spec: str) -> list[int]:
@@ -273,49 +223,6 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     except Exception as exc:
         return emit_error(safe_message(exc))
-
-
-def _to_gray(img: np.ndarray) -> np.ndarray:
-    if img.ndim == 2:
-        return img
-    if img.shape[2] == 4:
-        img = img[:, :, :3]
-    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-
-def _gutter_x(gray: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> int:
-    columns = gray[y0:y1, x0:x1]
-    if columns.size == 0:
-        return x0 + max(1, (x1 - x0) // 2)
-    means = columns.astype(np.float64).mean(axis=0)
-    smoothed = _smooth(means)
-    lo = int(len(smoothed) * 0.30)
-    hi = min(len(smoothed), max(lo + 1, int(len(smoothed) * 0.70)))
-    gutter = x0 + lo + _darkest_index(smoothed[lo:hi])
-    return min(max(int(gutter), x0 + 1), x1 - 1)
-
-
-def _smooth(values: np.ndarray) -> np.ndarray:
-    count = int(values.shape[0])
-    if count < 3:
-        return values
-    kernel_size = max(3, count // 50)
-    if kernel_size % 2 == 0:
-        kernel_size += 1
-    if kernel_size >= count:
-        kernel_size = count if count % 2 == 1 else count - 1
-    if kernel_size < 3:
-        return values
-    kernel = np.ones(kernel_size, dtype=np.float64) / kernel_size
-    return np.convolve(values, kernel, mode="same")
-
-
-def _darkest_index(values: np.ndarray) -> int:
-    low = float(values.min())
-    span = float(values.max()) - low
-    tolerance = max(1e-6, span * 0.05)
-    indexes = np.flatnonzero(values <= low + tolerance)
-    return int((int(indexes[0]) + int(indexes[-1])) // 2)
 
 
 def _list_shots(raw_dir: Path) -> list[int]:

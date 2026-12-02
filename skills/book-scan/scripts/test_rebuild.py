@@ -1,0 +1,313 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "anthropic",
+# ]
+# ///
+import contextlib
+import io
+import json
+import math
+import sys
+import tempfile
+from html import escape
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import rebuild  # noqa: E402
+
+
+def line(number: int, text: str, box=(10, 20, 100, 50)) -> dict:
+    return {
+        "id": f"l{number}", "block": 0, "order": number, "text": text,
+        "box": list(box), "confidence": 0.91, "vertical": False, "class_index": 1,
+    }
+
+
+def block(kind: str, *ids: str, **overrides) -> dict:
+    return {
+        "kind": kind, "line_ids": list(ids), "heading_level": 0,
+        "latex": "", "table_rows": [], "box": [], **overrides,
+    }
+
+
+def test_render_haiku() -> None:
+    layout = {"lines": [
+        line(0, "見出し <1>"), line(1, "最初の"), line(2, "段落です。"),
+        line(3, "one", (10, 20, 100, 60)), line(4, "two", (10, 20, 100, 60)),
+        line(5, "if x < 2:"), line(6, "    print(x)"),
+        line(7, 'x < "y"'), line(8, "余った & 行"),
+    ]}
+    data = {"blocks": [
+        block("heading", "l0", heading_level=2),
+        block("paragraph", "l1", "l2"),
+        block("paragraph", "l3", "l4", "l999"),
+        block("code", "l5", "l6"),
+        block("equation", "l7", latex='x < "y"'),
+        block("table", table_rows=[["<a>", "&b"]], box=[10, 10, 80, 50]),
+        block("figure", box=[20, 20, 80, 80]),
+    ]}
+    assert rebuild.valid_blocks(data)
+    notes = []
+    html = rebuild.render_haiku("0001L", layout, data, 2456, 3720, {6: ("0001L-fig1.png", 10.26)}, notes)
+    assert '<meta name="page-size-mm" content="209.9 317.9">' in html
+    assert '<meta name="rebuild" content="haiku">' in html
+    assert 'padding: 0.85mm 201.37mm 311.11mm 0.85mm; font-size: 2.39mm;' in html
+    assert "<h2>見出し &lt;1&gt;</h2>" in html
+    assert "<p>最初の段落です。</p>" in html
+    assert "<p>one two</p>" in html
+    assert "<pre><code>if x &lt; 2:\n    print(x)</code></pre>" in html
+    assert 'data-latex="x &lt; &quot;y&quot;"><span class="ocr">x &lt; &quot;y&quot;</span>' in html
+    assert "<table><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>" in html
+    assert '<figure><img src="../figures/0001L-fig1.png" style="width: 10.26mm"></figure>' in html
+    assert '<p class="unplaced">余った &amp; 行</p>' in html
+    assert "l999" not in html
+    assert any("未配置の OCR 行が 1 件" in note for note in notes)
+    assert any("存在しない line_id が 1 件" in note for note in notes)
+    assert "katex@0.16.22/dist/katex.min.css" in html
+    assert "katex@0.16.22/dist/katex.min.js" in html
+    assert "page.scrollHeight > page.clientHeight + 1" in html
+    assert "document.body.dataset.fitScale" in html
+    assert "window.__pageReady = true;" in html
+
+
+def test_figure_sets_top_padding() -> None:
+    layout = {"lines": [line(0, "図の説明", (100, 1317, 500, 1350))]}
+    data = {"blocks": [
+        block("figure", box=[60, 117, 500, 650]),
+        block("caption", "l0"),
+    ]}
+    html = rebuild.render_haiku("0001L", layout, data, 1404, 2792, {}, [], scale=0.5)
+    assert "padding: 20.00mm" in html
+
+
+def test_estimate_font_size_mm() -> None:
+    lines = [
+        line(i, "文" * 33, (10, 20, 10 + width, 49))
+        for i, width in enumerate((660, 630, 690))
+    ]
+    assert math.isclose(rebuild.estimate_font_size_mm(lines), 20 / 11.7)
+
+    mixed = line(0, " Ａ 文 " + "a1 " * 10, (10, 20, 270, 49))
+    assert math.isclose(rebuild.estimate_font_size_mm([mixed]), 20 / 11.7)
+
+    short = line(0, "短い行", (10, 20, 100, 50))
+    assert math.isclose(rebuild.estimate_font_size_mm([short]), 30 / 11.7 * 0.8)
+    assert rebuild.estimate_font_size_mm([]) == 3.5
+
+
+def test_figure_box() -> None:
+    assert rebuild.source_box([10, 20, 40, 60], 0.5, 150, 200) == (20, 40, 80, 120)
+    assert rebuild.source_box([-5, 10, 90, 120], 0.5, 150, 200) == (0, 20, 150, 200)
+    assert rebuild.source_box([1, 1, 4, 4], 0.75, 150, 200) == (1, 1, 6, 6)
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    image[20:200, :150] = (10, 20, 30)
+    notes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "figures"
+        figures = rebuild.save_figures("0001L", [
+            block("figure", box=[1, 1, 7, 10]),
+            block("figure", box=[-5, 10, 90, 120]),
+        ], image, 0.5, directory, notes)
+        assert list(figures) == [1]
+        name, width = figures[1]
+        assert name == "0001L-fig1.png"
+        assert width == 190 / rebuild.PX_PER_MM
+        crop = cv2.imdecode(np.fromfile(directory / name, np.uint8), cv2.IMREAD_COLOR)
+        assert np.array_equal(crop, image[20:200, :150])
+        assert len(notes) == 1 and "20px 未満" in notes[0]
+
+
+def test_image_and_prompt() -> None:
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    jpeg, width, height, scale = rebuild.prepare_image(image, 100)
+    assert (width, height, scale) == (75, 100, 0.5)
+    assert cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape == (100, 75, 3)
+    prompt = rebuild.ocr_prompt([line(3, "本文")], width, height, scale)
+    assert prompt.splitlines() == ["画像の幅: 75px、高さ: 100px", "l3\t[5,10,50,25]\t0.91\t本文"]
+
+
+def test_render_fallback() -> None:
+    lines = [line(0, "<1>"), line(1, "日本語 & OCR")]
+    html = rebuild.render_fallback("0001R", {"lines": lines}, 2456, 3720)
+    assert '<meta name="page-size-mm" content="209.9 317.9">' in html
+    assert '<meta name="rebuild" content="fallback">' in html
+    assert '<img src="../pages/0001R.png" style="width:100%;height:100%">' in html
+    assert "position: absolute; color: transparent; white-space: nowrap" in html
+    assert 'left:0.85mm;top:1.71mm;width:7.69mm;height:2.56mm;font-size:2.56mm' in html
+    assert html.count("<span ") == len(lines)
+    assert all(f'>{escape(item["text"])}</span>' in html for item in lines)
+    assert "window.__pageReady = true;" in html
+    assert "katex" not in html
+
+
+def _make_book(tmp: str) -> Path:
+    book = Path(tmp) / "テスト" / "book-1"
+    (book / "pages").mkdir(parents=True)
+    (book / "layout").mkdir()
+    image = np.full((234, 117, 3), 255, dtype=np.uint8)
+    ok, png = cv2.imencode(".png", image)
+    assert ok
+    (book / "pages" / "0001L.png").write_bytes(png.tobytes())
+    layout = {
+        "page": "0001L", "image": "pages/0001L.png", "width": 117, "height": 234,
+        "engine": "ndlocr-lite", "lines": [line(0, "テスト")], "text": "テスト",
+    }
+    (book / "layout" / "0001L.json").write_text(json.dumps(layout), encoding="utf-8")
+    return book
+
+
+def _run(book: Path, *options: str) -> dict:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert rebuild.main(["--books-dir", str(book.parent), "--book", book.name, *options]) == 0
+    assert str(book.parent) not in out.getvalue()
+    return json.loads(out.getvalue())
+
+
+def test_haiku_response() -> None:
+    response = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="thinking", thinking="無視される"),
+            SimpleNamespace(type="text", text=' {"blocks": ['),
+            {"type": "text", "text": ']}\n'},
+        ],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=40),
+    )
+    assert rebuild._response_text(response) == ' {"blocks": []}\n'
+
+    def create(**kwargs):
+        assert kwargs["max_tokens"] == 16000
+        assert kwargs["output_config"] == {
+            "effort": "medium", "format": {"type": "json_schema", "schema": rebuild.SCHEMA},
+        }
+        content = kwargs["messages"][0]["content"]
+        assert content[0]["source"]["media_type"] == "image/jpeg"
+        assert "l0\t[10,20,100,50]\t0.91\tテスト" in content[1]["text"]
+        return response
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        raw_path = book / "html" / "0001L.haiku.json"
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(rebuild.anthropic, "Anthropic", return_value=client),
+        ):
+            for stop_reason in ("refusal", "max_tokens"):
+                response.stop_reason = stop_reason
+                summary = _run(book, "--force")
+                assert summary["fallback"] == [{"page": "0001L", "reason": stop_reason}]
+                assert summary["input_tokens"] == 100
+                assert summary["output_tokens"] == 40
+                assert summary["cost_usd"] == 0.00003
+                assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
+            response.stop_reason = "end_turn"
+            summary = _run(book, "--force")
+            assert summary["rebuilt"] == ["0001L"]
+            assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
+            assert raw_path.read_bytes() == b' {"blocks": []}\n'
+            for content, reason in [("{", "JSON"), ('{"blocks":[{}]}', "スキーマ")]:
+                response.content = [{"type": "text", "text": content}]
+                summary = _run(book, "--force")
+                assert reason in summary["fallback"][0]["reason"]
+        usage = [
+            json.loads(entry) for entry in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert [entry["stop_reason"] for entry in usage] == [
+            "refusal", "max_tokens", "end_turn", "end_turn", "end_turn",
+        ]
+        assert all(entry["stage"] == "rebuild" and entry["page"] == "0001L" for entry in usage)
+        assert all(entry["cost_usd"] == 0.00003 for entry in usage)
+
+
+def test_no_haiku_cli() -> None:
+    assert rebuild.parse_pages("2, 1-3, 0001") == [2, 1, 3]
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        (book / "pages" / "0001R.png").write_bytes((book / "pages" / "0001L.png").read_bytes())
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            summary = _run(book, "--no-haiku", "--pages", "1")
+            assert _run(book, "--no-haiku")["skipped"] == ["0001L"]
+        assert summary["pages"] == ["0001L", "0001R"]
+        assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+        assert summary["failed"] == [{"page": "0001R", "reason": "layout がありません"}]
+        assert summary["input_tokens"] == summary["output_tokens"] == 0
+        assert not (book / "usage.jsonl").exists()
+        html = (book / "html" / "0001L.html").read_text(encoding="utf-8")
+        assert '<meta name="page-size-mm" content="10.0 20.0">' in html
+        assert "テスト</span>" in html
+
+
+def test_missing_key() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None) as load_dotenv,
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book)
+        assert load_dotenv.call_count == 1
+        assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+        assert any("API キーがない" in note for note in summary["notes"])
+
+
+def test_reuse_without_key() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        html_path.parent.mkdir()
+        html_path.write_text("before", encoding="utf-8")
+        saved = html_path.with_suffix(".haiku.json")
+        data = {"blocks": [
+            block("figure", box=[5, 5, 35, 40]),
+            block("list_item", "l0"),
+        ]}
+        saved.write_text(json.dumps(data), encoding="utf-8")
+        with (
+            patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
+        ):
+            summary = _run(book, "--force", "--reuse", "--max-edge", "117")
+        assert summary["rebuilt"] == summary["reused"] == ["0001L"]
+        assert summary["fallback"] == summary["failed"] == []
+        assert summary["input_tokens"] == summary["output_tokens"] == 0
+        assert not (book / "usage.jsonl").exists()
+        assert json.loads(saved.read_text(encoding="utf-8")) == data
+        html = html_path.read_text(encoding="utf-8")
+        assert '<meta name="rebuild" content="haiku">' in html
+        assert '<p class="li">テスト</p>' in html
+        assert "padding: 0.85mm" in html
+        crop = cv2.imdecode(
+            np.fromfile(book / "figures" / "0001L-fig1.png", dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+        assert crop.shape == (70, 60, 3)
+
+
+if __name__ == "__main__":
+    test_render_haiku()
+    test_figure_sets_top_padding()
+    test_estimate_font_size_mm()
+    test_figure_box()
+    test_image_and_prompt()
+    test_render_fallback()
+    test_haiku_response()
+    test_no_haiku_cli()
+    test_missing_key()
+    test_reuse_without_key()
+    print("OK")
