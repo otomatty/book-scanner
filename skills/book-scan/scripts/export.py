@@ -44,11 +44,12 @@ def page_sort_key(page_id: str) -> tuple[int, str]:
     return int(page_id[:4]), page_id[4:]
 
 
-def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], list[str]]:
+def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], list[str], list[str]]:
     selected, skipped = [], []
     for page_id in sorted(html_ids, key=page_sort_key):
         (selected if page_id in page_ids else skipped).append(page_id)
-    return selected, skipped
+    missing = sorted(page_ids.difference(html_ids), key=page_sort_key)
+    return selected, skipped, missing
 
 
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
@@ -70,12 +71,15 @@ def resolve_books_dir(arg: str | None) -> Path:
 
 def emit_error(
     message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
+    missing: list[str] | None = None,
 ) -> int:
     summary = {"error": message}
     if notes is not None:
         summary["notes"] = notes
     if skipped:
         summary["skipped"] = skipped
+    if missing is not None:
+        summary["missing"] = missing
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1
 
@@ -103,16 +107,19 @@ def run(args: argparse.Namespace) -> int:
         path.stem: path for path in (book / "html").glob("*.html")
         if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
     }
-    if not html_files:
-        return emit_error(f"{args.book}/html にページ HTML がありません")
-
-    pages_dir = book / "pages"
-    page_ids, skipped = select_pages(
-        list(html_files), {page_id for page_id in html_files if (pages_dir / f"{page_id}.png").is_file()},
-    )
+    image_ids = {
+        path.stem for path in (book / "pages").glob("*.png")
+        if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
+    }
+    page_ids, skipped, missing = select_pages(list(html_files), image_ids)
     notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
+    notes.extend(f"{page_id}: HTML がないため PDF に入っていません" for page_id in missing)
+    if not html_files:
+        return emit_error(f"{args.book}/html にページ HTML がありません", notes, missing=missing)
     if not page_ids:
-        return emit_error(f"{args.book}/html に書き出すページ HTML がありません", notes, skipped=skipped)
+        return emit_error(
+            f"{args.book}/html に書き出すページ HTML がありません", notes, skipped=skipped, missing=missing,
+        )
 
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -124,7 +131,7 @@ def run(args: argparse.Namespace) -> int:
         try:
             browser = playwright.chromium.launch(headless=True)
         except (PlaywrightError, OSError):
-            return emit_error(INSTALL_NOTE, [*notes, INSTALL_NOTE], skipped=skipped)
+            return emit_error(INSTALL_NOTE, [*notes, INSTALL_NOTE], skipped=skipped, missing=missing)
         try:
             page = browser.new_page()
             for page_id in page_ids:
@@ -150,7 +157,9 @@ def run(args: argparse.Namespace) -> int:
                 printed = PdfReader(io.BytesIO(pdf)).pages
                 count = len(printed)
                 if count == 0:
-                    return emit_error(f"{relative} を印刷しましたがページがありません", notes, skipped=skipped)
+                    return emit_error(
+                        f"{relative} を印刷しましたがページがありません", notes, skipped=skipped, missing=missing,
+                    )
                 if count > 1:
                     notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
                 writer.add_page(printed[0])
@@ -174,6 +183,7 @@ def run(args: argparse.Namespace) -> int:
     summary = {
         "pages": page_ids,
         "skipped": skipped,
+        "missing": missing,
         "failed": [],
         "pdf": output.relative_to(book).as_posix(),
         "pdf_bytes": pdf_bytes,
@@ -182,7 +192,7 @@ def run(args: argparse.Namespace) -> int:
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return 1 if missing else 0
 
 
 def main(argv: list[str] | None = None) -> int:

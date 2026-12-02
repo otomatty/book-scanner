@@ -7,6 +7,7 @@
 # ]
 # ///
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -96,6 +97,18 @@ def test_empty_table_preserves_ocr_lines() -> None:
         assert "<table>" not in html
 
 
+def test_empty_latex_preserves_ocr_lines() -> None:
+    layout = {"lines": [line(0, "x < 2 & y"), line(1, "y > 0")]}
+    for latex in ("", " \t\n"):
+        data = {"blocks": [block("equation", "l0", "l1", latex=latex)]}
+        assert rebuild.valid_blocks(data)
+        notes = []
+        html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, notes)
+        assert "data-latex" not in html
+        assert "<p>x &lt; 2 &amp; y<br>y &gt; 0</p>" in html
+        assert notes == []
+
+
 def test_figure_sets_top_padding() -> None:
     layout = {"lines": [line(0, "図の説明", (100, 1317, 500, 1350))]}
     data = {"blocks": [
@@ -177,9 +190,19 @@ def _make_book(tmp: str) -> Path:
     layout = {
         "page": "0001L", "image": "pages/0001L.png", "width": 117, "height": 234,
         "engine": "ndlocr-lite", "lines": [line(0, "テスト")], "text": "テスト",
+        "source": {"mtime_ns": 123},
     }
     (book / "layout" / "0001L.json").write_text(json.dumps(layout), encoding="utf-8")
     return book
+
+
+def _saved_input_hashes(book: Path) -> dict[str, str]:
+    page_bytes = (book / "pages" / "0001L.png").read_bytes()
+    canonical_lines = '[{"box":[10,20,100,50],"id":"l0","text":"テスト"}]'
+    return {
+        "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
+        "layout_sha256": hashlib.sha256(canonical_lines.encode("utf-8")).hexdigest(),
+    }
 
 
 def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
@@ -244,6 +267,7 @@ def test_haiku_response() -> None:
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
                 "page_width": 117, "page_height": 234,
                 "model": "claude-haiku-5-5", "effort": "medium",
+                **_saved_input_hashes(book),
             }
             original_meta = meta_path.read_bytes()
             expected_effort = "high"
@@ -322,7 +346,7 @@ def test_reuse_without_key() -> None:
             block("list_item", "l0"),
         ]}
         saved.write_text(json.dumps(data), encoding="utf-8")
-        _write_saved_meta(saved.with_suffix(".meta.json"))
+        _write_saved_meta(saved.with_suffix(".meta.json"), **_saved_input_hashes(book))
         with (
             patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
             patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
@@ -330,7 +354,13 @@ def test_reuse_without_key() -> None:
             patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
         ):
             summary = _run(book, "--force", "--reuse", "--max-edge", "234")
+            layout_path = book / "layout" / "0001L.json"
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"]["mtime_ns"] = 456
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            after_source_change = _run(book, "--force", "--reuse", "--max-edge", "234")
         assert summary["rebuilt"] == summary["reused"] == ["0001L"]
+        assert after_source_change["rebuilt"] == after_source_change["reused"] == ["0001L"]
         assert summary["fallback"] == summary["failed"] == []
         assert summary["input_tokens"] == summary["output_tokens"] == 0
         assert not (book / "usage.jsonl").exists()
@@ -360,12 +390,15 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             missing = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path)
+            missing_hashes = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path, page_height=236)
             mismatched = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path, scale=0)
             invalid = _run(book, "--force", "--reuse")
         for summary, note in (
             (missing, "メタデータがありません"),
+            (missing_hashes, "入力のハッシュがありません"),
             (mismatched, "ページ画像の寸法が一致しません"),
             (invalid, "メタデータが壊れています"),
         ):
@@ -375,9 +408,44 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
         assert '<meta name="rebuild" content="fallback">' in (html_dir / "0001L.html").read_text(encoding="utf-8")
 
 
+def test_reuse_rejects_changed_inputs() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        (html_dir / "0001L.haiku.json").write_text('{"blocks": []}', encoding="utf-8")
+        _write_saved_meta(html_dir / "0001L.haiku.meta.json", **_saved_input_hashes(book))
+        page_path = book / "pages" / "0001L.png"
+        original_png = page_path.read_bytes()
+        ok, changed_png = cv2.imencode(".png", np.zeros((234, 117, 3), dtype=np.uint8))
+        assert ok
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            page_path.write_bytes(changed_png.tobytes())
+            changed_page = _run(book, "--force", "--reuse")
+            page_path.write_bytes(original_png)
+            layout_path = book / "layout" / "0001L.json"
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["lines"][0]["text"] = "変更後の OCR"
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_layout = _run(book, "--force", "--reuse")
+        for summary, note in (
+            (changed_page, "ページ画像のハッシュが一致しません"),
+            (changed_layout, "OCR 行のハッシュが一致しません"),
+        ):
+            assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+            assert any(note in message for message in summary["notes"])
+        assert "変更後の OCR</span>" in (html_dir / "0001L.html").read_text(encoding="utf-8")
+
+
 if __name__ == "__main__":
     test_render_haiku()
     test_empty_table_preserves_ocr_lines()
+    test_empty_latex_preserves_ocr_lines()
     test_figure_sets_top_padding()
     test_estimate_font_size_mm()
     test_figure_box()
@@ -388,4 +456,5 @@ if __name__ == "__main__":
     test_missing_key()
     test_reuse_without_key()
     test_reuse_rejects_missing_or_invalid_meta()
+    test_reuse_rejects_changed_inputs()
     print("OK")

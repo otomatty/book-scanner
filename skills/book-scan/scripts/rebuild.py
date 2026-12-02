@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
@@ -391,6 +392,9 @@ def _block_html(block: dict, texts: list[str], figure: tuple[str, float] | None)
         code = escape("\n".join(texts))
         return f"<pre><code>{code}</code></pre>"
     if kind == "equation":
+        if not block["latex"].strip():
+            equation_text = "<br>".join(escape(text) for text in texts)
+            return f"<p>{equation_text}</p>"
         latex = escape(block["latex"])
         return f'<div class="math" data-latex="{latex}"><span class="ocr">{joined}</span></div>'
     if kind == "table":
@@ -533,7 +537,7 @@ def _page_ids(pages_dir: Path, numbers: list[int] | None, notes: list[str]) -> l
     return page_ids
 
 
-def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray]:
+def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray, str]:
     layout_path = book / "layout" / f"{page_id}.json"
     if not layout_path.is_file():
         raise ValueError("layout がありません")
@@ -552,7 +556,13 @@ def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray]:
     image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if image is None:
         raise ValueError("ページ画像を読めませんでした")
-    return layout, image
+    return layout, image, hashlib.sha256(data).hexdigest()
+
+
+def _layout_sha256(lines: list[dict]) -> str:
+    fields = [{key: line[key] for key in ("id", "text", "box")} for line in lines]
+    serialized = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -566,7 +576,7 @@ def _write_text(path: Path, content: str) -> None:
 
 
 def _read_saved_response(
-    html_dir: Path, page_id: str, width: int, height: int,
+    html_dir: Path, page_id: str, width: int, height: int, input_hashes: dict[str, str],
 ) -> tuple[dict | None, float, str]:
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
     invalid_meta = "保存済み Haiku 応答のメタデータが壊れています"
@@ -587,6 +597,12 @@ def _read_saved_response(
         return None, 1.0, invalid_meta
     if (meta["page_width"], meta["page_height"]) != (width, height):
         return None, 1.0, "保存時と現在のページ画像の寸法が一致しません"
+    if any(key not in meta for key in input_hashes):
+        return None, 1.0, "保存済み Haiku 応答に入力のハッシュがありません"
+    if meta["page_sha256"] != input_hashes["page_sha256"]:
+        return None, 1.0, "保存時と現在のページ画像のハッシュが一致しません"
+    if meta["layout_sha256"] != input_hashes["layout_sha256"]:
+        return None, 1.0, "保存時と現在の OCR 行のハッシュが一致しません"
 
     path = html_dir / f"{page_id}.haiku.json"
     try:
@@ -628,12 +644,13 @@ def run(args: argparse.Namespace) -> int:
     figures, input_tokens, output_tokens = 0, 0, 0
     for page_id in pending:
         try:
-            layout, image = _read_page(book, page_id)
+            layout, image, page_sha256 = _read_page(book, page_id)
             height, width = image.shape[:2]
+            input_hashes = {"page_sha256": page_sha256, "layout_sha256": _layout_sha256(layout["lines"])}
             scale = 1.0
             data = None
             if args.reuse and not args.no_haiku:
-                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height)
+                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height, input_hashes)
                 if cache_note:
                     notes.append(f"{page_id}: {cache_note}")
             used_saved = data is not None
@@ -653,7 +670,7 @@ def run(args: argparse.Namespace) -> int:
                     client, jpeg, prompt, book, page_id, args.model, args.effort,
                     {
                         "sent_width": sent_width, "sent_height": sent_height, "scale": scale,
-                        "page_width": width, "page_height": height,
+                        "page_width": width, "page_height": height, **input_hashes,
                     },
                 )
                 input_tokens += in_tok
