@@ -6,13 +6,16 @@
 #   "cv2-enumerate-cameras",
 # ]
 # ///
+import io
 import json
+import os
 import re
 import sys
 import tempfile
 import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -181,6 +184,28 @@ def test_retake_during_save():
         assert abs(float(image.mean()) - 90) < 1
 
 
+def test_recording_retake():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, sound=False)
+        detector = FakeDetector([FakeDecision("captured", True)] * 2)
+
+        def frames():
+            yield frame(30)
+            wait_for_shots(scanner, 1)
+            assert scanner.retake() == {"retaken": True, "count": 0}
+            yield frame(80)
+
+        scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None and detector.undos == 1
+        log = book / scanner.summary()["record"] / "frames.jsonl"
+        first, event, second = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert first["i"] == 1 and first["capture"]
+        assert second["i"] == 2 and second["capture"]
+        assert event == {"event": "retake", "before_i": second["i"], "t": event["t"]}
+        assert first["t"] <= event["t"] <= second["t"]
+
+
 def test_recording_overflow():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
@@ -214,6 +239,91 @@ def test_recording_overflow():
         assert [json.loads(line)["i"] for line in log.read_text(encoding="utf-8").splitlines()] == [
             1, *range(5, count + 1),
         ]
+
+
+def test_recording_overflow_preserves_captures():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, sound=False)
+        captured = FakeDecision("captured", True)
+        ordinary = FakeDecision("settling")
+        detector = FakeDetector([ordinary, captured, ordinary, captured, ordinary, captured])
+        saving = threading.Event()
+        resume = threading.Event()
+        save_jpeg = scan.capture.save_jpeg
+
+        def delayed_save(image, path, quality=95):
+            if path.name == "000001.jpg":
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            yield frame(0)
+            assert saving.wait(5)
+            for level in range(1, 6):
+                yield frame(level)
+            resume.set()
+
+        with patch.object(scan, "RECORD_QUEUE_SIZE", 2), patch.object(scan.capture, "save_jpeg", delayed_save):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None
+        result = scanner.summary()
+        assert result["frames"] == 6 and result["record_dropped"] == 2
+        log = book / result["record"] / "frames.jsonl"
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert [entry["i"] for entry in entries] == [1, 2, 4, 6]
+        assert [entry["i"] for entry in entries if entry["capture"]] == [2, 4, 6]
+
+
+def test_scan_lock():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "example"
+        lock = book / "scan.lock"
+        with scan.scan_lock(book):
+            content = lock.read_text(encoding="utf-8")
+            metadata = json.loads(content)
+            assert metadata["pid"] == os.getpid()
+            assert datetime.fromisoformat(metadata["started_at"]).tzinfo is not None
+            output = io.StringIO()
+            with redirect_stdout(output), patch.object(scan, "make_server") as make_server:
+                assert scan.main(["--books-dir", tmp, "--book", "example", "--no-browser"]) == 1
+                make_server.assert_not_called()
+            error = json.loads(output.getvalue())["error"]
+            assert error.startswith("この本は別の撮影画面で撮影中です（scan.lock）。")
+            assert "scan.lock を削除" in error and tmp not in error
+            assert lock.read_text(encoding="utf-8") == content
+        assert not lock.exists()
+
+        for interruption in (RuntimeError, KeyboardInterrupt):
+            try:
+                with scan.scan_lock(book):
+                    raise interruption
+            except interruption:
+                pass
+            assert not lock.exists()
+
+
+def test_shot_does_not_overwrite():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        detector = FakeDetector([FakeDecision("captured", True)] * 2)
+        collision = scanner.raw_dir / "0001.jpg"
+        save_jpeg = scan.capture.save_jpeg
+
+        def save_with_collision(image, path, quality=95):
+            if not collision.exists():
+                collision.write_bytes(b"existing image")
+            return save_jpeg(image, path, quality)
+
+        with patch.object(scan.capture, "save_jpeg", save_with_collision):
+            scanner.run(nullcontext(map(frame, [30, 80])), detector, downscale, FakeConfig())
+        assert scanner.error is None and collision.read_bytes() == b"existing image"
+        result = scanner.summary()
+        assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
+        assert any("0001.jpg" in note and "0002.jpg" in note for note in result["notes"])
+        for filename, level in [("0002.jpg", 30), ("0003.jpg", 80)]:
+            assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
 
 
 def test_http():
@@ -250,6 +360,12 @@ def test_http():
                 assert request("GET", "/thumb/abc.jpg")[0] == 404
                 code, body = request("GET", "/", Host=f"localhost:{server.server_port}")
                 assert code == 200
+                html = body.decode("utf-8")
+                assert "撮影状態を確認できません（再試行中）" in html
+                poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
+                failure = poll.split("} catch {", 1)[1].split("} finally {", 1)[0]
+                assert "finish()" not in failure
+                assert "setTimeout(poll, delay)" in poll
                 token_match = re.search(rb'const token = "([A-Za-z0-9_-]+)";', body)
                 assert token_match is not None
                 token = token_match[1].decode("ascii")
@@ -293,6 +409,10 @@ if __name__ == "__main__":
     test_capture_and_recording()
     test_retake_saved()
     test_retake_during_save()
+    test_recording_retake()
     test_recording_overflow()
+    test_recording_overflow_preserves_captures()
+    test_scan_lock()
+    test_shot_does_not_overwrite()
     test_http()
     print("OK")

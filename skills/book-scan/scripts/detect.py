@@ -192,12 +192,13 @@ class Detector:
         elif features["paper_frac"] < config.paper_frac_min or not paper_count:
             state, warnings = "no_book", []
         elif features["motion"] > config.motion_max:
-            self.moved_since_capture = True
             state, warnings = "moving", []
         elif features["hand_frac"] > config.hand_max:
             state, warnings = "hand", ["hand"]
         else:
             return self._still_decision(t, features, gray, paper)
+        if state in ("dark", "no_book", "moving"):
+            self.moved_since_capture = True
         self._still_since = None
         self._page_match = None
         return Decision(state, False, warnings, features)
@@ -243,13 +244,22 @@ class Detector:
 def replay(rec: Path, config_path: Path | None = None) -> dict:
     detector = Detector(load_config(rec / "config.json" if config_path is None else config_path))
     with (rec / "frames.jsonl").open(encoding="utf-8") as log:
-        records = sorted((json.loads(line) for line in log), key=lambda row: row["t"])
+        records = [json.loads(line) for line in log]
+    # 旧形式は時刻順。イベントを含む録画はフレームと操作の書き込み順で再生する。
+    if not any("event" in row for row in records):
+        records.sort(key=lambda row: row["t"])
 
     captures = []
     recorded_captures = []
+    retakes = 0
     states: Counter[str] = Counter()
     features: dict[str, list[float]] = {"page_match": []}
     for row in records:
+        if "event" in row:
+            if row["event"] == "retake":
+                detector.undo_last()
+                retakes += 1
+            continue
         index, t, filename = row["i"], row["t"], row["file"]
         if Path(filename).name != filename:
             raise ValueError("録画フレームにはファイル名を指定してください")
@@ -272,7 +282,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     replay_indices = {shot["i"] for shot in captures}
     recorded_indices = set(recorded_captures)
     return {
-        "frames": len(records),
+        "frames": sum(states.values()),
+        "retakes": retakes,
         "captures": captures,
         "recorded_captures": recorded_captures,
         "only_replay": sorted(replay_indices - recorded_indices),

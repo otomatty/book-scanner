@@ -64,12 +64,13 @@ def find_page_regions(img: np.ndarray) -> dict:
 def _paper_bounds(small: np.ndarray) -> tuple[int, int, int, int]:
     if small.ndim == 2:
         value = small
-        saturation = 0
+        skin = False
     else:
         hsv = cv2.cvtColor(small[:, :, :3], cv2.COLOR_BGR2HSV)
-        saturation, value = hsv[:, :, 1], hsv[:, :, 2]
+        hue, saturation, value = cv2.split(hsv)
+        skin = ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
     _, bright = cv2.threshold(value, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    mask = np.where(saturation < 60, bright, 0).astype(np.uint8)
+    mask = np.where(skin, 0, bright).astype(np.uint8)
     opening = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening)
     height, width = mask.shape
@@ -222,9 +223,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def crop_shot(
-    raw_path: Path, pages_dir: Path, force: bool
-) -> tuple[dict, dict[str, list[int]], list[str]]:
+def source_fingerprint(path: Path) -> dict[str, int]:
+    stat = path.stat()
+    return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def prepare_crops(raw_path: Path) -> tuple[dict, dict[str, list[int]], dict[str, bytes]]:
     data = np.fromfile(raw_path, dtype=np.uint8)
     image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if image is None:
@@ -232,40 +236,50 @@ def crop_shot(
     regions = find_page_regions(image)
     entries = []
     sizes = {}
-    skipped = []
     pending = {}
     for region in regions["pages"]:
         page_id = raw_path.stem + region["id_suffix"]
         x0, y0, x1, y1 = region["box"]
         entries.append({"id": page_id, "box": region["box"]})
-        path = pages_dir / f"{page_id}.png"
-        if path.is_file() and not force:
-            skipped.append(page_id)
-            continue
         crop = image[y0:y1, x0:x1]
         ok, encoded = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if not ok:
             raise ValueError(f"{page_id} を PNG に符号化できませんでした")
-        pending[path] = encoded.tobytes()
+        pending[f"{page_id}.png"] = encoded.tobytes()
         sizes[page_id] = [x1 - x0, y1 - y0]
 
-    if pending:
-        with tempfile.TemporaryDirectory(dir=pages_dir) as tmp:
-            staged = Path(tmp)
-            for path, encoded in pending.items():
-                (staged / path.name).write_bytes(encoded)
-            for path in pending:
-                (staged / path.name).replace(path)
-    if force:
-        for stale in pages_dir.glob(f"{raw_path.stem}*.png"):
-            if stale not in pending and stale.is_file():
-                stale.unlink()
     meta = {"paper": regions["paper"], "gutter": regions["gutter"], "pages": entries}
-    return meta, sizes, skipped
+    return meta, sizes, pending
 
 
-def existing_page_ids(stem: str, pages_dir: Path, metadata: object) -> list[str]:
-    if not isinstance(metadata, dict) or not isinstance(metadata.get("pages"), list):
+def write_metadata(path: Path, metadata: dict) -> None:
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
+def write_crops(stem: str, pages_dir: Path, pending: dict[str, bytes]) -> None:
+    with tempfile.TemporaryDirectory(dir=pages_dir) as tmp:
+        staged = Path(tmp)
+        for name, encoded in pending.items():
+            (staged / name).write_bytes(encoded)
+        for name in pending:
+            (staged / name).replace(pages_dir / name)
+    for stale in pages_dir.glob(f"{stem}*.png"):
+        if stale.name not in pending and stale.is_file():
+            stale.unlink()
+
+
+def existing_page_ids(
+    stem: str, pages_dir: Path, metadata: object, source: dict[str, int],
+) -> list[str]:
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("complete") is not True
+        or metadata.get("source") != source
+        or not isinstance(metadata.get("pages"), list)
+    ):
         return []
     entries = metadata["pages"]
     if not all(isinstance(page, dict) for page in entries):
@@ -309,30 +323,29 @@ def run(args: argparse.Namespace) -> int:
     skipped: list[str] = []
     failed: list[str] = []
     notes: list[str] = []
-    changed = False
     for raw_path in shots:
-        if not args.force:
-            page_ids = existing_page_ids(raw_path.stem, pages_dir, metadata.get(raw_path.stem))
-            if page_ids:
-                skipped.extend(page_ids)
-                continue
         try:
-            meta, shot_sizes, shot_skipped = crop_shot(raw_path, pages_dir, args.force)
+            stem = raw_path.stem
+            source = source_fingerprint(raw_path)
+            if not args.force:
+                page_ids = existing_page_ids(stem, pages_dir, metadata.get(stem), source)
+                if page_ids:
+                    skipped.extend(page_ids)
+                    continue
+            meta, shot_sizes, pending = prepare_crops(raw_path)
+            metadata[stem] = {**meta, "source": source, "complete": False}
+            write_metadata(meta_path, metadata)
+            write_crops(stem, pages_dir, pending)
+            if source_fingerprint(raw_path) != source:
+                raise ValueError("切り出し中に撮影画像が変更されました")
+            completed = {**metadata, stem: {**metadata[stem], "complete": True}}
+            write_metadata(meta_path, completed)
+            metadata = completed
         except (OSError, ValueError, cv2.error) as exc:
             failed.append(raw_path.stem)
             notes.append(f"{args.book}/raw/{raw_path.name} の切り出しに失敗しました（{safe_message(exc)}）")
             continue
-        if metadata.get(raw_path.stem) != meta:
-            metadata[raw_path.stem] = meta
-            changed = True
         sizes.update(shot_sizes)
-        skipped.extend(shot_skipped)
-
-    if changed:
-        with tempfile.TemporaryDirectory(dir=pages_dir) as tmp:
-            staged = Path(tmp) / "pages.json"
-            staged.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            staged.replace(meta_path)
     summary = {
         "pages": list(sizes),
         "skipped": skipped,

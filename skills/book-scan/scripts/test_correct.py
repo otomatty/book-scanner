@@ -7,10 +7,12 @@
 # ///
 import io
 import json
+import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -79,15 +81,23 @@ def test_find_page_regions_with_hands_and_no_gutter_shadow() -> None:
     assert abs(bottom - y1) <= 24
 
 
+def test_find_page_regions_with_yellow_page() -> None:
+    spread, (x0, y0, x1, y1), gutter = make_spread()
+    spread[y0:y1, x0:gutter - 2] = (120, 230, 245)
+    result = correct.find_page_regions(spread)
+    assert all(abs(got - expected) <= 24 for got, expected in zip(result["paper"], (x0, y0, x1, y1)))
+    assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
+
+
 def write_jpeg(path: Path, image: np.ndarray) -> None:
     ok, encoded = cv2.imencode(".jpg", image)
     assert ok
     path.write_bytes(encoded.tobytes())
 
 
-def run_correct(args: list[str]) -> dict:
+def run_correct(args: list[str], expected_code: int = 0) -> dict:
     with redirect_stdout(io.StringIO()) as stdout:
-        assert correct.main(args) == 0
+        assert correct.main(args) == expected_code
     return json.loads(stdout.getvalue())
 
 
@@ -106,7 +116,11 @@ def test_main() -> None:
         assert summary["pages"] == page_ids
         assert summary["skipped"] == summary["failed"] == []
         pages = book / "pages"
-        metadata = json.loads((pages / "pages.json").read_text(encoding="utf-8"))
+        meta_path = pages / "pages.json"
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        shot_stat = shot.stat()
+        assert metadata["0001"]["source"] == {"bytes": shot_stat.st_size, "mtime_ns": shot_stat.st_mtime_ns}
+        assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
             page_id = entry["id"]
@@ -122,14 +136,32 @@ def test_main() -> None:
 
         (pages / "0001R.png").unlink()
         summary = run_correct(args)
-        assert summary["pages"] == ["0001R"]
-        assert summary["skipped"] == ["0001L"]
+        assert summary["pages"] == page_ids
+        assert summary["skipped"] == []
+
+        def fail_during_write(stem: str, pages_dir: Path, pending: dict[str, bytes]) -> None:
+            current = json.loads(meta_path.read_text(encoding="utf-8"))[stem]
+            assert current["complete"] is False
+            assert sorted(pending) == ["0001L.png", "0001R.png"]
+            (pages_dir / "0001L.png").write_bytes(b"partial")
+            raise OSError("interrupted write")
+
+        with patch.object(correct, "write_crops", side_effect=fail_during_write):
+            summary = run_correct([*args, "--force"], expected_code=1)
+        assert summary["failed"] == ["0001"]
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["0001"]["complete"] is False
+        summary = run_correct(args)
+        assert summary["pages"] == page_ids
+        assert summary["skipped"] == []
+        assert (pages / "0001L.png").read_bytes() != b"partial"
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["0001"]["complete"] is True
 
         write_jpeg(shot, make_single()[0])
-        summary = run_correct([*args, "--force"])
+        os.utime(shot, ns=(shot_stat.st_atime_ns, shot_stat.st_mtime_ns + 2_000_000_000))
+        summary = run_correct(args)
         assert summary["pages"] == ["0001"]
         assert sorted(path.name for path in pages.glob("*.png")) == ["0001.png"]
-        metadata = json.loads((pages / "pages.json").read_text(encoding="utf-8"))
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         assert metadata["0001"]["gutter"] is None
         assert metadata["0001"]["pages"][0]["id"] == "0001"
 
@@ -137,5 +169,6 @@ def test_main() -> None:
 if __name__ == "__main__":
     test_find_page_regions()
     test_find_page_regions_with_hands_and_no_gutter_shadow()
+    test_find_page_regions_with_yellow_page()
     test_main()
     print("OK")

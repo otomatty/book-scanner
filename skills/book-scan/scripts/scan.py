@@ -101,6 +101,7 @@ class Scanner:
         self.shots = []
         self.thumbs = {}
         self.retaken = []
+        self.notes = []
         self.states = Counter()
         self.warning_counts = Counter()
         self.frames = 0
@@ -109,7 +110,7 @@ class Scanner:
         self.next_index = 1
         self.pending = {}
         self.save_queue = deque()
-        self.record_queue = deque(maxlen=RECORD_QUEUE_SIZE)
+        self.record_queue = deque()
         self.input_done = False
 
     def stop(self, reason: str) -> None:
@@ -158,6 +159,7 @@ class Scanner:
                 "shots": list(self.shots),
                 "count": len(self.shots),
                 "retaken": list(self.retaken),
+                "notes": list(self.notes),
                 "states": dict(self.states),
                 "warnings": dict(self.warning_counts),
                 "frames": self.frames,
@@ -191,6 +193,11 @@ class Scanner:
             self.detector.undo_last()
             self.next_index = index
             self.retaken.append(filename)
+            if self.record:
+                self.record_queue.append((None, {
+                    "event": "retake", "before_i": self.frames + 1, "t": self._elapsed(),
+                }))
+                self.changed.notify_all()
             return {"retaken": True, "count": len(self.shots)}
 
     def run(self, source, detector, downscale, config) -> None:
@@ -218,9 +225,8 @@ class Scanner:
                             frame = next(frames)
                         except StopIteration:
                             break
-                        t = time.monotonic() - self.started
                         small = downscale(frame)
-                        self._process(t, frame, small)
+                        self._process(frame, small)
         except Exception as exc:
             self._fail(exc)
         finally:
@@ -234,10 +240,11 @@ class Scanner:
                 worker.join()
             self.done.set()
 
-    def _process(self, t: float, frame: np.ndarray, small: np.ndarray) -> None:
+    def _process(self, frame: np.ndarray, small: np.ndarray) -> None:
         with self.changed:
             if self.stop_event.is_set():
                 return
+            t = self._elapsed()
             decision = self.detector.update(t, small)
             self.preview = small
             self.state = decision.state
@@ -260,9 +267,7 @@ class Scanner:
                 self.pending[index] = shot
                 self.save_queue.append(shot)
             if self.record:
-                if len(self.record_queue) == self.record_queue.maxlen:
-                    self.record_dropped += 1
-                self.record_queue.append((small, {
+                self._queue_record_frame(small, {
                     "i": self.frames,
                     "t": t,
                     "file": f"{self.frames:06d}.jpg",
@@ -270,8 +275,22 @@ class Scanner:
                     "capture": bool(decision.capture),
                     "warnings": self.warnings,
                     "features": self.features,
-                }))
+                })
             self.changed.notify_all()
+
+    def _queue_record_frame(self, small: np.ndarray, entry: dict) -> None:
+        if len(self.record_queue) >= RECORD_QUEUE_SIZE:
+            # 撮影フレームと操作イベントは再生に必要なのでキューに残す。
+            for index, (_, queued) in enumerate(self.record_queue):
+                if queued.get("capture") is False:
+                    del self.record_queue[index]
+                    self.record_dropped += 1
+                    break
+            else:
+                if not entry["capture"]:
+                    self.record_dropped += 1
+                    return
+        self.record_queue.append((small, entry))
 
     def _write(self, queue: deque, write) -> None:
         def items():
@@ -297,7 +316,6 @@ class Scanner:
             fd, name = tempfile.mkstemp(suffix=".tmp", dir=self.raw_dir)
             os.close(fd)
             temporary = Path(name)
-            filename = shot.info["file"]
             try:
                 capture.save_jpeg(shot.frame, temporary)
                 height, width = shot.small.shape[:2]
@@ -307,7 +325,28 @@ class Scanner:
                 with self.changed:
                     if self.pending.get(shot.index) is not shot:
                         continue
-                    temporary.rename(self.raw_dir / filename)
+                    index = shot.index
+                    if self.shots:
+                        index = max(index, int(Path(self.shots[-1]["file"]).stem) + 1)
+                    while True:
+                        if index > 9999:
+                            raise RuntimeError("撮影番号が 9999 を超えました")
+                        filename = f"{index:04d}.jpg"
+                        destination = self.raw_dir / filename
+                        if not destination.exists():
+                            try:
+                                temporary.rename(destination)
+                            except FileExistsError:
+                                pass
+                            else:
+                                break
+                        index += 1
+                    if filename != shot.info["file"]:
+                        self.notes.append(
+                            f"撮影番号が重複したため {shot.info['file']} を {filename} に変更しました"
+                        )
+                        shot.info["file"] = filename
+                    self.next_index = max(self.next_index, index + 1)
                     del self.pending[shot.index]
                     self.shots.append(shot.info)
                     self.thumbs[filename] = thumbnail
@@ -331,7 +370,8 @@ class Scanner:
             self.record_dir = directory
         with (directory / "frames.jsonl").open("w", encoding="utf-8", newline="\n") as log:
             for small, entry in items:
-                capture.save_jpeg(small, directory / entry["file"], quality=80)
+                if small is not None:
+                    capture.save_jpeg(small, directory / entry["file"], quality=80)
                 log.write(json_text(entry) + "\n")
 
 
@@ -505,7 +545,7 @@ const state = el("state"), count = el("count"), fps = el("fps"), warnings = el("
 const thumbs = el("thumbs"), stop = el("stop"), retake = el("retake"), audio = el("audio");
 const error = el("error");
 let sound, previousCount = 0, previousShots = "", stopped = false;
-let actionPending = false, actionVersion = 0, failures = 0, flashTimer;
+let actionPending = false, actionVersion = 0, flashTimer;
 
 function showError(message) {
   error.textContent = message;
@@ -568,11 +608,11 @@ function updateThumbnails(names) {
 async function poll() {
   if (stopped) return;
   const version = actionVersion;
+  let delay = 300;
   try {
     const response = await fetch("/api/status", {cache: "no-store"});
     if (!response.ok) throw new Error();
     const status = await response.json();
-    failures = 0;
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
     updateThumbnails(status.shots);
@@ -604,9 +644,14 @@ async function poll() {
       image.src = "/preview.jpg?v=" + Date.now();
     }
   } catch {
-    if (++failures >= 3) finish();
+    delay = 1000;
+    if (!stopped && version === actionVersion) {
+      state.textContent = "撮影状態を確認できません（再試行中）";
+      state.dataset.state = "";
+      fps.textContent = warnings.textContent = "";
+    }
   } finally {
-    if (!stopped) setTimeout(poll, 300);
+    if (!stopped) setTimeout(poll, delay);
   }
 }
 
@@ -657,9 +702,34 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@contextmanager
+def scan_lock(book_dir: Path):
+    book_dir.mkdir(parents=True, exist_ok=True)
+    path = book_dir / "scan.lock"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError as exc:
+        raise RuntimeError(
+            "この本は別の撮影画面で撮影中です（scan.lock）。"
+            "撮影を終了してもロックが残っている場合は、本のフォルダ内の scan.lock を削除してください。"
+        ) from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as lock:
+            lock.write(json_text({
+                "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
+            }) + "\n")
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def run(args: argparse.Namespace) -> int:
     scanner = Scanner(capture.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record)
+    with scan_lock(scanner.book_dir):
+        return _run_locked(scanner, args)
 
+
+def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
     def read():
         try:
             import detect
@@ -692,6 +762,8 @@ def run(args: argparse.Namespace) -> int:
             scanner.stop("interrupt")
         finally:
             if reader.ident is not None:
+                if not scanner.done.is_set() and not scanner.stop_event.is_set():
+                    scanner.stop("error")
                 scanner.done.wait()
                 reader.join()
             server.shutdown()
@@ -699,7 +771,6 @@ def run(args: argparse.Namespace) -> int:
     if scanner.error is not None:
         raise scanner.error
     summary = json_text(scanner.summary())
-    scanner.book_dir.mkdir(parents=True, exist_ok=True)
     with (scanner.book_dir / "scan_log.jsonl").open("a", encoding="utf-8", newline="\n") as log:
         log.write(summary + "\n")
     print(summary, flush=True)

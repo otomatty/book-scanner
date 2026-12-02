@@ -74,9 +74,26 @@ def test_render_haiku() -> None:
     assert any("存在しない line_id が 1 件" in note for note in notes)
     assert "katex@0.16.22/dist/katex.min.css" in html
     assert "katex@0.16.22/dist/katex.min.js" in html
+    assert "white-space: pre-wrap; overflow-wrap: anywhere;" in html
     assert "page.scrollHeight > page.clientHeight + 1" in html
+    assert "page.scrollWidth > page.clientWidth + 1" in html
+    assert 'page.querySelectorAll("pre, table")' in html
+    assert "block.scrollWidth > block.clientWidth + 1" in html
+    assert 'document.body.dataset.overflow = "1"' in html
     assert "document.body.dataset.fitScale" in html
     assert "window.__pageReady = true;" in html
+
+
+def test_empty_table_preserves_ocr_lines() -> None:
+    layout = {"lines": [line(0, "<項目>"), line(1, "値 & 単位")]}
+    for rows, ids, expected in (
+        ([], ["l0"], "&lt;項目&gt;"),
+        ([["", ""], [""]], ["l0", "l1"], "&lt;項目&gt;<br>値 &amp; 単位"),
+    ):
+        data = {"blocks": [block("table", *ids, table_rows=rows, box=[10, 10, 80, 50])]}
+        html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, [])
+        assert f'<p class="table-text">{expected}</p>' in html
+        assert "<table>" not in html
 
 
 def test_figure_sets_top_padding() -> None:
@@ -165,10 +182,11 @@ def _make_book(tmp: str) -> Path:
     return book
 
 
-def _run(book: Path, *options: str) -> dict:
+def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        assert rebuild.main(["--books-dir", str(book.parent), "--book", book.name, *options]) == 0
+        status = rebuild.main(["--books-dir", str(book.parent), "--book", book.name, *options])
+    assert status == expected_status
     assert str(book.parent) not in out.getvalue()
     return json.loads(out.getvalue())
 
@@ -184,11 +202,12 @@ def test_haiku_response() -> None:
         usage=SimpleNamespace(input_tokens=100, output_tokens=40),
     )
     assert rebuild._response_text(response) == ' {"blocks": []}\n'
+    expected_effort = "medium"
 
     def create(**kwargs):
         assert kwargs["max_tokens"] == 16000
         assert kwargs["output_config"] == {
-            "effort": "medium", "format": {"type": "json_schema", "schema": rebuild.SCHEMA},
+            "effort": expected_effort, "format": {"type": "json_schema", "schema": rebuild.SCHEMA},
         }
         content = kwargs["messages"][0]["content"]
         assert content[0]["source"]["media_type"] == "image/jpeg"
@@ -200,6 +219,7 @@ def test_haiku_response() -> None:
         book = _make_book(tmp)
         html_path = book / "html" / "0001L.html"
         raw_path = book / "html" / "0001L.haiku.json"
+        meta_path = raw_path.with_suffix(".meta.json")
         with (
             patch.object(rebuild, "load_dotenv", return_value=None),
             patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
@@ -213,26 +233,36 @@ def test_haiku_response() -> None:
                 assert summary["output_tokens"] == 40
                 assert summary["cost_usd"] == 0.00003
                 assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
+                assert not raw_path.exists()
+                assert not meta_path.exists()
             response.stop_reason = "end_turn"
             summary = _run(book, "--force")
             assert summary["rebuilt"] == ["0001L"]
             assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
-            meta_path = raw_path.with_suffix(".meta.json")
             assert json.loads(meta_path.read_text(encoding="utf-8")) == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
                 "page_width": 117, "page_height": 234,
                 "model": "claude-haiku-5-5", "effort": "medium",
             }
-            for content, reason in [("{", "JSON"), ('{"blocks":[{}]}', "スキーマ")]:
+            original_meta = meta_path.read_bytes()
+            expected_effort = "high"
+            for content, stop_reason, reason in [
+                ('{"blocks":[]}', "max_tokens", "max_tokens"),
+                ("{", "end_turn", "JSON"),
+                ('{"blocks":[{}]}', "end_turn", "スキーマ"),
+            ]:
+                response.stop_reason = stop_reason
                 response.content = [{"type": "text", "text": content}]
-                summary = _run(book, "--force")
+                summary = _run(book, "--force", "--effort", "high")
                 assert reason in summary["fallback"][0]["reason"]
+                assert raw_path.read_bytes() == b' {"blocks": []}\n'
+                assert meta_path.read_bytes() == original_meta
         usage = [
             json.loads(entry) for entry in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         assert [entry["stop_reason"] for entry in usage] == [
-            "refusal", "max_tokens", "end_turn", "end_turn", "end_turn",
+            "refusal", "max_tokens", "end_turn", "max_tokens", "end_turn", "end_turn",
         ]
         assert all(entry["stage"] == "rebuild" and entry["page"] == "0001L" for entry in usage)
         assert all(entry["cost_usd"] == 0.00003 for entry in usage)
@@ -244,8 +274,8 @@ def test_no_haiku_cli() -> None:
         book = _make_book(tmp)
         (book / "pages" / "0001R.png").write_bytes((book / "pages" / "0001L.png").read_bytes())
         with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
-            summary = _run(book, "--no-haiku", "--pages", "1")
-            assert _run(book, "--no-haiku")["skipped"] == ["0001L"]
+            summary = _run(book, "--no-haiku", "--pages", "1", expected_status=1)
+            assert _run(book, "--no-haiku", expected_status=1)["skipped"] == ["0001L"]
         assert summary["pages"] == ["0001L", "0001R"]
         assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
         assert summary["failed"] == [{"page": "0001R", "reason": "layout がありません"}]
@@ -347,6 +377,7 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
 
 if __name__ == "__main__":
     test_render_haiku()
+    test_empty_table_preserves_ocr_lines()
     test_figure_sets_top_padding()
     test_estimate_font_size_mm()
     test_figure_box()

@@ -21,10 +21,20 @@ PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 
 
 def convert_ndlocr(raw: dict, page_id: str, width: int, height: int) -> dict:
+    contents = raw["contents"]
+    if not isinstance(contents, list) or width <= 0 or height <= 0:
+        raise ValueError("NDLOCR-Lite の出力形式が不正です")
     lines = []
-    for block, entries in enumerate(raw["contents"]):
+    for block, entries in enumerate(contents):
+        if not isinstance(entries, list):
+            raise ValueError("NDLOCR-Lite の行の配列が不正です")
         for entry in entries:
-            xs, ys = zip(*entry["boundingBox"])
+            points = entry["boundingBox"]
+            if not isinstance(points, list) or not points or any(
+                not isinstance(point, list) or len(point) != 2 for point in points
+            ):
+                raise ValueError("NDLOCR-Lite の矩形座標が不正です")
+            xs, ys = zip(*points)
             order = len(lines)
             lines.append({
                 "id": f"l{order}",
@@ -71,10 +81,24 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def save_page(page_id: str, output: Path, layout_dir: Path) -> dict:
+def source_fingerprint(path: Path) -> dict[str, int]:
+    stat = path.stat()
+    return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def layout_matches(path: Path, source: dict[str, int]) -> bool:
+    try:
+        layout = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(layout, dict) and layout.get("source") == source
+
+
+def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, int]) -> dict:
     raw = json.loads((output / f"{page_id}.json").read_text(encoding="utf-8"))
     imginfo = raw["imginfo"]
     layout = convert_ndlocr(raw, page_id, int(imginfo["img_width"]), int(imginfo["img_height"]))
+    layout["source"] = source
     lines = layout["lines"]
     mean_confidence = sum(line["confidence"] for line in lines) / len(lines) if lines else None
     archive_dir = layout_dir / "ndlocr"
@@ -93,7 +117,7 @@ def save_page(page_id: str, output: Path, layout_dir: Path) -> dict:
 
 
 def recognize(
-    inputs: list[Path], layout_dir: Path, book_id: str,
+    inputs: dict[Path, dict[str, int]], layout_dir: Path, book_id: str,
     stats: dict, failed: list[str], notes: list[str],
 ) -> float:
     with tempfile.TemporaryDirectory() as tmp:
@@ -101,16 +125,18 @@ def recognize(
         output = Path(tmp) / "out"
         source.mkdir()
         output.mkdir()
-        ready = []
-        for path in inputs:
+        ready = {}
+        for path, fingerprint in inputs.items():
             try:
                 shutil.copyfile(path, source / path.name)
-            except OSError as exc:
+                if source_fingerprint(path) != fingerprint:
+                    raise ValueError("コピー中にページ画像が変更されました")
+            except (OSError, ValueError) as exc:
                 failed.append(path.stem)
                 notes.append(f"{book_id}/pages/{path.name} をコピーできませんでした（{safe_message(exc)}）")
                 (source / path.name).unlink(missing_ok=True)
             else:
-                ready.append(path.stem)
+                ready[path.stem] = fingerprint
         if not ready:
             return 0.0
 
@@ -134,14 +160,12 @@ def recognize(
             return time.perf_counter() - started
         ndlocr_s = time.perf_counter() - started
         if result.returncode != 0:
-            failed.extend(ready)
             notes.append(f"NDLOCR-Lite が終了コード {result.returncode} で失敗しました")
-            return ndlocr_s
 
-        for page_id in ready:
+        for page_id, fingerprint in ready.items():
             try:
-                stats[page_id] = save_page(page_id, output, layout_dir)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+                stats[page_id] = save_page(page_id, output, layout_dir, fingerprint)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                 failed.append(page_id)
                 notes.append(f"{book_id}/layout/{page_id}.json を作れませんでした（{safe_message(exc)}）")
         return ndlocr_s
@@ -157,16 +181,22 @@ def run(args: argparse.Namespace) -> int:
     if not images:
         return emit_error(f"{args.book}/pages にページ画像がありません")
     layout_dir = book / "layout"
-    inputs = []
+    inputs = {}
     skipped = []
-    for path in images:
-        if not args.force and (layout_dir / f"{path.stem}.json").is_file():
-            skipped.append(path.stem)
-        else:
-            inputs.append(path)
-    stats: dict = {}
     failed: list[str] = []
     notes: list[str] = []
+    for path in images:
+        try:
+            fingerprint = source_fingerprint(path)
+        except OSError as exc:
+            failed.append(path.stem)
+            notes.append(f"{args.book}/pages/{path.name} の情報を読めませんでした（{safe_message(exc)}）")
+            continue
+        if not args.force and layout_matches(layout_dir / f"{path.stem}.json", fingerprint):
+            skipped.append(path.stem)
+        else:
+            inputs[path] = fingerprint
+    stats: dict = {}
     ndlocr_s = recognize(inputs, layout_dir, args.book, stats, failed, notes) if inputs else 0.0
     summary = {
         "pages": list(stats),

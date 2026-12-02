@@ -80,6 +80,20 @@ def test_hand() -> None:
     assert decisions[-1].features["hand_frac"] == 0
 
 
+def test_page_after_dark_or_no_book() -> None:
+    first, second = page(), page(1)
+    for blank, state in ((np.zeros_like(first), "dark"), (np.full_like(first, 60), "no_book")):
+        for returned, expected in ((first, "same_page"), (second, "captured")):
+            detector = detect.Detector(detect.Config(motion_max=1.0))
+            assert sum(d.capture for d in hold(detector, first, 0)) == 1
+            assert detector.update(1, blank).state == state
+            decisions = hold(detector, returned, 2)
+            assert decisions[0].features["motion"] < detector.config.motion_max
+            assert decisions[0].state == "settling"
+            assert decisions[-1].state == expected
+            assert sum(d.capture for d in decisions) == (expected == "captured")
+
+
 def test_page_change_and_undo() -> None:
     detector = detect.Detector(detect.Config())
     first, second = page(), page(1)
@@ -203,6 +217,7 @@ def test_replay() -> None:
         )
         summary = detect.replay(rec)
         assert summary["frames"] == 8
+        assert summary["retakes"] == 0
         assert summary["captures"] == [{"i": 6, "t": 0.625}]
         assert summary["recorded_captures"] == [7]
         assert summary["only_replay"] == [6]
@@ -236,14 +251,40 @@ def test_replay() -> None:
         assert matches["min"] >= detect.Config().same_page_min_inliers
 
 
+def test_replay_retake() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "config.json").write_text('{"still_s": 0.25}', encoding="utf-8")
+        ok, jpeg = cv2.imencode(".jpg", page())
+        assert ok
+        with (rec / "frames.jsonl").open("w", encoding="utf-8") as log:
+            for index in range(1, 9):
+                t = (index - 1) * 0.125
+                if index == 5:
+                    log.write(json.dumps({"event": "retake", "before_i": index, "t": t}) + "\n")
+                filename = f"{index:06d}.jpg"
+                (rec / filename).write_bytes(jpeg.tobytes())
+                log.write(json.dumps({
+                    "i": index, "t": t, "file": filename, "capture": index in (3, 7),
+                }) + "\n")
+        summary = detect.replay(rec)
+        assert summary["frames"] == 8
+        assert summary["retakes"] == 1
+        assert summary["captures"] == [{"i": 3, "t": 0.25}, {"i": 7, "t": 0.75}]
+        assert summary["recorded_captures"] == [3, 7]
+        assert summary["only_replay"] == summary["only_recorded"] == []
+
+
 if __name__ == "__main__":
     test_first_capture()
     test_dark_and_no_book()
     test_hand()
+    test_page_after_dark_or_no_book()
     test_page_change_and_undo()
     test_dedupe_window()
     test_exposure_change()
     test_min_interval()
     test_load_config()
     test_replay()
+    test_replay_retake()
     print("OK")

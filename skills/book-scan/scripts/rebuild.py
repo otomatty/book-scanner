@@ -86,12 +86,18 @@ KATEX_SCRIPT = """\
     if (window.__pageReady) return;
     clearTimeout(timeout);
     const page = document.querySelector(".page");
+    const blocks = Array.from(page.querySelectorAll("pre, table"));
+    const overflows = () =>
+      page.scrollHeight > page.clientHeight + 1 ||
+      page.scrollWidth > page.clientWidth + 1 ||
+      blocks.some(block => block.scrollWidth > block.clientWidth + 1);
     const originalSize = parseFloat(getComputedStyle(page).fontSize);
     let scale = 1;
-    while (page.scrollHeight > page.clientHeight + 1 && scale > 0.6) {
+    while (scale > 0.6 && overflows()) {
       scale = Math.max(0.6, scale * 0.96);
       page.style.fontSize = (originalSize * scale) + "px";
     }
+    if (overflows()) document.body.dataset.overflow = "1";
     document.body.dataset.fitScale = String(scale);
     window.__pageReady = true;
   }
@@ -131,6 +137,7 @@ FLOW_CSS = """\
 .li { padding-left: 1em; }
 .caption, .footnote, .running { font-size: 0.8em; }
 .running { color: #666; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 table { border-collapse: collapse; margin-bottom: 0.5em; }
 td { border: 1px solid #888; padding: 0.1em 0.3em; }
 figure img { max-width: 100%; height: auto; display: block; }
@@ -310,23 +317,22 @@ def request_haiku(
             "elapsed_s": round(elapsed, 3),
             "stop_reason": stop_reason,
         }, ensure_ascii=False) + "\n")
-    content = _response_text(response)
-    if content:
-        html_dir = book / "html"
-        meta_path = html_dir / f"{page_id}.haiku.meta.json"
-        meta = json.dumps({**image_meta, "model": model, "effort": effort})
-        # Publish metadata last so an interrupted write cannot leave old coordinates in use.
-        meta_path.unlink(missing_ok=True)
-        _write_text(html_dir / f"{page_id}.haiku.json", content)
-        _write_text(meta_path, meta)
     if stop_reason in ("refusal", "max_tokens"):
         return None, stop_reason, in_tok, out_tok
+    content = _response_text(response)
     try:
         data = json.loads(content)
     except ValueError:
         return None, "Haiku の応答を JSON として読めませんでした", in_tok, out_tok
     if not valid_blocks(data):
         return None, "Haiku の応答がスキーマに合いませんでした", in_tok, out_tok
+    html_dir = book / "html"
+    meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    meta = json.dumps({**image_meta, "model": model, "effort": effort})
+    # Publish metadata last so an interrupted write cannot leave old coordinates in use.
+    meta_path.unlink(missing_ok=True)
+    _write_text(html_dir / f"{page_id}.haiku.json", content)
+    _write_text(meta_path, meta)
     return data, "", in_tok, out_tok
 
 
@@ -388,6 +394,9 @@ def _block_html(block: dict, texts: list[str], figure: tuple[str, float] | None)
         latex = escape(block["latex"])
         return f'<div class="math" data-latex="{latex}"><span class="ocr">{joined}</span></div>'
     if kind == "table":
+        if not any(cell for row in block["table_rows"] for cell in row):
+            table_text = "<br>".join(escape(text) for text in texts)
+            return f'<p class="table-text">{table_text}</p>'
         rows = []
         for row in block["table_rows"]:
             cells = "".join(f"<td>{escape(cell)}</td>" for cell in row)
@@ -680,7 +689,7 @@ def run(args: argparse.Namespace) -> int:
         "elapsed_s": round(time.perf_counter() - started, 3),
         "notes": notes,
     }, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return 1 if failed else 0
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
