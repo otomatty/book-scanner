@@ -19,8 +19,10 @@ import numpy as np  # noqa: E402
 
 def test_is_settled() -> None:
     assert capture.is_settled([1.0] * 7) is False
-    assert capture.is_settled([10.0, 10.9] * 4) is True
-    assert capture.is_settled([10.0, 11.0] * 4) is False
+    assert capture.is_settled([1.0] * 8) is False
+    assert capture.is_settled([19.9] + [20.0] * 7) is False
+    assert capture.is_settled([20.0, 20.9] * 4) is True
+    assert capture.is_settled([20.0, 21.0] * 4) is False
     assert capture.is_settled([0.0, 100.0] + [50.0] * 8) is True
 
 

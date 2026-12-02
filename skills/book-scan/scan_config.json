@@ -1,0 +1,18 @@
+{
+  "dark_max": 40,
+  "paper_v_min": 150,
+  "paper_s_max": 60,
+  "paper_frac_min": 0.15,
+  "motion_pixel_diff": 18,
+  "motion_max": 0.004,
+  "edge_margin": 0.12,
+  "skin_s_min": 40,
+  "skin_s_max": 180,
+  "skin_v_min": 60,
+  "hand_max": 0.01,
+  "still_s": 0.6,
+  "same_page_min_inliers": 80,
+  "orb_features": 1500,
+  "min_interval_s": 1.0,
+  "dedupe_window": 3
+}

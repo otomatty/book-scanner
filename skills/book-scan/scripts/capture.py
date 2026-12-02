@@ -111,11 +111,14 @@ class Camera:
                 return elapsed
 
 
-def is_settled(values: list[float], window: int = 8, tol: float = 1.0) -> bool:
+def is_settled(
+    values: list[float], window: int = 8, tol: float = 1.0, min_level: float = 20.0
+) -> bool:
     if len(values) < window:
         return False
     recent = values[-window:]
-    return max(recent) - min(recent) < tol
+    low = min(recent)
+    return low >= min_level and max(recent) - low < tol
 
 
 def next_index(raw_dir: Path) -> int:
