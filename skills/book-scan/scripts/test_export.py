@@ -28,6 +28,14 @@ def test_select_pages() -> None:
     assert export.select_pages(["0001L"], {"0001L", "0001R"}) == (["0001L"], [], ["0001R"])
 
 
+def test_overflow_and_exit_code() -> None:
+    assert 'document.body.dataset.overflow === "1"' in export.PAGE_OVERFLOW_JS
+    assert export.exit_code([], []) == 0
+    assert export.exit_code(["0001L"], []) == 1
+    assert export.exit_code([], ["0001R"]) == 1
+    assert export.exit_code(["0001L"], ["0001R"]) == 1
+
+
 def test_export_reports_missing_when_no_html() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "sample"
@@ -60,6 +68,7 @@ def test_read_page_size_mm() -> None:
 if __name__ == "__main__":
     test_page_sort_key()
     test_select_pages()
+    test_overflow_and_exit_code()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()
     print("OK")

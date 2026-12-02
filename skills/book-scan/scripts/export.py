@@ -22,6 +22,7 @@ from pathlib import Path
 
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
+PAGE_OVERFLOW_JS = 'document.body.dataset.overflow === "1"'
 INSTALL_NOTE = (
     "Chromium を起動できませんでした。"
     "uv run --with playwright python -m playwright install chromium を実行してください"
@@ -52,6 +53,10 @@ def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], li
     return selected, skipped, missing
 
 
+def exit_code(missing: list[str], overflow: list[str]) -> int:
+    return 1 if missing or overflow else 0
+
+
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
     parser = PageSizeParser()
     parser.feed(html_text)
@@ -71,7 +76,7 @@ def resolve_books_dir(arg: str | None) -> Path:
 
 def emit_error(
     message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
-    missing: list[str] | None = None,
+    missing: list[str] | None = None, overflow: list[str] | None = None,
 ) -> int:
     summary = {"error": message}
     if notes is not None:
@@ -80,6 +85,8 @@ def emit_error(
         summary["skipped"] = skipped
     if missing is not None:
         summary["missing"] = missing
+    if overflow is not None:
+        summary["overflow"] = overflow
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1
 
@@ -127,6 +134,7 @@ def run(args: argparse.Namespace) -> int:
     from pypdf import PdfReader, PdfWriter
 
     writer = PdfWriter()
+    overflow = []
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
@@ -147,6 +155,9 @@ def run(args: argparse.Namespace) -> int:
                     page.wait_for_function("window.__pageReady === true", timeout=15_000)
                 except PlaywrightTimeoutError:
                     notes.append(f"{relative} の準備を 15 秒待ち、そのまま印刷しました")
+                if page.evaluate(PAGE_OVERFLOW_JS):
+                    overflow.append(page_id)
+                    notes.append(f"{page_id}: 縮小しても収まらず、一部が切れている可能性があります")
                 pdf = page.pdf(
                     width=f"{width}mm",
                     height=f"{height}mm",
@@ -158,7 +169,8 @@ def run(args: argparse.Namespace) -> int:
                 count = len(printed)
                 if count == 0:
                     return emit_error(
-                        f"{relative} を印刷しましたがページがありません", notes, skipped=skipped, missing=missing,
+                        f"{relative} を印刷しましたがページがありません", notes,
+                        skipped=skipped, missing=missing, overflow=overflow,
                     )
                 if count > 1:
                     notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
@@ -184,6 +196,7 @@ def run(args: argparse.Namespace) -> int:
         "pages": page_ids,
         "skipped": skipped,
         "missing": missing,
+        "overflow": overflow,
         "failed": [],
         "pdf": output.relative_to(book).as_posix(),
         "pdf_bytes": pdf_bytes,
@@ -192,7 +205,7 @@ def run(args: argparse.Namespace) -> int:
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 1 if missing else 0
+    return exit_code(missing, overflow)
 
 
 def main(argv: list[str] | None = None) -> int:
