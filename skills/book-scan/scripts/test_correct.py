@@ -97,6 +97,14 @@ def test_find_page_regions_with_partly_yellowed_page() -> None:
     assert x0 - 24 <= result["pages"][0]["box"][0] <= x0
 
 
+def test_find_page_regions_with_yellowing_at_left_edge() -> None:
+    spread, (x0, y0, _, y1), gutter = make_spread()
+    spread[y0:y1, x0 : x0 + (gutter - 2 - x0) // 3] = (170, 205, 225)
+    result = correct.find_page_regions(spread[:, x0:])
+    assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
+    assert abs(result["pages"][0]["box"][0]) <= 24
+
+
 def test_find_page_regions_with_yellowed_spread() -> None:
     spread, rect, gutter = make_spread()
     spread[spread[:, :, 0] == 255] = (170, 205, 225)
@@ -159,7 +167,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 4
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 5
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -246,6 +254,7 @@ if __name__ == "__main__":
     test_find_page_regions_with_hands_and_no_gutter_shadow()
     test_find_page_regions_with_yellow_page()
     test_find_page_regions_with_partly_yellowed_page()
+    test_find_page_regions_with_yellowing_at_left_edge()
     test_find_page_regions_with_yellowed_spread()
     test_parse_pages_checks_bounds_before_expanding()
     test_main()
