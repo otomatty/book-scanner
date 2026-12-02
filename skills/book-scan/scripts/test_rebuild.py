@@ -249,6 +249,11 @@ def _saved_input_hashes(book: Path) -> dict[str, str]:
     }
 
 
+def _rebuild_input(book: Path) -> str:
+    hashes = _saved_input_hashes(book)
+    return f"{hashes['page_sha256']}:{hashes['layout_sha256']}"
+
+
 def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -307,9 +312,14 @@ def test_haiku_response() -> None:
             response.stop_reason = "end_turn"
             summary = _run(book, "--force")
             assert summary["rebuilt"] == ["0001L"]
-            assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
+            html = html_path.read_text(encoding="utf-8")
+            assert '<meta name="rebuild" content="haiku">' in html
+            rebuild_input = _rebuild_input(book)
+            assert f'<meta name="rebuild-input" content="{rebuild_input}">' in html
             layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
-            assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback("0001L", layout, 117, 234)
+            assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
+                "0001L", layout, 117, 234, rebuild_input=rebuild_input,
+            )
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
             assert json.loads(meta_path.read_text(encoding="utf-8")) == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
@@ -364,14 +374,21 @@ def test_backfill_existing_haiku_page() -> None:
         book = _make_book(tmp)
         html_dir = book / "html"
         html_dir.mkdir()
-        haiku = '<meta name="rebuild" content="haiku">'
+        rebuild_input = _rebuild_input(book)
+        meta = f'<meta name="rebuild-input" content="{rebuild_input}">'
+        haiku = '<meta name="rebuild" content="haiku">' + meta
         haiku_path = html_dir / "0001L.html"
         haiku_path.write_text(haiku, encoding="utf-8")
-        (html_dir / "0001R.html").write_text('<meta name="rebuild" content="fallback">', encoding="utf-8")
+        (html_dir / "0001R.html").write_text('<meta name="rebuild" content="fallback">' + meta, encoding="utf-8")
         (html_dir / "0002.html").write_text(haiku, encoding="utf-8")
+        fallback_path = haiku_path.with_suffix(".fallback.html")
+        blocked_fallback = html_dir / "0002.fallback.html"
+        blocked_fallback.mkdir()
         image = (book / "pages" / "0001L.png").read_bytes()
+        layout_bytes = (book / "layout" / "0001L.json").read_bytes()
         for page_id in ("0001R", "0002"):
             (book / "pages" / f"{page_id}.png").write_bytes(image)
+            (book / "layout" / f"{page_id}.json").write_bytes(layout_bytes)
 
         with (
             patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
@@ -379,18 +396,64 @@ def test_backfill_existing_haiku_page() -> None:
         ):
             summary = _run(book)
             repeated = _run(book)
+            fallback_path.write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
+            refreshed = _run(book)
         assert summary["skipped"] == ["0001L", "0001R", "0002"]
         assert summary["fallback_written"] == ["0001L"]
         assert summary["failed"] == []
-        assert any(note.startswith("0002:") and "layout がありません" in note for note in summary["notes"])
+        assert any(note.startswith("0002:") and "画像ページを書けませんでした" in note for note in summary["notes"])
         assert repeated["fallback_written"] == []
+        assert refreshed["skipped"] == summary["skipped"]
+        assert refreshed["fallback_written"] == ["0001L"]
         assert haiku_path.read_text(encoding="utf-8") == haiku
         layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
-        assert (html_dir / "0001L.fallback.html").read_text(encoding="utf-8") == rebuild.render_fallback(
-            "0001L", layout, 117, 234,
+        assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
+            "0001L", layout, 117, 234, rebuild_input=rebuild_input,
         )
         assert not (html_dir / "0001R.fallback.html").exists()
-        assert not (html_dir / "0002.fallback.html").exists()
+        assert blocked_fallback.is_dir()
+
+
+def test_rebuilds_existing_html_when_inputs_change() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        html_path.parent.mkdir()
+        html_path.write_text('<meta name="rebuild" content="fallback">旧版', encoding="utf-8")
+        page_path = book / "pages" / "0001L.png"
+        layout_path = book / "layout" / "0001L.json"
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            legacy = _run(book, "--no-haiku")
+            original_input = _rebuild_input(book)
+            original_html = html_path.read_text(encoding="utf-8")
+            assert "旧版" not in original_html
+            assert f'<meta name="rebuild-input" content="{original_input}">' in original_html
+            assert _run(book, "--no-haiku")["skipped"] == ["0001L"]
+            assert html_path.read_text(encoding="utf-8") == original_html
+
+            ok, replacement = cv2.imencode(".png", np.zeros((234, 117, 3), dtype=np.uint8))
+            assert ok
+            replacement_bytes = replacement.tobytes()
+            page_path.write_bytes(replacement_bytes)
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"] = _page_source(replacement_bytes)
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_page = _run(book, "--no-haiku")
+            changed_input = _rebuild_input(book)
+            assert changed_input != original_input
+            assert f'<meta name="rebuild-input" content="{changed_input}">' in html_path.read_text(encoding="utf-8")
+
+            layout["lines"][0]["text"] = "更新後の OCR"
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_layout = _run(book, "--no-haiku")
+        updated_html = html_path.read_text(encoding="utf-8")
+        assert changed_input not in updated_html
+        assert "更新後の OCR</span>" in updated_html
+        for summary, reason in ((legacy, "入力の記録がない"), (changed_page, "入力が変わった"),
+                                (changed_layout, "入力が変わった")):
+            assert summary["skipped"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+            assert any(reason in note for note in summary["notes"])
 
 
 def test_rejects_unverified_layout_source() -> None:
@@ -418,11 +481,14 @@ def test_rejects_unverified_layout_source() -> None:
                 assert not html_path.exists()
                 assert not fallback_path.exists()
 
-            haiku = '<meta name="rebuild" content="haiku">'
+            haiku = '<meta name="rebuild" content="haiku">' + (
+                f'<meta name="rebuild-input" content="{_rebuild_input(book)}">'
+            )
             html_path.write_text(haiku, encoding="utf-8")
-            summary = _run(book)
-            assert summary["failed"] == summary["fallback_written"] == []
-            assert any(reason in note for note in summary["notes"])
+            summary = _run(book, expected_status=1)
+            assert summary["failed"] == [{"page": "0001L", "reason": reason}]
+            assert summary["skipped"] == summary["fallback_written"] == []
+            assert any("入力を確認できない" in note for note in summary["notes"])
             assert html_path.read_text(encoding="utf-8") == haiku
             assert not fallback_path.exists()
 
@@ -576,6 +642,7 @@ if __name__ == "__main__":
     test_haiku_response()
     test_no_haiku_cli()
     test_backfill_existing_haiku_page()
+    test_rebuilds_existing_html_when_inputs_change()
     test_rejects_unverified_layout_source()
     test_missing_key()
     test_reuse_without_key()

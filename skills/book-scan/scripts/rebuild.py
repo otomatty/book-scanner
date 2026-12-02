@@ -500,17 +500,21 @@ def _figure_html(
 
 def _document(
     width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
+    *, rebuild_input: str | None = None,
 ) -> str:
     w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
     script = KATEX_SCRIPT if mode == "haiku" else FALLBACK_SCRIPT
     body = "\n".join(content)
+    input_meta = "" if rebuild_input is None else (
+        f'<meta name="rebuild-input" content="{escape(rebuild_input)}">\n'
+    )
     return f"""<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="page-size-mm" content="{w} {h}">
 <meta name="rebuild" content="{mode}">
-<style>
+{input_meta}<style>
 {BASE_CSS}{css}{OCR_CSS}
 </style>
 </head>
@@ -554,6 +558,7 @@ def _page_style(boxes: list[tuple[int, int, int, int]], font_size: float, width:
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
+    rebuild_input: str | None = None,
 ) -> str:
     lines = {line["id"]: line for line in layout["lines"]}
     placed = set()
@@ -590,13 +595,15 @@ def render_haiku(
         for block in data["blocks"] if len(block["box"]) == 4
     )
     style = _page_style(boxes, estimate_font_size_mm(body_lines), width, height)
-    return _document(width, height, "haiku", content, FLOW_CSS, style)
+    return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
 
 
-def render_fallback(page_id: str, layout: dict, width: int, height: int) -> str:
+def render_fallback(
+    page_id: str, layout: dict, width: int, height: int, *, rebuild_input: str | None = None,
+) -> str:
     content = [f'<img src="../pages/{escape(page_id)}.png" style="width:100%;height:100%">']
     content.extend(_ocr_span(line, tuple(line["box"])) for line in layout["lines"])
-    return _document(width, height, "fallback", content, FALLBACK_CSS)
+    return _document(width, height, "fallback", content, FALLBACK_CSS, rebuild_input=rebuild_input)
 
 
 def _page_ids(pages_dir: Path, numbers: list[int] | None, notes: list[str]) -> list[str]:
@@ -701,31 +708,36 @@ def _read_saved_response(
     return data, float(meta["scale"]), ""
 
 
-class RebuildModeParser(HTMLParser):
+class RebuildMetaParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.haiku = False
+        self.rebuild_input: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta":
             meta = dict(attrs)
             if meta.get("name") == "rebuild" and meta.get("content") == "haiku":
                 self.haiku = True
+            if meta.get("name") == "rebuild-input":
+                self.rebuild_input = meta.get("content")
 
 
-def _write_missing_fallback(book: Path, html_path: Path) -> bool:
-    fallback_path = html_path.with_suffix(".fallback.html")
-    if fallback_path.is_file():
-        return False
-    parser = RebuildModeParser()
+def _read_rebuild_meta(html_path: Path) -> RebuildMetaParser:
+    parser = RebuildMetaParser()
     parser.feed(html_path.read_text(encoding="utf-8-sig"))
     parser.close()
-    if not parser.haiku:
-        return False
-    page_id = html_path.stem
-    layout, image, _ = _read_page(book, page_id)
-    height, width = image.shape[:2]
-    _write_text(fallback_path, render_fallback(page_id, layout, width, height))
+    return parser
+
+
+def _refresh_fallback(html_path: Path, layout: dict, width: int, height: int, rebuild_input: str) -> bool:
+    fallback_path = html_path.with_suffix(".fallback.html")
+    try:
+        if _read_rebuild_meta(fallback_path).rebuild_input == rebuild_input:
+            return False
+    except (ValueError, OSError):
+        pass
+    _write_text(fallback_path, render_fallback(html_path.stem, layout, width, height, rebuild_input=rebuild_input))
     return True
 
 
@@ -743,31 +755,49 @@ def run(args: argparse.Namespace) -> int:
     notes: list[str] = []
     pages = _page_ids(pages_dir, numbers, notes)
     html_dir = book / "html"
-    skipped, pending, fallback_written = [], [], []
-    for page in pages:
-        html_path = html_dir / f"{page}.html"
-        if not args.force and html_path.is_file():
-            skipped.append(page)
-            try:
-                if _write_missing_fallback(book, html_path):
-                    fallback_written.append(page)
-            except (ValueError, OSError, cv2.error) as exc:
-                notes.append(f"{page}: 差し替え用の画像ページを書けませんでした（{safe_message(exc)}）")
-        else:
-            pending.append(page)
+    skipped, fallback_written = [], []
     client = None
     client_checked = args.no_haiku
     reason = "--no-haiku"
 
-    if pending:
+    if pages:
         html_dir.mkdir(parents=True, exist_ok=True)
     rebuilt, reused, fallback, failed = [], [], [], []
     figures, input_tokens, output_tokens = 0, 0, 0
-    for page_id in pending:
+    for page_id in pages:
+        html_path = html_dir / f"{page_id}.html"
+        existing_html = not args.force and html_path.is_file()
         try:
             layout, image, page_sha256 = _read_page(book, page_id)
-            height, width = image.shape[:2]
-            input_hashes = {"page_sha256": page_sha256, "layout_sha256": _layout_sha256(layout["lines"])}
+        except (ValueError, OSError, cv2.error) as exc:
+            if existing_html:
+                notes.append(f"{page_id}: 入力を確認できないため既存 HTML を再利用できません")
+            failed.append({"page": page_id, "reason": safe_message(exc)})
+            continue
+        height, width = image.shape[:2]
+        layout_sha256 = _layout_sha256(layout["lines"])
+        input_hashes = {"page_sha256": page_sha256, "layout_sha256": layout_sha256}
+        rebuild_input = f"{page_sha256}:{layout_sha256}"
+        if existing_html:
+            try:
+                meta = _read_rebuild_meta(html_path)
+            except (ValueError, OSError):
+                notes.append(f"{page_id}: 既存 HTML の入力情報を読めないため作り直します")
+            else:
+                if meta.rebuild_input == rebuild_input:
+                    skipped.append(page_id)
+                    if meta.haiku:
+                        try:
+                            if _refresh_fallback(html_path, layout, width, height, rebuild_input):
+                                fallback_written.append(page_id)
+                        except (ValueError, OSError) as exc:
+                            notes.append(
+                                f"{page_id}: 差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
+                            )
+                    continue
+                rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
+                notes.append(f"{page_id}: {rebuild_reason}ため作り直します")
+        try:
             scale = 1.0
             data = None
             if args.reuse and not args.no_haiku:
@@ -796,15 +826,17 @@ def run(args: argparse.Namespace) -> int:
                 )
                 input_tokens += in_tok
                 output_tokens += out_tok
-            fallback_path = html_dir / f"{page_id}.fallback.html"
-            fallback_html = render_fallback(page_id, layout, width, height)
+            fallback_path = html_path.with_suffix(".fallback.html")
+            fallback_html = render_fallback(page_id, layout, width, height, rebuild_input=rebuild_input)
             if data is None:
                 html = fallback_html
             else:
                 crops = save_figures(page_id, data["blocks"], image, scale, book / "figures", notes)
-                html = render_haiku(page_id, layout, data, width, height, crops, notes, scale=scale)
+                html = render_haiku(
+                    page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
+                )
                 _write_text(fallback_path, fallback_html)
-            _write_text(html_dir / f"{page_id}.html", html)
+            _write_text(html_path, html)
             if data is None:
                 fallback_path.unlink(missing_ok=True)
         except (ValueError, OSError, cv2.error) as exc:
