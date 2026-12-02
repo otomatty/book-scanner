@@ -5,9 +5,11 @@
 #   "numpy",
 # ]
 # ///
+import io
 import json
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -251,6 +253,23 @@ def test_replay() -> None:
         assert matches["min"] >= detect.Config().same_page_min_inliers
 
 
+def test_replay_missing_config() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "frames.jsonl").write_text("", encoding="utf-8")
+        missing = rec / "missing.json"
+        try:
+            detect.replay(rec, missing)
+        except FileNotFoundError as exc:
+            assert exc.args == (missing,)
+        else:
+            assert False, "missing config accepted"
+
+        with redirect_stdout(io.StringIO()) as stdout:
+            assert detect.main(["replay", "--rec", str(rec), "--config", str(missing)]) == 1
+        assert json.loads(stdout.getvalue()) == {"error": "設定または録画ファイルを読み込めませんでした"}
+
+
 def test_replay_retake() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         rec = Path(tmp)
@@ -286,5 +305,6 @@ if __name__ == "__main__":
     test_min_interval()
     test_load_config()
     test_replay()
+    test_replay_missing_config()
     test_replay_retake()
     print("OK")

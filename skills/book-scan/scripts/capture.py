@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -145,7 +146,18 @@ def book_lock(book_dir: Path):
 
 
 def publish_no_overwrite(temporary: Path, destination: Path) -> None:
-    os.link(temporary, destination)
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        output = open(destination, "xb")
+        try:
+            with output, temporary.open("rb") as source:
+                shutil.copyfileobj(source, output)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
     temporary.unlink()
 
 

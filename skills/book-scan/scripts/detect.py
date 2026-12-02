@@ -242,6 +242,8 @@ class Detector:
 
 
 def replay(rec: Path, config_path: Path | None = None) -> dict:
+    if config_path is not None and not config_path.is_file():
+        raise FileNotFoundError(config_path)
     detector = Detector(load_config(rec / "config.json" if config_path is None else config_path))
     with (rec / "frames.jsonl").open(encoding="utf-8") as log:
         records = [json.loads(line) for line in log]

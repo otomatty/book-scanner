@@ -29,6 +29,10 @@ import anthropic
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import page_input  # noqa: E402
+
 PX_PER_MM = 11.7
 HAIKU_USD_PER_MTOK_IN = 0.10
 HAIKU_USD_PER_MTOK_OUT = 0.50
@@ -363,7 +367,10 @@ def request_haiku(
         return None, "Haiku の応答がスキーマに合いませんでした", in_tok, out_tok
     html_dir = book / "html"
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
-    meta = json.dumps({**image_meta, "model": model, "effort": effort})
+    meta = json.dumps({
+        **image_meta, "model": model, "effort": effort,
+        "response_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+    })
     # Publish metadata last so an interrupted write cannot leave old coordinates in use.
     meta_path.unlink(missing_ok=True)
     _write_text(html_dir / f"{page_id}.haiku.json", content)
@@ -432,7 +439,7 @@ def _block_html(block: dict, texts: list[str]) -> str:
         latex = escape(block["latex"])
         return f'<div class="math" data-latex="{latex}"><span class="ocr">{joined}</span></div>'
     if kind == "table":
-        if not any(cell for row in block["table_rows"] for cell in row):
+        if not any(cell.strip() for row in block["table_rows"] for cell in row):
             table_text = "<br>".join(escape(text) for text in texts)
             return f'<p class="table-text">{table_text}</p>'
         rows = []
@@ -454,8 +461,7 @@ def _ocr_span(
 ) -> str:
     x0, y0, x1, y1 = box
     width, height = x1 - x0, y1 - y0
-    orientation = line.get("vertical")
-    vertical = orientation is True or (isinstance(orientation, str) and orientation.strip().lower() == "true")
+    vertical = page_input.is_vertical(line.get("vertical"))
     font_size = width if vertical else height
     if crop_size is None:
         left, top, w, h = (f"{value / PX_PER_MM:.2f}mm" for value in (x0, y0, width, height))
@@ -653,12 +659,6 @@ def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray, str]:
     return layout, image, page_sha256
 
 
-def _layout_sha256(lines: list[dict]) -> str:
-    fields = [{key: line[key] for key in ("id", "text", "box")} for line in lines]
-    serialized = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
 def _write_text(path: Path, content: str) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
         temp_path = Path(handle.name)
@@ -697,10 +697,15 @@ def _read_saved_response(
         return None, 1.0, "保存時と現在のページ画像のハッシュが一致しません"
     if meta["layout_sha256"] != input_hashes["layout_sha256"]:
         return None, 1.0, "保存時と現在の OCR 行のハッシュが一致しません"
+    if "response_sha256" not in meta:
+        return None, 1.0, "保存済み Haiku 応答に本文のハッシュがありません"
 
     path = html_dir / f"{page_id}.haiku.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != meta["response_sha256"]:
+            return None, 1.0, "保存済み Haiku 応答の本文のハッシュが一致しません"
+        data = json.loads(content.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None, 1.0, "保存済み Haiku 応答を読めませんでした"
     if not valid_blocks(data):
@@ -775,9 +780,9 @@ def run(args: argparse.Namespace) -> int:
             failed.append({"page": page_id, "reason": safe_message(exc)})
             continue
         height, width = image.shape[:2]
-        layout_sha256 = _layout_sha256(layout["lines"])
+        layout_sha256 = page_input.layout_sha256(layout["lines"])
         input_hashes = {"page_sha256": page_sha256, "layout_sha256": layout_sha256}
-        rebuild_input = f"{page_sha256}:{layout_sha256}"
+        rebuild_input = page_input.html_input(page_sha256, layout["lines"])
         if existing_html:
             try:
                 meta = _read_rebuild_meta(html_path)
@@ -791,9 +796,9 @@ def run(args: argparse.Namespace) -> int:
                             if _refresh_fallback(html_path, layout, width, height, rebuild_input):
                                 fallback_written.append(page_id)
                         except (ValueError, OSError) as exc:
-                            notes.append(
-                                f"{page_id}: 差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
-                            )
+                            failure = f"差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
+                            failed.append({"page": page_id, "reason": failure})
+                            notes.append(f"{page_id}: {failure}")
                     continue
                 rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
                 notes.append(f"{page_id}: {rebuild_reason}ため作り直します")

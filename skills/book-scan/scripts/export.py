@@ -19,7 +19,11 @@ import tempfile
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import page_input  # noqa: E402
 
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
@@ -41,15 +45,16 @@ INSTALL_NOTE = (
 )
 
 
-class PageSizeParser(HTMLParser):
-    def __init__(self) -> None:
+class MetaContentParser(HTMLParser):
+    def __init__(self, name: str) -> None:
         super().__init__()
+        self.name = name
         self.content: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta" and self.content is None:
             meta = dict(attrs)
-            if meta.get("name") == "page-size-mm":
+            if meta.get("name") == self.name:
                 self.content = meta.get("content") or ""
 
 
@@ -71,20 +76,49 @@ def overflow_action(overflowed: bool, fallback_exists: bool) -> Literal["print",
     return "fallback" if fallback_exists else "clipped"
 
 
-def can_write_pdf(clipped: list[str]) -> bool:
-    return not clipped
+def can_write_pdf(
+    missing: list[str], clipped: list[str], stale: Sequence[str] = (), unrecorded: Sequence[str] = (),
+) -> bool:
+    return not (missing or clipped or stale or unrecorded)
 
 
 def exit_code(missing: list[str], clipped: list[str]) -> int:
-    return 1 if missing or not can_write_pdf(clipped) else 0
+    return 0 if can_write_pdf(missing, clipped) else 1
+
+
+def _read_meta_content(html_text: str, name: str) -> str | None:
+    parser = MetaContentParser(name)
+    parser.feed(html_text)
+    parser.close()
+    return parser.content
+
+
+def check_html_input(html_text: str, expected: str) -> Literal["ok", "stale", "unrecorded"]:
+    recorded = _read_meta_content(html_text, "rebuild-input")
+    if recorded is None:
+        return "unrecorded"
+    return "ok" if recorded == expected else "stale"
+
+
+def _check_file_input(path: Path, expected: str) -> Literal["ok", "stale", "unrecorded"]:
+    try:
+        return check_html_input(path.read_text(encoding="utf-8-sig"), expected)
+    except (OSError, ValueError):
+        return "stale"
+
+
+def rebuild_guidance(args: argparse.Namespace, page_ids: list[str], *, ocr: str = "") -> str:
+    numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in page_ids))
+    command = f"uv run skills/book-scan/scripts/rebuild.py --book {args.book} --pages {numbers} --force"
+    guidance = f"{ocr}{command} で作り直してください。"
+    if args.books_dir is not None:
+        guidance += "export と同じ --books-dir を付けてください。"
+    return guidance
 
 
 def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
-    parser = PageSizeParser()
-    parser.feed(html_text)
-    parser.close()
     try:
-        width, height = map(float, (parser.content or "").split())
+        width, height = map(float, (_read_meta_content(html_text, "page-size-mm") or "").split())
     except ValueError:
         return None
     if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
@@ -99,6 +133,7 @@ def resolve_books_dir(arg: str | None) -> Path:
 def emit_error(
     message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
     missing: list[str] | None = None, overflow: list[str] | None = None, clipped: list[str] | None = None,
+    stale: list[str] | None = None, unrecorded: list[str] | None = None,
 ) -> int:
     summary = {"error": message}
     if notes is not None:
@@ -111,6 +146,10 @@ def emit_error(
         summary["overflow"] = overflow
     if clipped is not None:
         summary["clipped"] = clipped
+    if stale is not None:
+        summary["stale"] = stale
+    if unrecorded is not None:
+        summary["unrecorded"] = unrecorded
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1
 
@@ -145,8 +184,49 @@ def run(args: argparse.Namespace) -> int:
     page_ids, skipped, missing = select_pages(list(html_files), image_ids)
     notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
     notes.extend(f"{page_id}: HTML がないため PDF に入っていません" for page_id in missing)
+    expected_inputs = {}
+    stale, unrecorded, clipped = [], [], []
+    for page_id in page_ids:
+        try:
+            layout = json.loads((book / "layout" / f"{page_id}.json").read_text(encoding="utf-8-sig"))
+            lines = layout["lines"]
+            if not isinstance(lines, list):
+                raise ValueError("layout の lines が配列ではありません")
+            image_sha256 = page_input.page_sha256(book / "pages" / f"{page_id}.png")
+            expected = page_input.html_input(image_sha256, lines)
+        except (OSError, ValueError, KeyError, TypeError):
+            stale.append(page_id)
+            notes.append(f"{page_id}: ページ画像または layout の入力を確認できませんでした")
+            continue
+        expected_inputs[page_id] = expected
+        status = _check_file_input(html_files[page_id], expected)
+        if status == "stale":
+            stale.append(page_id)
+        elif status == "unrecorded":
+            unrecorded.append(page_id)
+
+    def input_guidance() -> str:
+        guidance = []
+        if missing:
+            guidance.append(rebuild_guidance(args, missing, ocr="ocr.py からやり直し、"))
+        if stale:
+            guidance.append(rebuild_guidance(
+                args, stale, ocr="layout が今のページ画像と合わない場合は ocr.py からやり直し、",
+            ))
+        if unrecorded:
+            guidance.append(rebuild_guidance(args, unrecorded))
+        return "".join(guidance)
+
     if not html_files:
-        return emit_error(f"{args.book}/html にページ HTML がありません", notes, missing=missing)
+        return emit_error(
+            f"{args.book}/html にページ HTML がありません。{input_guidance()}",
+            notes, missing=missing, stale=stale, unrecorded=unrecorded,
+        )
+    if not can_write_pdf(missing, clipped, stale, unrecorded):
+        return emit_error(
+            f"ページ HTML の入力を確認できないため PDF を書き出せません。{input_guidance()}",
+            notes, skipped=skipped, missing=missing, stale=stale, unrecorded=unrecorded,
+        )
     if not page_ids:
         return emit_error(
             f"{args.book}/html に書き出すページ HTML がありません", notes, skipped=skipped, missing=missing,
@@ -159,7 +239,6 @@ def run(args: argparse.Namespace) -> int:
 
     writer = PdfWriter()
     overflow = []
-    clipped = []
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
@@ -180,17 +259,25 @@ def run(args: argparse.Namespace) -> int:
                 open_page(path)
                 overflowed = page.evaluate(PAGE_OVERFLOW_JS)
                 fallback = path.with_suffix(".fallback.html")
-                action = overflow_action(overflowed, overflowed and fallback.is_file())
+                fallback_valid = False
                 if overflowed:
                     overflow.append(page_id)
+                    if fallback.is_file():
+                        status = _check_file_input(fallback, expected_inputs[page_id])
+                        fallback_valid = status == "ok"
+                        if status == "stale":
+                            stale.append(page_id)
+                        elif status == "unrecorded":
+                            unrecorded.append(page_id)
+                action = overflow_action(overflowed, fallback_valid)
                 if action == "fallback":
                     notes.append(f"{page_id}: 縮小しても収まらないため画像のページに差し替えた")
                     path = fallback
                     open_page(path)
                 elif action == "clipped":
                     clipped.append(page_id)
-                    notes.append(f"{page_id}: 縮小しても収まらず、差し替え用の画像ページがありません")
-                if not can_write_pdf(clipped):
+                    notes.append(f"{page_id}: 縮小しても収まらず、有効な差し替え用の画像ページがありません")
+                if not can_write_pdf(missing, clipped, stale, unrecorded):
                     continue
                 relative = f"{args.book}/html/{path.name}"
                 size = read_page_size_mm(path.read_text(encoding="utf-8-sig"))
@@ -218,12 +305,13 @@ def run(args: argparse.Namespace) -> int:
         finally:
             browser.close()
 
-    if not can_write_pdf(clipped):
-        numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in clipped))
+    if not can_write_pdf(missing, clipped, stale, unrecorded):
+        missing_fallbacks = [page_id for page_id in clipped if page_id not in stale and page_id not in unrecorded]
+        guidance = rebuild_guidance(args, missing_fallbacks) if missing_fallbacks else ""
         return emit_error(
-            "差し替え用の画像ページがないため PDF を書き出せません。"
-            f"rebuild.py --book {args.book} --pages {numbers} --force で作り直してください。",
+            f"有効な差し替え用の画像ページがないため PDF を書き出せません。{guidance}{input_guidance()}",
             notes, skipped=skipped, missing=missing, overflow=overflow, clipped=clipped,
+            stale=stale, unrecorded=unrecorded,
         )
 
     output = book / "pdf" / args.output

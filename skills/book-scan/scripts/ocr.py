@@ -102,7 +102,24 @@ def layout_matches(path: Path, source: dict[str, int | str]) -> bool:
         layout = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(layout, dict) and layout.get("source") == source
+    if not isinstance(layout, dict) or not isinstance(layout.get("lines"), list):
+        return False
+    recorded = layout.get("source")
+    if (not isinstance(recorded, dict)
+            or type(recorded.get("bytes")) is not int
+            or not isinstance(recorded.get("sha256"), str)
+            or recorded != source):
+        return False
+    for line in layout["lines"]:
+        if (not isinstance(line, dict)
+                or not isinstance(line.get("id"), str)
+                or not isinstance(line.get("text"), str)
+                or not isinstance(line.get("box"), list)
+                or len(line["box"]) != 4
+                or any(type(coord) is not int for coord in line["box"])
+                or type(line.get("confidence")) not in (int, float)):
+            return False
+    return True
 
 
 def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, int | str]) -> dict:
@@ -138,14 +155,17 @@ def recognize(
         output.mkdir()
         ready = {}
         for path, (fingerprint, initial_stat) in inputs.items():
+            copied = source / path.name
             try:
-                shutil.copyfile(path, source / path.name)
+                shutil.copyfile(path, copied)
                 if source_stat(path) != initial_stat:
                     raise ValueError("コピー中にページ画像が変更されました")
+                if source_fingerprint(copied) != fingerprint:
+                    raise ValueError("コピーしたページ画像の内容が一致しません")
             except (OSError, ValueError) as exc:
                 failed.append(path.stem)
                 notes.append(f"{book_id}/pages/{path.name} をコピーできませんでした（{safe_message(exc)}）")
-                (source / path.name).unlink(missing_ok=True)
+                copied.unlink(missing_ok=True)
             else:
                 ready[path.stem] = fingerprint
         if not ready:
@@ -200,14 +220,18 @@ def run(args: argparse.Namespace) -> int:
         try:
             initial_stat = source_stat(path)
             fingerprint = source_fingerprint(path)
+            if not args.force and layout_matches(layout_dir / f"{path.stem}.json", fingerprint):
+                current_stat = source_stat(path)
+                if current_stat == initial_stat:
+                    skipped.append(path.stem)
+                    continue
+                initial_stat = current_stat
+                fingerprint = source_fingerprint(path)
         except OSError as exc:
             failed.append(path.stem)
             notes.append(f"{args.book}/pages/{path.name} の情報を読めませんでした（{safe_message(exc)}）")
             continue
-        if not args.force and layout_matches(layout_dir / f"{path.stem}.json", fingerprint):
-            skipped.append(path.stem)
-        else:
-            inputs[path] = fingerprint, initial_stat
+        inputs[path] = fingerprint, initial_stat
     stats: dict = {}
     ndlocr_s = recognize(inputs, layout_dir, args.book, stats, failed, notes) if inputs else 0.0
     summary = {

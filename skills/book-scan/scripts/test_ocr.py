@@ -144,7 +144,111 @@ def test_partial_ocr_and_source_changes() -> None:
         assert new_source == {"bytes": old_source["bytes"], "sha256": hashlib.sha256(white_png).hexdigest()}
 
 
+def test_rebuild_rejects_layout_so_ocr_reprocesses_it() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        page = book / "pages" / "0001.png"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"image")
+        source = ocr.source_fingerprint(page)
+        layout = book / "layout" / "0001.json"
+        layout.parent.mkdir()
+        args = ["--book", book.name, "--books-dir", tmp]
+        valid_line = {"id": "l0", "text": "text", "box": [0, 0, 10, 10], "confidence": 1}
+        invalid_layouts = [
+            {"source": source},
+            {"source": {**source, "bytes": float(source["bytes"])}, "lines": []},
+            {"source": source, "lines": [{**valid_line, "confidence": True}]},
+            {"source": source, "lines": [{**valid_line, "box": [False, 0, 10, 10]}]},
+        ]
+
+        def succeed(command: list[str], **kwargs) -> CompletedProcess:
+            write_result(Path(command[command.index("--output") + 1]), page.stem)
+            return CompletedProcess(command, 0)
+
+        with patch.object(ocr.subprocess, "run", side_effect=succeed):
+            for invalid in invalid_layouts:
+                layout.write_text(json.dumps(invalid), encoding="utf-8")
+                summary = run_ocr(args)
+                assert summary["pages"] == [page.stem], invalid
+                assert summary["skipped"] == summary["failed"] == []
+                assert ocr.layout_matches(layout, source)
+
+
+def test_copy_with_different_content_fails_only_that_page() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        pages = book / "pages"
+        pages.mkdir(parents=True)
+        changed = pages / "0001.png"
+        unchanged = pages / "0002.png"
+        for page in (changed, unchanged):
+            page.write_bytes(b"image A")
+        copyfile = ocr.shutil.copyfile
+
+        def copy_changed(source: Path, destination: Path) -> Path:
+            result = copyfile(source, destination)
+            if source == changed:
+                destination.write_bytes(b"image B")
+            return result
+
+        def succeed(command: list[str], **kwargs) -> CompletedProcess:
+            source = Path(command[command.index("--sourcedir") + 1])
+            assert sorted(path.name for path in source.iterdir()) == [unchanged.name]
+            write_result(Path(command[command.index("--output") + 1]), unchanged.stem)
+            return CompletedProcess(command, 0)
+
+        with (
+            patch.object(ocr.shutil, "copyfile", side_effect=copy_changed),
+            patch.object(ocr.subprocess, "run", side_effect=succeed),
+        ):
+            summary = run_ocr(["--book", book.name, "--books-dir", tmp], expected_code=1)
+        assert summary["pages"] == [unchanged.stem]
+        assert summary["failed"] == [changed.stem]
+        assert summary["skipped"] == []
+        assert any(changed.name in note and "内容が一致しません" in note for note in summary["notes"])
+        assert not (book / "layout" / f"{changed.stem}.json").exists()
+
+
+def test_source_changes_during_skip_check() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        page = book / "pages" / "0001.png"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"old image")
+        source = ocr.source_fingerprint(page)
+        layout = book / "layout" / "0001.json"
+        layout.parent.mkdir()
+        layout.write_text(json.dumps({"source": source, "lines": []}), encoding="utf-8")
+        layout_matches = ocr.layout_matches
+        new_image = b"a new image"
+
+        def replace_during_match(path: Path, fingerprint: dict) -> bool:
+            matches = layout_matches(path, fingerprint)
+            assert matches
+            page.write_bytes(new_image)
+            return matches
+
+        def succeed(command: list[str], **kwargs) -> CompletedProcess:
+            source_dir = Path(command[command.index("--sourcedir") + 1])
+            assert (source_dir / page.name).read_bytes() == new_image
+            write_result(Path(command[command.index("--output") + 1]), page.stem)
+            return CompletedProcess(command, 0)
+
+        with (
+            patch.object(ocr, "layout_matches", side_effect=replace_during_match),
+            patch.object(ocr.subprocess, "run", side_effect=succeed),
+        ):
+            summary = run_ocr(["--book", book.name, "--books-dir", tmp])
+        assert summary["pages"] == [page.stem]
+        assert summary["skipped"] == summary["failed"] == []
+        assert layout_matches(layout, ocr.source_fingerprint(page))
+
+
 if __name__ == "__main__":
     test_convert_ndlocr()
     test_partial_ocr_and_source_changes()
+    test_rebuild_rejects_layout_so_ocr_reprocesses_it()
+    test_copy_with_different_content_fails_only_that_page()
+    test_source_changes_during_skip_check()
     print("OK")

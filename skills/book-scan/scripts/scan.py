@@ -544,6 +544,7 @@ const thumbs = el("thumbs"), stop = el("stop"), retake = el("retake"), audio = e
 const error = el("error");
 let sound, previousCount = 0, previousShots = "", stopped = false;
 let actionPending = false, actionVersion = 0, flashTimer;
+let pollFailures = 0;
 
 function showError(message) {
   error.textContent = message;
@@ -611,6 +612,7 @@ async function poll() {
     const response = await fetch("/api/status", {cache: "no-store"});
     if (!response.ok) throw new Error();
     const status = await response.json();
+    pollFailures = 0;
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
     updateThumbnails(status.shots);
@@ -643,8 +645,11 @@ async function poll() {
     }
   } catch {
     delay = 1000;
+    pollFailures += 1;
     if (!stopped && version === actionVersion) {
-      state.textContent = "撮影状態を確認できません（再試行中）";
+      state.textContent = pollFailures >= 5
+        ? "撮影状態を確認できません。撮影が終了した可能性があります。ターミナルを確認してください（再試行中）"
+        : "撮影状態を確認できません（再試行中）";
       state.dataset.state = "";
       fps.textContent = warnings.textContent = "";
     }

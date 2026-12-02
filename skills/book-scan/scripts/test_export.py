@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import export  # noqa: E402
+import page_input  # noqa: E402
 
 
 def test_page_sort_key() -> None:
@@ -45,8 +46,31 @@ def test_overflow_and_exit_code() -> None:
         action = export.overflow_action(overflowed, fallback_exists)
         assert action == expected_action
         clipped = ["0001R"] if action == "clipped" else []
-        assert export.can_write_pdf(clipped) == (expected_code == 0)
+        assert export.can_write_pdf([], clipped) == (expected_code == 0)
         assert export.exit_code([], clipped) == expected_code
+    assert not export.can_write_pdf(["0001"], [])
+    assert not export.can_write_pdf([], [], stale=["0001"])
+    assert not export.can_write_pdf([], [], unrecorded=["0001"])
+
+
+def test_check_html_input() -> None:
+    assert export.check_html_input("<META content='current' name='rebuild-input'/>", "current") == "ok"
+    assert export.check_html_input('<meta name="rebuild-input" content="other">', "current") == "stale"
+    assert export.check_html_input('<meta name="rebuild-input">', "current") == "stale"
+    assert export.check_html_input('<meta name="rebuild" content="haiku">', "current") == "unrecorded"
+
+
+def test_rebuild_guidance() -> None:
+    args = SimpleNamespace(book="sample", books_dir=None)
+    command = "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002 --force"
+    guidance = export.rebuild_guidance(args, ["0001L", "0001R", "0002"])
+    assert command in guidance
+    assert "--books-dir" not in guidance
+    args.books_dir = "private-path"
+    guidance = export.rebuild_guidance(args, ["0001L", "0001R", "0002"])
+    assert command in guidance
+    assert "export と同じ --books-dir を付けてください" in guidance
+    assert args.books_dir not in guidance
 
 
 def test_page_overflow_in_chromium() -> None:
@@ -96,21 +120,32 @@ def test_page_overflow_in_chromium() -> None:
             assert page.evaluate(export.PAGE_OVERFLOW_JS) is expected, label
 
 
+def _write_page_inputs(book: Path, page_id: str) -> str:
+    image = book / "pages" / f"{page_id}.png"
+    image.write_bytes(b"original image")
+    (book / "layout" / f"{page_id}.json").write_text('{"lines": []}', encoding="utf-8")
+    value = page_input.html_input(page_input.page_sha256(image), [])
+    return f'<meta name="rebuild-input" content="{value}">'
+
+
 def test_clipped_pages_preserve_existing_pdf() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "sample"
         html, pages, pdf = (book / name for name in ("html", "pages", "pdf"))
-        for directory in (html, pages, pdf):
+        for directory in (html, pages, pdf, book / "layout"):
             directory.mkdir(parents=True, exist_ok=True)
         for page_id in ("0001L", "0002", "0003R", "0004"):
-            (pages / f"{page_id}.png").touch()
-        for filename in ("0001L.html", "0002.html", "0002.fallback.html", "0003R.html"):
-            (html / filename).touch()
+            meta = _write_page_inputs(book, page_id)
+            (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+            if page_id == "0002":
+                (html / "0002.fallback.html").write_text(meta, encoding="utf-8")
+        (html / "0003R.fallback.html").write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
+        (html / "0004.fallback.html").write_text("legacy", encoding="utf-8")
         original = pdf / "book.pdf"
         original.write_bytes(b"original PDF")
 
         page = Mock()
-        page.evaluate.side_effect = [True, True, True]
+        page.evaluate.side_effect = [True, True, True, True]
         browser = Mock()
         browser.new_page.return_value = page
         playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
@@ -126,18 +161,64 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
         with patch.dict(sys.modules, modules), redirect_stdout(output):
             assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
         assert page.goto.call_args_list == [call((html / name).resolve().as_uri()) for name in (
-            "0001L.html", "0002.html", "0002.fallback.html", "0003R.html",
+            "0001L.html", "0002.html", "0002.fallback.html", "0003R.html", "0004.html",
         )]
         page.pdf.assert_not_called()
         writer.write.assert_not_called()
         assert original.read_bytes() == b"original PDF"
         assert list(pdf.iterdir()) == [original]
         summary = json.loads(output.getvalue())
-        assert summary["clipped"] == ["0001L", "0003R"]
-        assert summary["overflow"] == ["0001L", "0002", "0003R"]
-        assert summary["missing"] == ["0004"]
-        assert "rebuild.py --book sample --pages 0001,0003 --force" in summary["error"]
+        assert summary["clipped"] == ["0001L", "0003R", "0004"]
+        assert summary["overflow"] == ["0001L", "0002", "0003R", "0004"]
+        assert summary["missing"] == []
+        assert summary["stale"] == ["0003R"]
+        assert summary["unrecorded"] == ["0004"]
+        assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001 --force" in summary["error"]
         assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["notes"])
+
+
+def test_invalid_inputs_preserve_existing_pdf() -> None:
+    for problem in ("missing", "image_changed", "layout_invalid", "unrecorded"):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp) / "sample"
+            html, pages, layout, pdf = (book / name for name in ("html", "pages", "layout", "pdf"))
+            for directory in (html, pages, layout, pdf):
+                directory.mkdir(parents=True, exist_ok=True)
+            for page_id in ("0001", "0002"):
+                meta = _write_page_inputs(book, page_id)
+                (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+            target = html / "0002.html"
+            if problem == "missing":
+                target.unlink()
+            elif problem == "image_changed":
+                (pages / "0002.png").write_bytes(b"replacement image")
+            elif problem == "layout_invalid":
+                (layout / "0002.json").write_text('{"lines": [{}]}', encoding="utf-8")
+            else:
+                target.write_text("legacy HTML", encoding="utf-8")
+            original = pdf / "book.pdf"
+            original.write_bytes(b"original PDF")
+            output = io.StringIO()
+            sync_playwright = Mock(side_effect=AssertionError("unexpected Chromium launch"))
+            modules = {
+                "playwright.sync_api": SimpleNamespace(
+                    Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=sync_playwright,
+                ),
+                "pypdf": SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock()),
+            }
+            with patch.dict(sys.modules, modules), redirect_stdout(output):
+                assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+            sync_playwright.assert_not_called()
+            assert original.read_bytes() == b"original PDF"
+            assert list(pdf.iterdir()) == [original]
+            summary = json.loads(output.getvalue())
+            expected_status = "stale" if problem in ("image_changed", "layout_invalid") else problem
+            for status in ("missing", "stale", "unrecorded"):
+                assert summary[status] == (["0002"] if status == expected_status else [])
+            assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0002 --force" in summary["error"]
+            assert "export と同じ --books-dir を付けてください" in summary["error"]
+            assert ("ocr.py" in summary["error"]) == (problem != "unrecorded")
+            assert tmp not in output.getvalue()
 
 
 def test_export_reports_missing_when_no_html() -> None:
@@ -155,7 +236,8 @@ def test_export_reports_missing_when_no_html() -> None:
         with redirect_stdout(output):
             assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
         summary = json.loads(output.getvalue())
-        assert summary["error"].endswith("/html にページ HTML がありません")
+        assert "/html にページ HTML がありません" in summary["error"]
+        assert "ocr.py からやり直し" in summary["error"]
         assert summary["missing"] == ["0001L", "0001R"]
         assert summary["notes"] == [
             f"{page}: HTML がないため PDF に入っていません" for page in summary["missing"]
@@ -177,8 +259,11 @@ if __name__ == "__main__":
     test_page_sort_key()
     test_select_pages()
     test_overflow_and_exit_code()
+    test_check_html_input()
+    test_rebuild_guidance()
     test_page_overflow_in_chromium()
     test_clipped_pages_preserve_existing_pdf()
+    test_invalid_inputs_preserve_existing_pdf()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()
     print("OK")

@@ -6,6 +6,7 @@
 #   "cv2-enumerate-cameras",
 # ]
 # ///
+import errno
 import io
 import json
 import sys
@@ -73,6 +74,44 @@ def test_publish_no_overwrite() -> None:
         assert not temporary.exists()
 
 
+def test_publish_no_overwrite_without_hard_links() -> None:
+    def fail_copy(source, output):
+        output.write(source.read(3))
+        raise OSError(errno.ENOSPC, "no space left")
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+        capture.os, "link", side_effect=OSError(errno.EPERM, "hard links unavailable")
+    ):
+        temporary = Path(tmp) / "shot.tmp"
+        destination = Path(tmp) / "0001.jpg"
+        temporary.write_bytes(b"new image")
+
+        capture.publish_no_overwrite(temporary, destination)
+        assert destination.read_bytes() == b"new image"
+        assert not temporary.exists()
+
+        temporary.write_bytes(b"another image")
+        try:
+            capture.publish_no_overwrite(temporary, destination)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("expected FileExistsError")
+        assert destination.read_bytes() == b"new image"
+        assert temporary.read_bytes() == b"another image"
+
+        destination.unlink()
+        with patch.object(capture.shutil, "copyfileobj", side_effect=fail_copy):
+            try:
+                capture.publish_no_overwrite(temporary, destination)
+            except OSError as exc:
+                assert exc.errno == errno.ENOSPC
+            else:
+                raise AssertionError("expected OSError")
+        assert not destination.exists()
+        assert temporary.read_bytes() == b"another image"
+
+
 def test_capture_refuses_locked_book() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "example"
@@ -91,5 +130,6 @@ if __name__ == "__main__":
     test_next_index()
     test_save_jpeg()
     test_publish_no_overwrite()
+    test_publish_no_overwrite_without_hard_links()
     test_capture_refuses_locked_book()
     print("OK")

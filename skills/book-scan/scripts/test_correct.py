@@ -90,6 +90,29 @@ def test_find_page_regions_with_yellow_page() -> None:
     assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
 
 
+def test_find_page_regions_with_yellowed_spread() -> None:
+    spread, rect, gutter = make_spread()
+    spread[spread[:, :, 0] == 255] = (170, 205, 225)
+    result = correct.find_page_regions(spread)
+    assert all(abs(got - expected) <= 24 for got, expected in zip(result["paper"], rect))
+    assert result["gutter"] is not None
+    assert abs(result["gutter"] - gutter) <= 0.02 * (rect[2] - rect[0])
+    assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
+
+
+def test_parse_pages_checks_bounds_before_expanding() -> None:
+    assert correct.parse_pages("1-3") == [1, 2, 3]
+    assert correct.parse_pages("5") == [5]
+    with patch.object(correct, "range", create=True, side_effect=AssertionError("unexpected range")):
+        for spec in ("1-999999999", "0-1", "10000-9999"):
+            try:
+                correct.parse_pages(spec)
+            except ValueError as exc:
+                assert str(exc) == "range"
+            else:
+                assert False, spec
+
+
 def write_jpeg(path: Path, image: np.ndarray) -> None:
     ok, encoded = cv2.imencode(".jpg", image)
     assert ok
@@ -123,7 +146,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 2
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 3
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -209,6 +232,8 @@ if __name__ == "__main__":
     test_find_page_regions()
     test_find_page_regions_with_hands_and_no_gutter_shadow()
     test_find_page_regions_with_yellow_page()
+    test_find_page_regions_with_yellowed_spread()
+    test_parse_pages_checks_bounds_before_expanding()
     test_main()
     test_replaced_shot_with_same_size_and_mtime()
     print("OK")

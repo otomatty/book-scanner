@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import page_input  # noqa: E402
 import rebuild  # noqa: E402
 
 
@@ -92,6 +93,7 @@ def test_empty_table_preserves_ocr_lines() -> None:
     layout = {"lines": [line(0, "<項目>"), line(1, "値 & 単位")]}
     for rows, ids, expected in (
         ([], ["l0"], "&lt;項目&gt;"),
+        ([[" ", "\t"]], ["l0"], "&lt;項目&gt;"),
         ([["", ""], [""]], ["l0", "l1"], "&lt;項目&gt;<br>値 &amp; 単位"),
     ):
         data = {"blocks": [block("table", *ids, table_rows=rows, box=[10, 10, 80, 50])]}
@@ -250,8 +252,8 @@ def _saved_input_hashes(book: Path) -> dict[str, str]:
 
 
 def _rebuild_input(book: Path) -> str:
-    hashes = _saved_input_hashes(book)
-    return f"{hashes['page_sha256']}:{hashes['layout_sha256']}"
+    layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+    return page_input.html_input(page_input.page_sha256(book / "pages" / "0001L.png"), layout["lines"])
 
 
 def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
@@ -325,6 +327,7 @@ def test_haiku_response() -> None:
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
                 "page_width": 117, "page_height": 234,
                 "model": "claude-haiku-5-5", "effort": "medium",
+                "response_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
                 **_saved_input_hashes(book),
             }
             original_meta = meta_path.read_bytes()
@@ -394,18 +397,20 @@ def test_backfill_existing_haiku_page() -> None:
             patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
-            summary = _run(book)
-            repeated = _run(book)
+            summary = _run(book, expected_status=1)
+            repeated = _run(book, expected_status=1)
             fallback_path.write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
-            refreshed = _run(book)
+            refreshed = _run(book, expected_status=1)
         assert summary["skipped"] == ["0001L", "0001R", "0002"]
         assert summary["fallback_written"] == ["0001L"]
-        assert summary["failed"] == []
+        assert [failure["page"] for failure in summary["failed"]] == ["0002"]
+        assert "画像ページを書けませんでした" in summary["failed"][0]["reason"]
         assert any(note.startswith("0002:") and "画像ページを書けませんでした" in note for note in summary["notes"])
         assert repeated["fallback_written"] == []
         assert refreshed["skipped"] == summary["skipped"]
         assert refreshed["fallback_written"] == ["0001L"]
         assert haiku_path.read_text(encoding="utf-8") == haiku
+        assert (html_dir / "0002.html").read_text(encoding="utf-8") == haiku
         layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
         assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
             "0001L", layout, 117, 234, rebuild_input=rebuild_input,
@@ -454,6 +459,23 @@ def test_rebuilds_existing_html_when_inputs_change() -> None:
             assert summary["skipped"] == summary["failed"] == []
             assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
             assert any(reason in note for note in summary["notes"])
+
+
+def test_rebuilds_when_only_orientation_changes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        layout_path = book / "layout" / "0001L.json"
+        html_path = book / "html" / "0001L.html"
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            _run(book, "--no-haiku")
+            assert 'data-vertical="false"' in html_path.read_text(encoding="utf-8")
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["lines"][0]["vertical"] = " TRUE "
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            summary = _run(book, "--no-haiku")
+        assert summary["skipped"] == summary["failed"] == []
+        assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+        assert 'data-vertical="true"' in html_path.read_text(encoding="utf-8")
 
 
 def test_rejects_unverified_layout_source() -> None:
@@ -529,7 +551,10 @@ def test_reuse_without_key() -> None:
             block("list_item", "l0"),
         ]}
         saved.write_text(json.dumps(data), encoding="utf-8")
-        _write_saved_meta(saved.with_suffix(".meta.json"), **_saved_input_hashes(book))
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
         with (
             patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
             patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
@@ -575,6 +600,8 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
             missing = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path)
             missing_hashes = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, **_saved_input_hashes(book))
+            missing_response_hash = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path, page_height=236)
             mismatched = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path, scale=0)
@@ -582,6 +609,7 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
         for summary, note in (
             (missing, "メタデータがありません"),
             (missing_hashes, "入力のハッシュがありません"),
+            (missing_response_hash, "本文のハッシュがありません"),
             (mismatched, "ページ画像の寸法が一致しません"),
             (invalid, "メタデータが壊れています"),
         ):
@@ -591,13 +619,40 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
         assert '<meta name="rebuild" content="fallback">' in (html_dir / "0001L.html").read_text(encoding="utf-8")
 
 
+def test_reuse_rejects_changed_response() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        saved = html_dir / "0001L.haiku.json"
+        saved.write_bytes(b'{"blocks": []}')
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        saved.write_bytes(b'{"blocks": []}\r\n')
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book, "--reuse")
+        assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+        assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+        assert any("本文のハッシュが一致しません" in note for note in summary["notes"])
+
+
 def test_reuse_rejects_changed_inputs() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
         html_dir = book / "html"
         html_dir.mkdir()
-        (html_dir / "0001L.haiku.json").write_text('{"blocks": []}', encoding="utf-8")
-        _write_saved_meta(html_dir / "0001L.haiku.meta.json", **_saved_input_hashes(book))
+        saved = html_dir / "0001L.haiku.json"
+        saved.write_text('{"blocks": []}', encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
         page_path = book / "pages" / "0001L.png"
         original_png = page_path.read_bytes()
         ok, changed_png = cv2.imencode(".png", np.zeros((234, 117, 3), dtype=np.uint8))
@@ -643,9 +698,11 @@ if __name__ == "__main__":
     test_no_haiku_cli()
     test_backfill_existing_haiku_page()
     test_rebuilds_existing_html_when_inputs_change()
+    test_rebuilds_when_only_orientation_changes()
     test_rejects_unverified_layout_source()
     test_missing_key()
     test_reuse_without_key()
     test_reuse_rejects_missing_or_invalid_meta()
+    test_reuse_rejects_changed_response()
     test_reuse_rejects_changed_inputs()
     print("OK")

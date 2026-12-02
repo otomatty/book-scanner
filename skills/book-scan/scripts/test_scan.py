@@ -370,6 +370,14 @@ def test_http():
                 assert "撮影状態を確認できません（再試行中）" in html
                 poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
                 failure = poll.split("} catch {", 1)[1].split("} finally {", 1)[0]
+                assert "let pollFailures = 0;" in html
+                assert "pollFailures = 0;" in poll.split("} catch {", 1)[0]
+                assert "pollFailures += 1;" in failure
+                assert "pollFailures >= 5" in failure
+                assert (
+                    "撮影状態を確認できません。撮影が終了した可能性があります。"
+                    "ターミナルを確認してください（再試行中）"
+                ) in failure
                 assert "finish()" not in failure
                 assert "setTimeout(poll, delay)" in poll
                 token_match = re.search(rb'const token = "([A-Za-z0-9_-]+)";', body)

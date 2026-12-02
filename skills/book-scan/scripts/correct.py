@@ -24,7 +24,9 @@ import numpy as np
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 2
+CROP_VERSION = 3
+# 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
+MAX_BRIGHT_SKIN_FRACTION = 0.4
 
 
 def find_page_regions(img: np.ndarray) -> dict:
@@ -73,7 +75,9 @@ def _paper_bounds(small: np.ndarray) -> tuple[int, int, int, int]:
         hue, saturation, value = cv2.split(hsv)
         skin = ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
     _, bright = cv2.threshold(value, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    mask = np.where(skin, 0, bright).astype(np.uint8)
+    mask = bright
+    if np.count_nonzero(skin & (bright != 0)) <= MAX_BRIGHT_SKIN_FRACTION * np.count_nonzero(bright):
+        mask = np.where(skin, 0, bright).astype(np.uint8)
     opening = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening)
     height, width = mask.shape
@@ -177,6 +181,8 @@ def parse_pages(spec: str) -> list[int]:
             if not left.strip() or not right.strip():
                 raise ValueError("range")
             start, end = int(left), int(right)
+            if not (1 <= start <= 9999 and 1 <= end <= 9999):
+                raise ValueError("range")
             if start > end:
                 raise ValueError("order")
             found.extend(range(start, end + 1))
