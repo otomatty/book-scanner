@@ -7,10 +7,12 @@
 # ]
 # ///
 import hashlib
+import io
 import json
 import math
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +23,7 @@ import refine  # noqa: E402
 
 
 def block(index: int, **values) -> dict:
-    return {"index": index, **dict.fromkeys(refine.LIMITS, 0), **values}
+    return {"index": index, **dict.fromkeys(refine.LIMITS), **values}
 
 
 def test_validate_response() -> None:
@@ -34,7 +36,7 @@ def test_validate_response() -> None:
         block(99, font_size=1.5),
     ]}
     assert refine.validate_response(data, {0, 1, 2}) == (False, {
-        0: {"margin_left": 3.0, "line_height": 2.5},
+        0: {"margin_top": 0.0, "margin_left": 3.0, "line_height": 2.5},
         1: {"font_size": 0.5, "margin_top": 6.0, "margin_left": 20.0, "line_height": 1.0},
     })
     assert refine.validate_response({"done": True, "blocks": []}, set()) == (True, {})
@@ -58,6 +60,22 @@ def test_validate_response() -> None:
         assert False, invalid
 
 
+def test_zero_margins_are_explicit_and_null_is_omitted() -> None:
+    for name in refine.LIMITS:
+        assert refine.BLOCK_PROPERTIES[name] == {"type": ["number", "null"]}
+    done, updates = refine.validate_response({"done": False, "blocks": [
+        block(0, font_size=0, margin_top=0, margin_left=0, line_height=-1),
+        block(1, margin_left=0),
+    ]}, {0, 1})
+    assert not done
+    assert updates == {0: {"margin_top": 0, "margin_left": 0}, 1: {"margin_left": 0}}
+    previous = {0: {"margin_top": 2, "margin_left": 3}}
+    assert refine.render_css(refine.merge_changes(previous, updates)) == (
+        '.page [data-block="0"] { margin-top: 0em !important; margin-left: 0em !important; }\n'
+        '.page [data-block="1"] { margin-left: 0em !important; }'
+    )
+
+
 def test_merge_css() -> None:
     previous = {1: {"font_size": 1.2, "margin_top": 2}}
     updates = {1: {"font_size": 0.8, "line_height": 1.1}, 2: {"margin_left": 5}}
@@ -70,10 +88,14 @@ def test_merge_css() -> None:
     assert refine.render_css({}) == ""
 
 
-BASE = (
+LEGACY_HTML = (
     '<html><head>\n<meta name="rebuild" content="haiku">\n'
     '<meta name="rebuild-input" content="fixture">\n<style>p { margin: 0; }</style>\n'
     '</head>\n<body><div class="page"></div></body></html>\n'
+)
+BASE = LEGACY_HTML.replace(
+    '<div class="page"></div>',
+    '<div class="page"><p data-block="0" data-orig="0.1000 0.7000">Fixture</p></div>',
 )
 
 
@@ -184,6 +206,82 @@ def test_read_saved_requires_reusable_status() -> None:
             assert refine.read_saved(path, "fixture") is None
 
 
+def test_missing_bounds_fails_without_writing_or_reusing() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "fixture"
+        html_dir = book / "html"
+        html_dir.mkdir(parents=True)
+        missing_orig = BASE.replace(' data-orig="0.1000 0.7000"', "")
+        paths = [html_dir / "0001L.html", html_dir / "0002L.html"]
+        originals = [LEGACY_HTML.encode("utf-8"), missing_orig.encode("utf-8")]
+        for path, original in zip(paths, originals, strict=True):
+            path.write_bytes(original)
+        cached = paths[0].with_suffix(".refine.json")
+        saved_bytes = json.dumps({
+            "base_sha256": hashlib.sha256(originals[0]).hexdigest(),
+            "status": "ok", "css": "", "rounds": [],
+        }).encode("utf-8")
+        cached.write_bytes(saved_bytes)
+        expected = {
+            "median_abs_bottom_delta": None, "within_3_percent": 0, "scaled": 0, "overflow": 0,
+        }
+        with (
+            patch.object(refine, "open_and_measure") as measure,
+            patch.object(refine.rebuild, "load_dotenv") as load_dotenv,
+            patch.object(refine.rebuild, "_write_text") as write,
+        ):
+            for max_rounds in ("0", "2"):
+                args = refine.parse_args(["--books-dir", tmp, "--book", "fixture", "--max-rounds", max_rounds])
+                with redirect_stdout(io.StringIO()) as output:
+                    exit_code = refine.run(args)
+                summary = json.loads(output.getvalue())
+                assert exit_code == 1 and summary["ok"] == summary["reused"] == []
+                assert summary["failed"] == [
+                    {"page": path.stem, "reason": "測るための属性がありません。rebuild.py --force で作り直してください"}
+                    for path in paths
+                ]
+                assert summary["metrics"] == {"before": expected, "after": expected}
+            measure.assert_not_called()
+            load_dotenv.assert_not_called()
+            write.assert_not_called()
+        assert [path.read_bytes() for path in paths] == originals
+        assert cached.read_bytes() == saved_bytes
+        assert not paths[1].with_suffix(".refine.json").exists()
+
+
+def test_failure_before_acceptance_preserves_published_files() -> None:
+    measured = {"fit_scale": 0.96, "overflow": False, "blocks": [
+        {"orig": [0.1, 0.7], "rendered": [0.1, 0.6], "exclude_bottom": False},
+    ]}
+    args = refine.parse_args(["--book", "fixture", "--force"])
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        path = book / "0001L.html"
+        css = refine.render_css({0: {"margin_top": 1}})
+        published_html = refine.insert_refine(BASE, css).encode("utf-8")
+        path.write_bytes(published_html)
+        sidecar = path.with_suffix(".refine.json")
+        published_json = json.dumps({
+            "base_sha256": hashlib.sha256(BASE.encode("utf-8")).hexdigest(),
+            "status": "improved", "css": css, "rounds": [],
+        }).encode("utf-8")
+        sidecar.write_bytes(published_json)
+        with (
+            patch.object(refine, "open_and_measure", return_value=measured),
+            patch.object(refine.rebuild, "_write_text", wraps=refine.rebuild._write_text) as write,
+        ):
+            def missing_key():
+                raise ValueError("API キーがありません")
+
+            status, result = refine.refine_page(path, book, args, object, missing_key, [])
+            assert status == "failed" and result["reason"] == "API キーがありません"
+            assert result["before"] == result["after"] == refine.measure_metrics(measured)
+            assert result["rounds"] == []
+            write.assert_not_called()
+        assert path.read_bytes() == published_html
+        assert sidecar.read_bytes() == published_json
+
+
 def test_round_failure_preserves_accepted_css() -> None:
     args = refine.parse_args(["--book", "fixture", "--force"])
     page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
@@ -252,10 +350,13 @@ def test_round_failure_preserves_accepted_css() -> None:
 
 if __name__ == "__main__":
     test_validate_response()
+    test_zero_margins_are_explicit_and_null_is_omitted()
     test_merge_css()
     test_style_round_trip()
     test_measure_metrics()
     test_passes_and_score()
     test_measure_only_and_reuse()
     test_read_saved_requires_reusable_status()
+    test_missing_bounds_fails_without_writing_or_reusing()
+    test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()

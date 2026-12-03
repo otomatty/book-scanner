@@ -40,7 +40,10 @@ LIMITS = {
     "margin_left": (0, 20, "em"),
     "line_height": (1.0, 2.5, ""),
 }
-BLOCK_PROPERTIES = {"index": {"type": "integer"}, **{name: {"type": "number"} for name in LIMITS}}
+BLOCK_PROPERTIES = {
+    "index": {"type": "integer"},
+    **{name: {"type": ["number", "null"]} for name in LIMITS},
+}
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -64,7 +67,7 @@ SYSTEM_PROMPT = """\
 font_size はページの文字の大きさに対する倍率、margin_top と margin_left はブロックの文字の大きさを基準にした em、line_height はブロックの文字の大きさに対する倍率です。
 再現ページの文字の大きさ、行間、ブロック間の間隔、左の位置を元のページに近づけてください。特にページからはみ出さないようにしてください。文字は変えないでください。
 下端の差は再現 − 元のページです。fit_scale が 1 未満のときはページ全体の文字を縮小しています。
-補正するブロックの index と設定する値を返してください。差分ではなく設定値です。変更しない項目は 0 にしてください。
+補正するブロックの index と設定する値を返してください。差分ではなく設定値です。変更しない項目は null にしてください。余白をなくす場合は 0 にしてください。
 指定できる範囲は font_size が 0.5〜2.5、margin_top が 0〜6、margin_left が 0〜20、line_height が 1.0〜2.5 です。
 直す必要がなければ done を true にし、blocks は空にしてください。
 """
@@ -74,6 +77,7 @@ REFINE_STYLE_RE = re.compile(
 )
 HEAD_END_RE = re.compile(r"</head\s*>", re.IGNORECASE)
 INSTALL_NOTE = "Chromium を起動できませんでした。uv run --with playwright python -m playwright install chromium を実行してください"
+MISSING_BOUNDS = "測るための属性がありません。rebuild.py --force で作り直してください"
 
 MEASURE_JS = r"""
 () => {
@@ -111,6 +115,18 @@ MEASURE_JS = r"""
 Changes = dict[int, dict[str, float]]
 
 
+class RefineMetaParser(rebuild.RebuildMetaParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.has_bounds = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        super().handle_starttag(tag, attrs)
+        if not self.has_bounds:
+            attributes = dict(attrs)
+            self.has_bounds = "data-block" in attributes and bool(attributes.get("data-orig"))
+
+
 def validate_response(data: object, indices: set[int]) -> tuple[bool, Changes]:
     invalid = "Haiku の応答がスキーマに合いませんでした"
     if (not isinstance(data, dict) or data.keys() != SCHEMA["properties"].keys()
@@ -124,9 +140,11 @@ def validate_response(data: object, indices: set[int]) -> tuple[bool, Changes]:
         values = {}
         for name, (lower, upper, _) in LIMITS.items():
             value = block[name]
+            if value is None:
+                continue
             if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
                 raise ValueError(invalid)
-            if value > 0:
+            if lower == 0 or value > 0:
                 values[name] = float(min(upper, max(lower, value)))
         if block["index"] in indices:
             changes[block["index"]] = values
@@ -293,11 +311,13 @@ def refine_page(
     notes: list[str],
 ) -> tuple[str, dict]:
     original = path.read_bytes().decode("utf-8")
-    meta = rebuild.RebuildMetaParser()
+    meta = RefineMetaParser()
     meta.feed(original)
     meta.close()
     if not meta.haiku:
         return "skipped", {}
+    if not meta.has_bounds:
+        return "failed", {"reason": MISSING_BOUNDS}
 
     base = strip_refine(original)
     base_sha256 = hashlib.sha256(base.encode("utf-8")).hexdigest()
@@ -319,6 +339,7 @@ def refine_page(
         measured = open_and_measure(page, path.parent, base)
         if not any(block["orig"] is not None for block in measured["blocks"]):
             notes.append(f"{path.stem}: 元の座標を持つブロックがありません")
+            raise ValueError(MISSING_BOUNDS)
         before = after = measure_metrics(measured)
         changes: Changes = {}
         status = "ok" if passes(before) else "unchanged"
@@ -369,7 +390,7 @@ def refine_page(
     status = result["status"]
     if status != "ok":
         result.update(before=before, after=after)
-    if args.max_rounds:
+    if args.max_rounds and (status != "failed" or css):
         refined = insert_refine(base, result["css"])
         rebuild._write_text(sidecar, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         if original != refined:
