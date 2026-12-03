@@ -474,6 +474,25 @@ def test_cli_invalid_book_exits():
     assert "error" in json.loads(result.stdout)
 
 
+def test_terminate_flushes_output():
+    script_dir = Path(__file__).resolve().parent
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import scan\n"
+        "print('terminating')\n"
+        "scan._terminate(3)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-E", "-B", "-c", code, str(script_dir)],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 3, result.stderr
+    assert result.stdout == "terminating\n"
+
+
 if __name__ == "__main__":
     test_capture_and_recording()
     test_blurry_shots()
@@ -486,4 +505,5 @@ if __name__ == "__main__":
     test_shot_does_not_overwrite()
     test_http()
     test_cli_invalid_book_exits()
+    test_terminate_flushes_output()
     print("OK")

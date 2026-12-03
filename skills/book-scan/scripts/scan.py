@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -792,10 +794,21 @@ def main(argv: list[str] | None = None) -> int:
         return capture.emit_error(error_message(exc))
 
 
-if __name__ == "__main__":
-    exit_code = main()
-    # MSMF のカメラを閉じたあと、Python の終了処理で止まることがある。
-    # 要約の書き込み、ファイルの close、ロックの解放は main の中で済んでいる。
+def _terminate(exit_code: int) -> NoReturn:
     sys.stdout.flush()
     sys.stderr.flush()
+    if sys.platform == "win32":
+        # Windows の os._exit は DLL の終了処理を通り、MSMF のカメラで止まることがある。
+        # TerminateProcess で DLL の終了処理を通さずに終える。
+        kernel32 = ctypes.windll.kernel32
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.restype = ctypes.c_void_p
+        terminate_process = kernel32.TerminateProcess
+        terminate_process.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        terminate_process.restype = ctypes.c_int
+        terminate_process(get_current_process(), exit_code)
     os._exit(exit_code)
+
+
+if __name__ == "__main__":
+    _terminate(main())
