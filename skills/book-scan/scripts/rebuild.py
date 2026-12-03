@@ -47,6 +47,7 @@ BODY_KINDS = ("paragraph", "list_item")
 RUNNING_KINDS = ("running_head", "page_number")
 TRANSCRIBED_KINDS = ("code", *RUNNING_KINDS)
 SMALL_TEXT_SCALE = 0.8
+DEFAULT_LINE_HEIGHT = 1.5
 KINDS = [
     "heading", "paragraph", "list_item", "code", "equation", "table",
     "figure", "caption", "footnote", "page_number", "running_head", "other",
@@ -180,7 +181,7 @@ body { margin: 0; }
 .page { position: relative; box-sizing: border-box; overflow: hidden; }
 """
 FLOW_CSS = f"""\
-.page {{ display: flex; flex-direction: column; line-height: 1.5; }}
+.page {{ display: flex; flex-direction: column; line-height: {DEFAULT_LINE_HEIGHT}; }}
 .page > *, .footnotes > *, .bottom-running > * {{ flex: none; margin: 0; }}
 .page > table {{ align-self: flex-start; }}
 .page > .footnotes {{ margin-top: auto; border-top: 0.2mm solid #888; }}
@@ -189,6 +190,8 @@ FLOW_CSS = f"""\
 .page > :is(h1, h2, h3, h4, h5, h6) {{ font-size: inherit; }}
 .caption, .footnote, .running {{ font-size: {SMALL_TEXT_SCALE}em; }}
 .running {{ color: #666; }}
+.running-row {{ position: relative; flex: none; }}
+.running-row > .running {{ position: absolute; top: 0; white-space: nowrap; }}
 pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 0.5em; font-family: monospace; }}
 table {{ border-collapse: collapse; }}
 td {{ border: 1px solid #888; padding: 0.1em 0.3em; }}
@@ -474,44 +477,45 @@ def _join_lines(texts: list[str]) -> str:
     return "".join(parts)
 
 
-def _block_html(block: dict, texts: list[str], styles: list[str]) -> str:
+def _block_html(block: dict, texts: list[str], styles: list[str], attributes: str) -> str:
     kind = block["kind"]
     text = _join_lines(texts)
     if kind == "heading":
         text = HEADING_NUMBER_RE.sub(r"\1　", text)
     joined = escape(text)
     style = f' style="{"; ".join(styles)}"' if styles else ""
+    attributes = style + attributes
     if kind == "heading":
         level = block["heading_level"]
-        return f"<h{level}{style}>{joined}</h{level}>"
+        return f"<h{level}{attributes}>{joined}</h{level}>"
     if kind == "code":
         transcription = block["text"]
         code = escape(transcription if transcription.strip() else "\n".join(texts))
-        return f"<pre{style}><code>{code}</code></pre>"
+        return f"<pre{attributes}><code>{code}</code></pre>"
     if kind == "equation":
         if not block["latex"].strip():
             equation_text = "<br>".join(escape(text) for text in texts)
-            return f"<p{style}>{equation_text}</p>"
+            return f"<p{attributes}>{equation_text}</p>"
         latex = escape(block["latex"])
-        return f'<div class="math"{style} data-latex="{latex}"><span class="ocr">{joined}</span></div>'
+        return f'<div class="math"{attributes} data-latex="{latex}"><span class="ocr">{joined}</span></div>'
     if kind == "table":
         if not any(cell.strip() for row in block["table_rows"] for cell in row):
             table_text = "<br>".join(escape(text) for text in texts)
-            return f'<p class="table-text"{style}>{table_text}</p>'
+            return f'<p class="table-text"{attributes}>{table_text}</p>'
         rows = []
         for row in block["table_rows"]:
             cells = "".join(f"<td>{escape(cell)}</td>" for cell in row)
             rows.append(f"<tr>{cells}</tr>")
-        return f"<table{style}>" + "".join(rows) + "</table>"
+        return f"<table{attributes}>" + "".join(rows) + "</table>"
     if kind == "figure":
-        return f"<p{style}>{joined}</p>" if joined else ""
+        return f"<p{attributes}>{joined}</p>" if joined else ""
     if kind in RUNNING_KINDS:
         transcription = block["text"]
         text = escape(transcription) if transcription.strip() else joined
-        return f'<div class="running"{style}>{text}</div>'
+        return f'<div class="running"{attributes}>{text}</div>'
     css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
     attribute = f' class="{css_class}"' if css_class else ""
-    return f"<p{attribute}{style}>{joined}</p>"
+    return f"<p{attribute}{attributes}>{joined}</p>"
 
 
 def _ocr_span(
@@ -542,7 +546,7 @@ def _ocr_span(
 
 def _figure_html(
     figure: tuple[str, float], lines: list[dict], crop: tuple[int, int, int, int],
-    styles: list[str],
+    styles: list[str], attributes: str,
 ) -> str:
     name, width = figure
     x0, y0, x1, y1 = crop
@@ -559,7 +563,7 @@ def _figure_html(
     image = f'<img src="../figures/{escape(name)}">'
     style = "; ".join([f"width: {width:.2f}mm", *styles])
     return (
-        f'<figure class="ocr-figure" style="{style}">'
+        f'<figure class="ocr-figure" style="{style}"{attributes}>'
         f'{image}{"".join(overlays)}</figure>{"".join(hidden)}'
     )
 
@@ -696,6 +700,27 @@ def _code_styles(
     return [f"line-height: {line_height:.3f}", f"font-size: {font_scale:.2f}em"]
 
 
+def _same_running_row(first: tuple[int | None, int | None], second: tuple[int | None, int | None]) -> bool:
+    top, bottom = first
+    other_top, other_bottom = second
+    if top is None or bottom is None or other_top is None or other_bottom is None:
+        return False
+    shorter = min(bottom - top, other_bottom - other_top)
+    overlap = min(bottom, other_bottom) - max(top, other_top)
+    return shorter > 0 and 2 * overlap >= shorter
+
+
+def _running_rows(indices: list[int], blocks: list[dict], bounds: list[tuple[int | None, int | None]]) -> list[list[int]]:
+    rows: list[list[int]] = []
+    for index in indices:
+        if (rows and blocks[index]["kind"] in RUNNING_KINDS and blocks[rows[-1][0]]["kind"] in RUNNING_KINDS
+                and all(_same_running_row(bounds[index], bounds[member]) for member in rows[-1])):
+            rows[-1].append(index)
+        else:
+            rows.append([index])
+    return rows
+
+
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
@@ -730,7 +755,7 @@ def render_haiku(
     body_lefts = sorted(box[0] for box in body_boxes)
     body_left = body_lefts[(len(body_lefts) - 1) // 4] if body_lefts else None
     measured_pitch = _line_pitch(body_blocks, font_px)
-    pitch = measured_pitch if measured_pitch is not None else 1.5 * font_px
+    pitch = measured_pitch if measured_pitch is not None else DEFAULT_LINE_HEIGHT * font_px
     line_gap = pitch - (body_height or font_px)
 
     omitted_running = {
@@ -773,44 +798,84 @@ def render_haiku(
 
     content, footnotes, bottom_running = [], [], []
     destinations = {"content": content, "footnotes": footnotes, "bottom_running": bottom_running}
-    previous_bottom = dict.fromkeys(destinations)
+    indices_by_group = {group: [] for group in destinations}
     for index, block in enumerate(blocks):
         if index in omitted_running:
             continue
         kind = block["kind"]
-        block_lines, line_boxes = lines_by_block[index], boxes_by_block[index]
-        crop = crops[index]
-        top, bottom = bounds[index]
+        top, _ = bounds[index]
         group = "content"
         if kind == "footnote":
             group = "footnotes"
         elif kind in RUNNING_KINDS and top is not None and top > footer_threshold:
             group = "bottom_running"
-        font_scale = _block_font_scale(kind, line_boxes, body_height)
-        block_font_px = font_px * font_scale
-        position_boxes = line_boxes
-        if kind in RUNNING_KINDS and not line_boxes and crop is not None:
-            position_boxes = [list(crop)]
-        styles = _block_text_styles(kind, position_boxes, body_left, page_left, font_px, block_font_px)
-        if kind == "code":
-            styles.extend(_code_styles(line_boxes, pitch, block_font_px, font_scale))
-        elif kind == "heading" and font_scale != 1:
-            styles.append(f"font-size: {font_scale:.2f}em")
-            line_height = _own_line_height(line_boxes, pitch, block_font_px, minimum=1.15)
-            styles.append(f"line-height: {line_height:.3f}")
+        indices_by_group[group].append(index)
+
+    def position_boxes(index: int) -> list[list[int]]:
+        line_boxes, crop = boxes_by_block[index], crops[index]
+        if not line_boxes and crop is not None and blocks[index]["kind"] in RUNNING_KINDS:
+            return [list(crop)]
+        return line_boxes
+
+    def render_block(index: int, styles: list[str]) -> str:
+        top, bottom = bounds[index]
+        attributes = f' data-block="{index}"'
         if top is not None:
-            previous = previous_bottom[group]
-            if previous is not None:
-                gap = max(0, min(4 * pitch, top - previous - line_gap))
-                if gap:
-                    styles.insert(0, f"margin-top: {gap / block_font_px:.3f}em")
-            previous_bottom[group] = bottom
+            attributes += f' data-orig="{top / height:.4f} {bottom / height:.4f}"'
+        block_lines = lines_by_block[index]
         if index in figures:
+            crop = crops[index]
             assert crop is not None
-            markup = _figure_html(figures[index], block_lines, crop, styles)
-        else:
-            markup = _block_html(block, [line["text"] for line in block_lines], styles)
-        destinations[group].append(markup)
+            return _figure_html(figures[index], block_lines, crop, styles, attributes)
+        return _block_html(blocks[index], [line["text"] for line in block_lines], styles, attributes)
+
+    page_right = width - padding[1]
+    row_height_em = DEFAULT_LINE_HEIGHT * SMALL_TEXT_SCALE
+    if measured_pitch is not None:
+        # A length on .page is inherited as a length, even at the smaller running font size.
+        line_height_mm = round(measured_pitch / PX_PER_MM, 2)
+        page_font_mm = round(font_size, 2) or font_size
+        row_height_em = math.ceil(1000 * line_height_mm / page_font_mm) / 1000
+    for group, indices in indices_by_group.items():
+        previous_bottom = None
+        for row in _running_rows(indices, blocks, bounds):
+            index = row[0]
+            kind = blocks[index]["kind"]
+            top, bottom = bounds[index]
+            grouped = len(row) > 1
+            if grouped:
+                block_font_px = font_px
+                styles = [f"height: {row_height_em:.3f}em"]
+                bottom = max(bounds[member][1] for member in row)
+            else:
+                line_boxes = boxes_by_block[index]
+                font_scale = _block_font_scale(kind, line_boxes, body_height)
+                block_font_px = font_px * font_scale
+                styles = _block_text_styles(kind, position_boxes(index), body_left, page_left, font_px, block_font_px)
+                if kind == "code":
+                    styles.extend(_code_styles(line_boxes, pitch, block_font_px, font_scale))
+                elif kind == "heading" and font_scale != 1:
+                    styles.append(f"font-size: {font_scale:.2f}em")
+                    line_height = _own_line_height(line_boxes, pitch, block_font_px, minimum=1.15)
+                    styles.append(f"line-height: {line_height:.3f}")
+            if top is not None:
+                if previous_bottom is not None:
+                    gap = max(0, min(4 * pitch, top - previous_bottom - line_gap))
+                    if gap:
+                        styles.insert(1 if grouped else 0, f"margin-top: {gap / block_font_px:.3f}em")
+                previous_bottom = bottom
+            if not grouped:
+                markup = render_block(index, styles)
+            else:
+                children = []
+                for member in row:
+                    boxes = position_boxes(member)
+                    left = min(box[0] for box in boxes) - page_left
+                    right = page_right - max(box[2] for box in boxes)
+                    side, distance = ("left", left) if left <= right else ("right", right)
+                    children.append(render_block(member, [f"{side}: {distance / PX_PER_MM:.2f}mm"]))
+                markup = f'<div class="running-row" style="{"; ".join(styles)}">\n' + "\n".join(children) + "\n</div>"
+            destinations[group].append(markup)
     unplaced = [line["text"] for line_id, line in lines.items() if line_id not in placed]
     if unplaced:
         content.append(f'<p class="unplaced">{escape(_join_lines(unplaced))}</p>')
