@@ -103,7 +103,7 @@ def blur_score(image: np.ndarray) -> float:
 
 
 def measure_book(paper: np.ndarray, close_px: int) -> tuple[float, float, int]:
-    """クロージング後の最大成分から面積率、矩形充填率、画面端への接触数を求める。"""
+    """最大成分の穴を埋めて面積率と矩形充填率を求め、画面端への接触数を返す。"""
     kernel = np.ones((close_px, close_px), dtype=np.uint8)
     closed = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, kernel)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
@@ -111,10 +111,14 @@ def measure_book(paper: np.ndarray, close_px: int) -> tuple[float, float, int]:
         return 0.0, 0.0, 0
 
     largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
-    x, y, width, height, area = map(int, stats[largest])
+    x, y, width, height, _ = map(int, stats[largest])
     component = (labels[y:y + height, x:x + width] == largest).astype(np.uint8)
     contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    _, (rect_width, rect_height), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+    contour = max(contours, key=cv2.contourArea)
+    filled = np.zeros_like(component)
+    cv2.drawContours(filled, [contour], -1, 1, thickness=cv2.FILLED)
+    area = cv2.countNonZero(filled)
+    _, (rect_width, rect_height), _ = cv2.minAreaRect(contour)
     rect_area = rect_width * rect_height
     frame_height, frame_width = paper.shape
     sides = sum((x <= 1, y <= 1, frame_width - x - width <= 1, frame_height - y - height <= 1))

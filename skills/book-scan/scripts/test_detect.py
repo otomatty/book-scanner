@@ -114,10 +114,24 @@ def test_measure_book() -> None:
     paper[20:28, 10:20] = 0
     paper[3:8, 38:43] = 255
     area, fill, sides = detect.measure_book(paper, 1)
-    expected_area = 24 * 30 - 8 * 10
+    expected_area = 24 * 30
     assert area == expected_area / paper.size
     assert np.isclose(fill, expected_area / (23 * 29))
     assert sides == 2
+
+
+def test_book_with_dark_figure() -> None:
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[22:98, 42:118] = 255
+    frame[41:79, 61:99] = 0
+
+    config = detect.Config()
+    book_area, book_fill, book_sides = detect.measure_book(frame[:, :, 0], config.book_close_px)
+    assert book_area == 76 ** 2 / (120 * 160)
+    assert book_fill >= 0.9
+    assert book_sides == 0
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert [i for i, decision in enumerate(decisions) if decision.capture] == [5]
 
 
 def test_dark_and_no_book() -> None:
@@ -375,6 +389,7 @@ if __name__ == "__main__":
     test_bright_floor()
     test_book_at_frame_edge()
     test_measure_book()
+    test_book_with_dark_figure()
     test_dark_and_no_book()
     test_hand()
     test_page_after_dark_or_no_book()

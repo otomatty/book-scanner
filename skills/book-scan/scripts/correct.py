@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import time
+from math import ceil
 from pathlib import Path
 
 import cv2
@@ -24,7 +25,7 @@ import numpy as np
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 7
+CROP_VERSION = 10
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 # 紙の高さや幅の大半にわたる肌色は、端から入る手より黄ばみと考えられる。
@@ -35,10 +36,10 @@ LINE_MODEL_STEP = 8
 LINE_MODEL_ITERATIONS = 8
 LINE_MODEL_SIGMA = 3.0
 PAPER_MASK_SCALE = 0.25
-PAPER_MIN_VALUE = 150
-PAPER_MAX_SATURATION = 60
-PAPER_CLOSE_SIZE = 9
-PAPER_DILATE_SIZE = 3
+PAPER_EDGE_KERNEL_SIZE = 3
+PAPER_EDGE_MARGIN = 1
+BACKGROUND_MAX_VALUE = 80
+BACKGROUND_MIN_AREA_FRACTION = 0.005
 
 
 def find_page_regions(img: np.ndarray) -> dict:
@@ -323,26 +324,27 @@ def _paper_region(page: np.ndarray) -> np.ndarray | None:
         return None
     small = cv2.resize(page, None, fx=PAPER_MASK_SCALE, fy=PAPER_MASK_SCALE, interpolation=cv2.INTER_AREA)
     hue, saturation, value = cv2.split(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))
-    bright = value > PAPER_MIN_VALUE
-    base = bright & (saturation < PAPER_MAX_SATURATION)
-    colored = (
-        bright & (saturation >= PAPER_MAX_SATURATION) & (saturation <= 180)
-        & ((hue <= 20) | (hue >= 165))
-    )
-    paper = _exclude_edge_skin((base | colored).astype(np.uint8) * 255, colored)
-    closing = np.ones((PAPER_CLOSE_SIZE, PAPER_CLOSE_SIZE), np.uint8)
-    paper = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, closing)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
-    if count <= 1:
+    bright = value >= BACKGROUND_MAX_VALUE
+    dark = (~bright).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    touches_edge = np.zeros(count, dtype=bool)
+    touches_edge[labels[[0, -1], :]] = True
+    touches_edge[labels[:, [0, -1]]] = True
+    background = touches_edge & (stats[:, cv2.CC_STAT_AREA] >= BACKGROUND_MIN_AREA_FRACTION * dark.size)
+    background[0] = False  # ラベル 0 は暗い塊に属さない。
+
+    skin = bright & ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
+    bright_without_edge_skin = _exclude_edge_skin(bright.astype(np.uint8), skin)
+    edge_skin = bright & (bright_without_edge_skin == 0)
+    outside = (background[labels] | edge_skin).astype(np.uint8)
+    kernel = np.ones((PAPER_EDGE_KERNEL_SIZE, PAPER_EDGE_KERNEL_SIZE), dtype=np.uint8)
+    outside = cv2.dilate(outside, kernel, iterations=PAPER_EDGE_MARGIN)
+    paper = cv2.resize(1 - outside, (width, height), interpolation=cv2.INTER_NEAREST)
+    # 最近傍で拡大した境界のずれを、縮小画像の 1 画素ぶん見込む。
+    paper = cv2.erode(paper, kernel, iterations=ceil(1 / PAPER_MASK_SCALE))
+    if not paper.any():
         return None
-    largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
-    mask = (labels == largest).astype(np.uint8) * 255
-    # 紙に囲まれた穴（図、写真、コードの背景）を紙の領域に含める。
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    filled = np.zeros_like(mask)
-    cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
-    filled = cv2.dilate(filled, np.ones((PAPER_DILATE_SIZE, PAPER_DILATE_SIZE), np.uint8))
-    return cv2.resize(filled, (width, height), interpolation=cv2.INTER_NEAREST)
+    return paper
 
 
 def whiten_outside_paper(page: np.ndarray) -> np.ndarray:
