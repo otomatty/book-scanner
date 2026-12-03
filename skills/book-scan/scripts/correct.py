@@ -24,11 +24,21 @@ import numpy as np
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 5
+CROP_VERSION = 6
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 # 紙の高さや幅の大半にわたる肌色は、端から入る手より黄ばみと考えられる。
 MIN_YELLOWED_SPAN_FRACTION = 0.6
+LINE_DETECTION_SCALE = 0.5
+MIN_STRAIGHTEN_LINES = 3
+LINE_MODEL_STEP = 8
+LINE_MODEL_ITERATIONS = 8
+LINE_MODEL_SIGMA = 3.0
+PAPER_MASK_SCALE = 0.25
+PAPER_MIN_VALUE = 150
+PAPER_MAX_SATURATION = 60
+PAPER_CLOSE_SIZE = 9
+PAPER_DILATE_SIZE = 3
 
 
 def find_page_regions(img: np.ndarray) -> dict:
@@ -185,6 +195,148 @@ def _darkest_index(values: np.ndarray) -> int:
     return int((int(indexes[0]) + int(indexes[-1])) // 2)
 
 
+def _line_curves(gray: np.ndarray) -> tuple[list[tuple[int, int, np.ndarray]], int]:
+    height, width = gray.shape
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15)
+    # 小さい連結成分の高さの中央値を、文字の高さの目安にする。
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    heights = stats[1:, cv2.CC_STAT_HEIGHT]
+    heights = heights[(heights > 4) & (heights < height // 20)]
+    char_height = int(np.median(heights)) if len(heights) else 20
+    closing = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, char_height * 2), 1))
+    opening = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(1, char_height // 3)))
+    blobs = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, closing)
+    blobs = cv2.morphologyEx(blobs, cv2.MORPH_OPEN, opening)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(blobs)
+    curves: list[tuple[int, int, np.ndarray]] = []
+    for index in range(1, count):
+        x, y, box_w, box_h, area = map(int, stats[index])
+        if box_w < width * 0.25 or area / box_w > char_height * 2 or area / box_w < char_height * 0.4:
+            continue
+        component = labels[y:y + box_h, x:x + box_w] == index
+        xs, ys, extents = [], [], []
+        for column in range(0, box_w, max(1, char_height // 2)):
+            rows = np.flatnonzero(component[:, column])
+            if len(rows):
+                xs.append(x + column)
+                ys.append(y + (rows[0] + rows[-1]) / 2)
+                extents.append(rows[-1] - rows[0])
+        if not extents or np.median(extents) > char_height * 2:
+            continue
+        if len(xs) < 6:
+            continue
+        degree = 3 if box_w > width * 0.5 else 2
+        coefficients = np.polyfit(xs, ys, degree)
+        residuals = np.abs(np.polyval(coefficients, xs) - ys)
+        if np.median(residuals) > char_height * 0.4:
+            continue
+        curves.append((x, x + box_w, coefficients))
+    return curves, char_height
+
+
+def _smooth_fill(values: np.ndarray, sigma: float) -> np.ndarray:
+    indexes = np.arange(len(values))
+    valid = np.isfinite(values)
+    if not valid.any():
+        return np.zeros_like(values)
+    filled = np.interp(indexes, indexes[valid], values[valid])
+    kernel_size = int(sigma * 3) * 2 + 1
+    padded = np.pad(filled, kernel_size, mode="edge")
+    kernel = cv2.getGaussianKernel(kernel_size, sigma).ravel()
+    return np.convolve(padded, kernel, mode="same")[kernel_size:-kernel_size]
+
+
+def _fit_line_model(
+    curves: list[tuple[int, int, np.ndarray]], width: int, char_height: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """列ごとに src_y = a(x) + s(x) * t を全行に同時に当てはめる。"""
+    grid = np.arange(0, width, LINE_MODEL_STEP, dtype=float)
+    samples = np.full((len(curves), len(grid)), np.nan)
+    for index, (x0, x1, coefficients) in enumerate(curves):
+        in_line = (grid >= x0) & (grid <= x1)
+        samples[index, in_line] = np.polyval(coefficients, grid[in_line])
+    t = np.nanmedian(samples, axis=1)
+    a = np.zeros(len(grid))
+    s = np.ones(len(grid))
+    for _ in range(LINE_MODEL_ITERATIONS):
+        for column in range(len(grid)):
+            valid = np.isfinite(samples[:, column])
+            if valid.sum() >= MIN_STRAIGHTEN_LINES and np.ptp(t[valid]) > char_height * 6:
+                design = np.stack([np.ones(valid.sum()), t[valid]], axis=1)
+                (a[column], s[column]), *_ = np.linalg.lstsq(design, samples[valid, column], rcond=None)
+            else:
+                a[column], s[column] = np.nan, np.nan
+        a = _smooth_fill(a, LINE_MODEL_SIGMA)
+        s = _smooth_fill(s, LINE_MODEL_SIGMA)
+        # 行位置の平行移動と拡大の自由度を固定するため、a と s の平均をそろえる。
+        mean_a, mean_s = a.mean(), s.mean()
+        t = mean_a + mean_s * t
+        a = (a - mean_a) / mean_s
+        s = s / mean_s
+        t = np.array([np.nanmedian((row - a) / s) for row in samples])
+    return grid, a, s
+
+
+def straighten_lines(page: np.ndarray) -> tuple[np.ndarray, int]:
+    """文字の行を補正した画像と、補正に使った行数を返す。"""
+    height, width = page.shape[:2]
+    if round(min(height, width) * LINE_DETECTION_SCALE) < 1:
+        return page, 0
+    small = cv2.resize(
+        page, None, fx=LINE_DETECTION_SCALE, fy=LINE_DETECTION_SCALE, interpolation=cv2.INTER_AREA,
+    )
+    gray = _to_gray(small)
+    curves, char_height = _line_curves(gray)
+    if len(curves) < MIN_STRAIGHTEN_LINES:
+        return page, 0
+
+    grid, a, s = _fit_line_model(curves, gray.shape[1], char_height)
+    columns = np.arange(gray.shape[1], dtype=float)
+    a_x = np.interp(columns, grid, a)
+    s_x = np.interp(columns, grid, s)
+    a_full = cv2.resize(a_x[None, :].astype(np.float32), (width, 1), interpolation=cv2.INTER_LINEAR)[0]
+    a_full /= LINE_DETECTION_SCALE
+    s_full = cv2.resize(s_x[None, :].astype(np.float32), (width, 1), interpolation=cv2.INTER_LINEAR)[0]
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    map_y = a_full[None, :] + s_full[None, :] * rows
+    map_x = np.tile(np.arange(width, dtype=np.float32), (height, 1))
+    corrected = cv2.remap(page, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return corrected, len(curves)
+
+
+def _paper_region(page: np.ndarray) -> np.ndarray | None:
+    height, width = page.shape[:2]
+    if round(min(height, width) * PAPER_MASK_SCALE) < 1:
+        return None
+    small = cv2.resize(page, None, fx=PAPER_MASK_SCALE, fy=PAPER_MASK_SCALE, interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    paper = ((hsv[..., 2] > PAPER_MIN_VALUE) & (hsv[..., 1] < PAPER_MAX_SATURATION)).astype(np.uint8) * 255
+    closing = np.ones((PAPER_CLOSE_SIZE, PAPER_CLOSE_SIZE), np.uint8)
+    paper = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, closing)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+    if count <= 1:
+        return None
+    largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+    mask = (labels == largest).astype(np.uint8) * 255
+    # 紙に囲まれた穴（図、写真、コードの背景）を紙の領域に含める。
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(mask)
+    cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+    filled = cv2.dilate(filled, np.ones((PAPER_DILATE_SIZE, PAPER_DILATE_SIZE), np.uint8))
+    return cv2.resize(filled, (width, height), interpolation=cv2.INTER_NEAREST)
+
+
+def whiten_outside_paper(page: np.ndarray) -> np.ndarray:
+    """紙の外を白くし、紙の外接矩形で切り出す。"""
+    mask = _paper_region(page)
+    if mask is None:
+        return page
+    x, y, width, height = cv2.boundingRect(mask)
+    crop = page[y:y + height, x:x + width].copy()
+    crop[mask[y:y + height, x:x + width] == 0] = 255
+    return crop
+
+
 def parse_pages(spec: str) -> list[int]:
     found: list[int] = []
     for part in spec.split(","):
@@ -274,13 +426,17 @@ def prepare_crops(raw_path: Path) -> tuple[dict, dict[str, list[int]], dict[str,
     for region in regions["pages"]:
         page_id = raw_path.stem + region["id_suffix"]
         x0, y0, x1, y1 = region["box"]
-        entries.append({"id": page_id, "box": region["box"]})
         crop = image[y0:y1, x0:x1]
+        crop, lines = straighten_lines(crop)
+        crop = whiten_outside_paper(crop)
+        height, width = crop.shape[:2]
+        size = [width, height]
         ok, encoded = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if not ok:
             raise ValueError(f"{page_id} を PNG に符号化できませんでした")
         pending[f"{page_id}.png"] = encoded.tobytes()
-        sizes[page_id] = [x1 - x0, y1 - y0]
+        entries.append({"id": page_id, "box": region["box"], "lines": lines, "size": size})
+        sizes[page_id] = size
 
     meta = {"paper": regions["paper"], "gutter": regions["gutter"], "pages": entries}
     return meta, sizes, pending

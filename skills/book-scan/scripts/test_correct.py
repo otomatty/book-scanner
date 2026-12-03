@@ -121,6 +121,59 @@ def test_find_page_regions_with_yellowed_spread() -> None:
     assert [page["id_suffix"] for page in result["pages"]] == ["L", "R"]
 
 
+def make_curved_lines(count: int) -> tuple[np.ndarray, np.ndarray]:
+    page = np.full((1000, 2000, 3), 255, dtype=np.uint8)
+    columns = np.arange(300, 1700)
+    curve = np.rint(20 * np.linspace(-1, 1, len(columns)) ** 2).astype(int)
+    baselines = 100 + 65 * np.arange(count)
+    for baseline in baselines:
+        rows = baseline + curve + np.arange(-7, 7)[:, None]
+        page[rows, columns] = 0
+    return page, baselines
+
+
+def test_straighten_lines() -> None:
+    page, baselines = make_curved_lines(12)
+    corrected, lines = correct.straighten_lines(page)
+    assert lines >= 10
+    assert corrected.shape == page.shape
+    for baseline in baselines:
+        band = slice(baseline - 30, baseline + 32)
+        before = np.nonzero(page[band, :, 0] < 128)[0]
+        after = np.nonzero(corrected[band, :, 0] < 128)[0]
+        assert after.size > 0
+        assert np.ptp(after) <= np.ptp(before) / 2, (baseline, np.ptp(before), np.ptp(after))
+
+
+def test_straighten_lines_with_two_lines() -> None:
+    page, _ = make_curved_lines(2)
+    corrected, lines = correct.straighten_lines(page)
+    assert lines == 0
+    assert np.array_equal(corrected, page)
+
+
+def test_whiten_outside_paper() -> None:
+    page = np.zeros((800, 600, 3), dtype=np.uint8)
+    # 四隅を落とした紙を描き、外接矩形の四隅に背景を残す。
+    paper = np.array([
+        (128, 64), (471, 64), (519, 112), (519, 687),
+        (471, 735), (128, 735), (80, 687), (80, 112),
+    ], dtype=np.int32)
+    cv2.fillConvexPoly(page, paper, (255, 255, 255))
+    page[310:490, 220:380] = 48
+
+    corrected = correct.whiten_outside_paper(page)
+    height, width = corrected.shape[:2]
+    assert abs(width - 440) <= 8
+    assert abs(height - 672) <= 8
+    assert (corrected[[0, 0, -1, -1], [0, -1, 0, -1]] == 255).all()
+    figure = corrected[height // 2 - 90:height // 2 + 90, width // 2 - 80:width // 2 + 80]
+    assert np.array_equal(figure, page[310:490, 220:380])
+
+    background = np.zeros_like(page)
+    assert np.array_equal(correct.whiten_outside_paper(background), background)
+
+
 def test_parse_pages_checks_bounds_before_expanding() -> None:
     assert correct.parse_pages("1-3") == [1, 2, 3]
     assert correct.parse_pages("5") == [5]
@@ -167,7 +220,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 5
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 6
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -175,8 +228,10 @@ def test_main() -> None:
             x0, y0, x1, y1 = entry["box"]
             data = np.fromfile(pages / f"{page_id}.png", dtype=np.uint8)
             image = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            assert image.shape[:2] == (y1 - y0, x1 - x0)
-            assert summary["sizes"][page_id] == [x1 - x0, y1 - y0]
+            height, width = image.shape[:2]
+            assert 0 < width <= x1 - x0 and 0 < height <= y1 - y0
+            assert entry["lines"] == 0
+            assert summary["sizes"][page_id] == entry["size"] == [width, height]
 
         summary = run_correct(args)
         assert summary["pages"] == []
@@ -256,6 +311,9 @@ if __name__ == "__main__":
     test_find_page_regions_with_partly_yellowed_page()
     test_find_page_regions_with_yellowing_at_left_edge()
     test_find_page_regions_with_yellowed_spread()
+    test_straighten_lines()
+    test_straighten_lines_with_two_lines()
+    test_whiten_outside_paper()
     test_parse_pages_checks_bounds_before_expanding()
     test_main()
     test_replaced_shot_with_same_size_and_mtime()
