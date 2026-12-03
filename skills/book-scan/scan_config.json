@@ -2,7 +2,10 @@
   "dark_max": 40,
   "paper_v_min": 150,
   "paper_s_max": 60,
-  "paper_frac_min": 0.15,
+  "book_close_px": 9,
+  "book_area_min": 0.04,
+  "book_fill_min": 0.8,
+  "book_sides_max": 1,
   "motion_pixel_diff": 18,
   "motion_max": 0.004,
   "edge_margin": 0.12,
@@ -14,5 +17,6 @@
   "same_page_min_inliers": 80,
   "orb_features": 1500,
   "min_interval_s": 1.0,
-  "dedupe_window": 3
+  "dedupe_window": 3,
+  "blur_max": 0.17
 }

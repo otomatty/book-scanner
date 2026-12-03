@@ -30,6 +30,7 @@ import numpy as np  # noqa: E402
 @dataclass
 class FakeConfig:
     threshold: float = 0.5
+    blur_max: float = 0.17
 
 
 @dataclass
@@ -41,13 +42,14 @@ class FakeDecision:
 
 
 class FakeDetector:
-    def __init__(self, decisions):
+    def __init__(self, decisions, small_shape=(8, 10, 3)):
         self.decisions = iter(decisions)
         self.undos = 0
+        self.small_shape = small_shape
 
     def update(self, t, small):
         assert t >= 0
-        assert small.shape == (8, 10, 3)
+        assert small.shape == self.small_shape
         return next(self.decisions)
 
     def undo_last(self):
@@ -105,7 +107,9 @@ def test_capture_and_recording():
         record = book / result["record"]
         assert record.parent == book / "rec"
         assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", record.name)
-        assert json.loads((record / "config.json").read_text(encoding="utf-8")) == {"threshold": 0.5}
+        assert json.loads((record / "config.json").read_text(encoding="utf-8")) == {
+            "threshold": 0.5, "blur_max": 0.17,
+        }
         entries = [json.loads(line) for line in (record / "frames.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(entries) == 5
         for i, (entry, decision) in enumerate(zip(entries, decisions), 1):
@@ -113,9 +117,39 @@ def test_capture_and_recording():
             assert entry == {"i": i, "file": name, "t": entry["t"], **vars(decision)}
             assert decode((record / name).read_bytes()).shape == (8, 10, 3)
         assert result["shots"] == [
-            {"file": "0001.jpg", "t": entries[1]["t"], "features": {"sharpness": 2.0}},
-            {"file": "0002.jpg", "t": entries[3]["t"], "features": {"sharpness": 3.0}},
+            {"file": "0001.jpg", "t": entries[1]["t"], "features": {"sharpness": 2.0},
+             "blur": 1.0, "blurry": True},
+            {"file": "0002.jpg", "t": entries[3]["t"], "features": {"sharpness": 3.0},
+             "blur": 1.0, "blurry": True},
         ]
+
+
+def test_blurry_shots():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        sharp = np.full((900, 1200, 3), 255, dtype=np.uint8)
+        for y in range(180, 720, 24):
+            for x in range(240, 960, 32):
+                sharp[y:y + 4, x:x + 16] = 0
+        blurred = cv2.GaussianBlur(sharp, (0, 0), 3)
+        detector = FakeDetector([FakeDecision("captured", True)] * 3, small_shape=downscale(sharp).shape)
+
+        def frames():
+            yield sharp
+            yield blurred
+            wait_for_shots(scanner, 2)
+            summary = scanner.summary()
+            assert [shot["blurry"] for shot in summary["shots"]] == [False, True]
+            assert summary["blurry"] == ["0002.jpg"]
+            assert scanner.status()["warnings"] == ["blur"]
+            assert scanner.status()["blurry"] == ["0002.jpg"]
+            yield sharp
+            wait_for_shots(scanner, 3)
+            assert scanner.status()["warnings"] == []
+            assert scanner.status()["blurry"] == ["0002.jpg"]
+
+        scanner.run(nullcontext(frames()), detector, downscale, scan.detect.Config())
+        assert scanner.error is None
 
 
 def test_retake_saved():
@@ -367,6 +401,9 @@ def test_http():
                 code, body = request("GET", "/", Host=f"localhost:{server.server_port}")
                 assert code == 200
                 html = body.decode("utf-8")
+                warning_labels = html.split("const warningLabels = {", 1)[1].split("};", 1)[0]
+                assert 'edge: "本が画面の端にかかっています"' in warning_labels
+                assert 'blur: "直前のページがぼけています。撮り直してください"' in warning_labels
                 assert "撮影状態を確認できません（再試行中）" in html
                 poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
                 failure = poll.split("} catch {", 1)[1].split("} finally {", 1)[0]
@@ -387,7 +424,7 @@ def test_http():
                 assert code == 200
                 assert json.loads(body) == {
                     "phase": "starting", "state": None, "warnings": [], "count": 0, "shots": [],
-                    "fps": 0.0, "features": {}, "elapsed_s": 0.0,
+                    "blurry": [], "fps": 0.0, "features": {}, "elapsed_s": 0.0,
                 }
 
                 reader.start()
@@ -397,6 +434,7 @@ def test_http():
                 status = json.loads(body)
                 assert status["phase"] == "running" and status["state"] == "captured"
                 assert status["count"] == 1 and status["shots"] == ["0001.jpg"]
+                assert status["warnings"] == ["blur"] and status["blurry"] == ["0001.jpg"]
                 assert status["features"] == {"sharpness": 2.0}
                 code, body = request("GET", "/preview.jpg?v=1")
                 assert code == 200 and decode(body).shape == (8, 10, 3)
@@ -405,6 +443,10 @@ def test_http():
 
                 code, body = request("POST", "/api/retake", **{"X-Scan-Token": token})
                 assert code == 200 and json.loads(body) == {"retaken": True, "count": 0}
+                code, body = request("GET", "/api/status")
+                assert code == 200
+                status = json.loads(body)
+                assert status["warnings"] == [] and status["blurry"] == []
                 assert request("GET", "/thumb/0001.jpg")[0] == 404
                 code, body = request("POST", "/api/stop", **{"X-Scan-Token": token})
                 assert code == 200 and json.loads(body) == {"phase": "stopping"}
@@ -421,6 +463,7 @@ def test_http():
 
 if __name__ == "__main__":
     test_capture_and_recording()
+    test_blurry_shots()
     test_retake_saved()
     test_retake_during_save()
     test_recording_retake()

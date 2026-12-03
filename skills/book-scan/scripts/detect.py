@@ -26,7 +26,10 @@ class Config:
     dark_max: int = 40
     paper_v_min: int = 150
     paper_s_max: int = 60
-    paper_frac_min: float = 0.15
+    book_close_px: int = 9
+    book_area_min: float = 0.04
+    book_fill_min: float = 0.8
+    book_sides_max: int = 1
     motion_pixel_diff: int = 18
     motion_max: float = 0.004
     edge_margin: float = 0.12
@@ -39,6 +42,7 @@ class Config:
     orb_features: int = 1500
     min_interval_s: float = 1.0
     dedupe_window: int = 3
+    blur_max: float = 0.17
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -71,6 +75,50 @@ def downscale(frame_bgr: np.ndarray, factor: int = 8) -> np.ndarray:
     height, width = frame_bgr.shape[:2]
     size = (max(1, width // factor), max(1, height // factor))
     return cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA)
+
+
+def blur_score(image: np.ndarray) -> float:
+    """中央部分を再ぼかしして、撮影画像のぼけを 0〜1 で測る。"""
+    h, w = image.shape[:2]
+    center = image[h // 6:h * 5 // 6, w // 6:w * 5 // 6]
+    if min(center.shape[:2]) < 2:
+        return 1.0
+    small = cv2.resize(center, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    bv = cv2.blur(gray, (1, 9))
+    bh = cv2.blur(gray, (9, 1))
+    dv = np.abs(np.diff(gray, axis=0))
+    dh = np.abs(np.diff(gray, axis=1))
+    dbv = np.abs(np.diff(bv, axis=0))
+    dbh = np.abs(np.diff(bh, axis=1))
+    vv = np.maximum(0, dv - dbv)
+    vh = np.maximum(0, dh - dbh)
+    sv, sh = dv.sum(), dh.sum()
+    if sv == 0 or sh == 0:
+        return 1.0
+    bvv = (sv - vv.sum()) / sv
+    bvh = (sh - vh.sum()) / sh
+    return float(np.clip(max(bvv, bvh), 0.0, 1.0))
+
+
+def measure_book(paper: np.ndarray, close_px: int) -> tuple[float, float, int]:
+    """クロージング後の最大成分から面積率、矩形充填率、画面端への接触数を求める。"""
+    kernel = np.ones((close_px, close_px), dtype=np.uint8)
+    closed = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+    if count == 1:
+        return 0.0, 0.0, 0
+
+    largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+    x, y, width, height, area = map(int, stats[largest])
+    component = (labels[y:y + height, x:x + width] == largest).astype(np.uint8)
+    contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    _, (rect_width, rect_height), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+    rect_area = rect_width * rect_height
+    frame_height, frame_width = paper.shape
+    sides = sum((x <= 1, y <= 1, frame_width - x - width <= 1, frame_height - y - height <= 1))
+    return area / paper.size, area / rect_area if rect_area else 0.0, sides
 
 
 @dataclass
@@ -174,9 +222,13 @@ class Detector:
             hsv, (0, 0, config.paper_v_min + 1), (180, config.paper_s_max - 1, 255)
         )
         paper_count = cv2.countNonZero(paper)
+        book_area, book_fill, book_sides = measure_book(paper, config.book_close_px)
         features = {
             "brightness": cv2.mean(gray)[0],
             "paper_frac": paper_count / gray.size,
+            "book_area": book_area,
+            "book_fill": book_fill,
+            "book_sides": book_sides,
             "motion": self._motion(gray),
             "hand_frac": 0.0,
             "sharpness": 0.0,
@@ -189,8 +241,10 @@ class Detector:
 
         if features["brightness"] < config.dark_max:
             state, warnings = "dark", ["dark"]
-        elif features["paper_frac"] < config.paper_frac_min or not paper_count:
+        elif book_area < config.book_area_min or book_fill < config.book_fill_min:
             state, warnings = "no_book", []
+        elif book_sides > config.book_sides_max:
+            state, warnings = "no_book", ["edge"]
         elif features["motion"] > config.motion_max:
             state, warnings = "moving", []
         elif features["hand_frac"] > config.hand_max:
