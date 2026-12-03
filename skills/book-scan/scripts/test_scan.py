@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -461,6 +462,18 @@ def test_http():
         assert scanner.done.is_set() and scanner.error is None
 
 
+def test_cli_invalid_book_exits():
+    script = Path(__file__).resolve().with_name("scan.py")
+    result = subprocess.run(
+        [sys.executable, str(script), "--book", "a b"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "error" in json.loads(result.stdout)
+
+
 if __name__ == "__main__":
     test_capture_and_recording()
     test_blurry_shots()
@@ -472,4 +485,5 @@ if __name__ == "__main__":
     test_scan_lock()
     test_shot_does_not_overwrite()
     test_http()
+    test_cli_invalid_book_exits()
     print("OK")

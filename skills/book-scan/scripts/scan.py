@@ -793,4 +793,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = main()
+    # MSMF のカメラを閉じたあと、Python の終了処理で止まることがある。
+    # 要約の書き込み、ファイルの close、ロックの解放は main の中で済んでいる。
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)
