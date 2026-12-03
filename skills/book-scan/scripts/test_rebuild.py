@@ -114,7 +114,7 @@ def test_haiku_transcriptions_and_code_style() -> None:
         line(4, "item", (100, 214, 145, 240)),
     ]}
     data = {"blocks": [
-        block("running_head", box=[50, 0, 175, 8], text="章 & 節"),
+        block("running_head", box=[25, 0, 175, 8], text="章 & 節"),
         block("paragraph", "l0", "l1"),
         block("code", "l2", "l3", "l4", text="src/\n├── cart/\n│   <item>&"),
         block("page_number", box=[50, 150, 70, 158], text="142"),
@@ -122,16 +122,33 @@ def test_haiku_transcriptions_and_code_style() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 700, {}, [], scale=0.5)
     assert "background: #eee; padding: 0.5em; font-family: monospace;" in html
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
-    assert '<pre style="margin-top: 0.816em; line-height: 1.102; font-size: 0.70em">' in html
+    assert '<pre style="margin-top: 0.816em; margin-left: 2.041em; line-height: 1.102; font-size: 0.70em">' in html
     assert '<code>src/\n├── cart/\n│   &lt;item&gt;&amp;</code></pre>' in html
     assert '<div class="running">章 &amp; 節</div>' in html
-    assert '<div class="running" style="margin-top: 1.429em">142</div>' in html
+    assert '<div class="running" style="margin-top: 1.429em; margin-left: 1.786em">142</div>' in html
 
 
 def test_code_review_ignores_whitespace_and_box_drawing() -> None:
     layout = {"lines": [line(0, "ｓｒｃ/"), line(1, "cart/\u3000")]}
     blocks = [block("code", "l0", "l1", text="src/\n  ├── cart/")]
     assert rebuild._code_review("0001L", layout, blocks) == []
+
+
+def test_haiku_body_left_uses_page_padding_origin() -> None:
+    text = "文" * 10
+    for head_left, left_padding, paragraph_style in (
+        (50, "4.27mm", ' style="margin-left: 1.429em"'),
+        (100, "8.55mm", ""),
+    ):
+        layout = {"lines": [
+            line(0, "柱", (head_left, 0, 250, 30)),
+            line(1, text, (100, 40, 450, 80)),
+        ]}
+        data = {"blocks": [block("running_head", "l0"), block("paragraph", "l1")]}
+        html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+        assert f"padding: 0.00mm 21.37mm 61.54mm {left_padding};" in html
+        assert '<div class="running">柱</div>' in html
+        assert f'<p{paragraph_style}>{text}</p>' in html
 
 
 def test_haiku_spacing_and_indents() -> None:
@@ -1016,6 +1033,7 @@ if __name__ == "__main__":
     test_render_haiku()
     test_haiku_transcriptions_and_code_style()
     test_code_review_ignores_whitespace_and_box_drawing()
+    test_haiku_body_left_uses_page_padding_origin()
     test_haiku_spacing_and_indents()
     test_haiku_spacing_uses_block_font_scale()
     test_haiku_spacing_uses_scaled_figure_and_table_boxes()

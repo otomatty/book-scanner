@@ -44,7 +44,8 @@ ALNUM_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
 ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 HEADING_NUMBER_RE = re.compile(r"^([0-9０-９]+(?:[.．][0-9０-９]+)*[.．]?)(?=[^\s\d.．\-－−])")
 BODY_KINDS = ("paragraph", "list_item")
-TRANSCRIBED_KINDS = ("code", "running_head", "page_number")
+RUNNING_KINDS = ("running_head", "page_number")
+TRANSCRIBED_KINDS = ("code", *RUNNING_KINDS)
 SMALL_TEXT_SCALE = 0.8
 KINDS = [
     "heading", "paragraph", "list_item", "code", "equation", "table",
@@ -503,7 +504,7 @@ def _block_html(block: dict, texts: list[str], styles: list[str]) -> str:
         return f"<table{style}>" + "".join(rows) + "</table>"
     if kind == "figure":
         return f"<p{style}>{joined}</p>" if joined else ""
-    if kind in ("running_head", "page_number"):
+    if kind in RUNNING_KINDS:
         return f'<div class="running"{style}>{escape(block["text"]) or joined}</div>'
     css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
     attribute = f' class="{css_class}"' if css_class else ""
@@ -608,12 +609,17 @@ def estimate_font_size_mm(lines: list[dict]) -> float:
     return 3.5
 
 
-def _page_style(boxes: list[tuple[int, int, int, int]], font_size: float, width: int, height: int) -> str:
-    padding = (0, 0, 0, 0)
-    if boxes:
-        x0, y0, x1, y1 = zip(*boxes)
-        padding = (min(y0), width - max(x1), height - max(y1), min(x0))
-    padding_mm = " ".join(f"{max(0, value) / PX_PER_MM:.2f}mm" for value in padding)
+def _page_padding(
+    boxes: list[tuple[int, int, int, int]], width: int, height: int,
+) -> tuple[int, int, int, int]:
+    if not boxes:
+        return 0, 0, 0, 0
+    x0, y0, x1, y1 = zip(*boxes)
+    return max(0, min(y0)), max(0, width - max(x1)), max(0, height - max(y1)), max(0, min(x0))
+
+
+def _page_style(padding: tuple[int, int, int, int], font_size: float) -> str:
+    padding_mm = " ".join(f"{value / PX_PER_MM:.2f}mm" for value in padding)
     return f" padding: {padding_mm}; font-size: {font_size:.2f}mm;"
 
 
@@ -648,14 +654,18 @@ def _block_font_scale(kind: str, boxes: list[list[int]], body_height: float) -> 
 
 
 def _block_text_styles(
-    kind: str, boxes: list[list[int]], body_left: float, font_px: float, block_font_px: float,
+    kind: str, boxes: list[list[int]], body_left: float | None, page_left: int,
+    font_px: float, block_font_px: float,
 ) -> list[str]:
     if not boxes or kind == "figure":
         return []
     styles = []
     lefts = [box[0] for box in boxes]
-    offset = min(lefts) - body_left
-    if offset >= 0.7 * font_px:
+    block_left = min(lefts)
+    if kind not in RUNNING_KINDS and body_left is not None and block_left - body_left < 0.7 * font_px:
+        block_left = body_left
+    offset = block_left - page_left
+    if offset >= 0.3 * font_px:
         styles.append(f"margin-left: {offset / block_font_px:.3f}em")
     if len(lefts) > 1:
         indent = lefts[0] - median(lefts[1:])
@@ -718,10 +728,13 @@ def render_haiku(
         source_box(block["box"], scale, width, height) if len(block["box"]) == 4 else None
         for block in blocks
     ]
+    boxes = [tuple(line["box"]) for line in layout["lines"]]
+    boxes.extend(crop for crop in crops if crop is not None)
+    padding = _page_padding(boxes, width, height)
+    page_left = padding[3]
     boxes_by_block = [[line["box"] for line in block_lines] for block_lines in lines_by_block]
     bounds = []
     footnote_tops, content_bottoms = [], []
-    running_kinds = ("page_number", "running_head")
     for block, line_boxes, crop in zip(blocks, boxes_by_block, crops):
         kind = block["kind"]
         if kind in ("figure", "table") and crop is not None:
@@ -736,7 +749,7 @@ def render_haiku(
         bounds.append((top, bottom))
         if kind == "footnote" and top is not None:
             footnote_tops.append(top)
-        if kind != "footnote" and kind not in running_kinds and bottom is not None:
+        if kind != "footnote" and kind not in RUNNING_KINDS and bottom is not None:
             content_bottoms.append(bottom)
 
     if any(block["kind"] == "footnote" for block in blocks):
@@ -755,13 +768,14 @@ def render_haiku(
         group = "content"
         if kind == "footnote":
             group = "footnotes"
-        elif kind in running_kinds and top is not None and top > footer_threshold:
+        elif kind in RUNNING_KINDS and top is not None and top > footer_threshold:
             group = "bottom_running"
         font_scale = _block_font_scale(kind, line_boxes, body_height)
         block_font_px = font_px * font_scale
-        styles = []
-        if body_left is not None:
-            styles = _block_text_styles(kind, line_boxes, body_left, font_px, block_font_px)
+        position_boxes = line_boxes
+        if kind in RUNNING_KINDS and not line_boxes and crop is not None:
+            position_boxes = [list(crop)]
+        styles = _block_text_styles(kind, position_boxes, body_left, page_left, font_px, block_font_px)
         if kind == "code":
             styles.extend(_code_styles(line_boxes, pitch, block_font_px, font_scale))
         elif kind == "heading" and font_scale != 1:
@@ -789,9 +803,7 @@ def render_haiku(
         content.append('<div class="footnotes">\n' + "\n".join(footnotes) + "\n</div>")
     if bottom_running:
         content.append('<div class="bottom-running">\n' + "\n".join(bottom_running) + "\n</div>")
-    boxes = [tuple(line["box"]) for line in layout["lines"]]
-    boxes.extend(crop for crop in crops if crop is not None)
-    style = _page_style(boxes, font_size, width, height)
+    style = _page_style(padding, font_size)
     if measured_pitch is not None:
         style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"
     return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
