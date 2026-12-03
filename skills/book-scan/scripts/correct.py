@@ -24,7 +24,7 @@ import numpy as np
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 6
+CROP_VERSION = 7
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 # 紙の高さや幅の大半にわたる肌色は、端から入る手より黄ばみと考えられる。
@@ -78,6 +78,25 @@ def find_page_regions(img: np.ndarray) -> dict:
     }
 
 
+def _exclude_edge_skin(bright: np.ndarray, skin: np.ndarray) -> np.ndarray:
+    """明部から、画像の端にある小さな肌色の塊を除く。"""
+    if np.count_nonzero(skin & (bright != 0)) > MAX_BRIGHT_SKIN_FRACTION * np.count_nonzero(bright):
+        return bright
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(skin.astype(np.uint8), connectivity=8)
+    touches_edge = np.zeros(count, dtype=bool)
+    touches_edge[labels[[0, -1], :]] = True
+    touches_edge[labels[:, [0, -1]]] = True
+    touches_edge[0] = False  # 肌色以外の画素は除外しない。
+    _, _, bright_width, bright_height = cv2.boundingRect(bright)
+    spans_paper = (
+        (stats[:, cv2.CC_STAT_HEIGHT] >= MIN_YELLOWED_SPAN_FRACTION * bright_height)
+        | (stats[:, cv2.CC_STAT_WIDTH] >= MIN_YELLOWED_SPAN_FRACTION * bright_width)
+    )
+    remove_skin = touches_edge & ~spans_paper
+    return np.where(remove_skin[labels], 0, bright).astype(np.uint8)
+
+
 def _paper_bounds(small: np.ndarray) -> tuple[int, int, int, int]:
     if small.ndim == 2:
         value = small
@@ -87,22 +106,7 @@ def _paper_bounds(small: np.ndarray) -> tuple[int, int, int, int]:
         hue, saturation, value = cv2.split(hsv)
         skin = ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
     _, bright = cv2.threshold(value, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    mask = bright
-    if skin is not None and (
-        np.count_nonzero(skin & (bright != 0)) <= MAX_BRIGHT_SKIN_FRACTION * np.count_nonzero(bright)
-    ):
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(skin.astype(np.uint8), connectivity=8)
-        touches_edge = np.zeros(count, dtype=bool)
-        touches_edge[labels[[0, -1], :]] = True
-        touches_edge[labels[:, [0, -1]]] = True
-        touches_edge[0] = False  # 肌色以外の画素は除外しない。
-        _, _, bright_width, bright_height = cv2.boundingRect(bright)
-        spans_paper = (
-            (stats[:, cv2.CC_STAT_HEIGHT] >= MIN_YELLOWED_SPAN_FRACTION * bright_height)
-            | (stats[:, cv2.CC_STAT_WIDTH] >= MIN_YELLOWED_SPAN_FRACTION * bright_width)
-        )
-        remove_skin = touches_edge & ~spans_paper
-        mask = np.where(remove_skin[labels], 0, bright).astype(np.uint8)
+    mask = bright if skin is None else _exclude_edge_skin(bright, skin)
     opening = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening)
     height, width = mask.shape
@@ -248,7 +252,7 @@ def _smooth_fill(values: np.ndarray, sigma: float) -> np.ndarray:
 
 def _fit_line_model(
     curves: list[tuple[int, int, np.ndarray]], width: int, char_height: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """列ごとに src_y = a(x) + s(x) * t を全行に同時に当てはめる。"""
     grid = np.arange(0, width, LINE_MODEL_STEP, dtype=float)
     samples = np.full((len(curves), len(grid)), np.nan)
@@ -256,23 +260,29 @@ def _fit_line_model(
         in_line = (grid >= x0) & (grid <= x1)
         samples[index, in_line] = np.polyval(coefficients, grid[in_line])
     t = np.nanmedian(samples, axis=1)
-    a = np.zeros(len(grid))
-    s = np.ones(len(grid))
     for _ in range(LINE_MODEL_ITERATIONS):
+        a = np.full(len(grid), np.nan)
+        s = np.full(len(grid), np.nan)
         for column in range(len(grid)):
             valid = np.isfinite(samples[:, column])
             if valid.sum() >= MIN_STRAIGHTEN_LINES and np.ptp(t[valid]) > char_height * 6:
                 design = np.stack([np.ones(valid.sum()), t[valid]], axis=1)
                 (a[column], s[column]), *_ = np.linalg.lstsq(design, samples[valid, column], rcond=None)
-            else:
-                a[column], s[column] = np.nan, np.nan
+                if not np.isfinite(a[column]) or not np.isfinite(s[column]) or s[column] <= 0:
+                    return None
+        if not np.isfinite(s).any():
+            return None
         a = _smooth_fill(a, LINE_MODEL_SIGMA)
         s = _smooth_fill(s, LINE_MODEL_SIGMA)
         # 行位置の平行移動と拡大の自由度を固定するため、a と s の平均をそろえる。
         mean_a, mean_s = a.mean(), s.mean()
+        if not np.isfinite(mean_a) or not np.isfinite(mean_s) or mean_s <= 0:
+            return None
         t = mean_a + mean_s * t
         a = (a - mean_a) / mean_s
         s = s / mean_s
+        if not np.isfinite(a).all() or not np.isfinite(s).all() or (s <= 0).any():
+            return None
         t = np.array([np.nanmedian((row - a) / s) for row in samples])
     return grid, a, s
 
@@ -290,7 +300,10 @@ def straighten_lines(page: np.ndarray) -> tuple[np.ndarray, int]:
     if len(curves) < MIN_STRAIGHTEN_LINES:
         return page, 0
 
-    grid, a, s = _fit_line_model(curves, gray.shape[1], char_height)
+    model = _fit_line_model(curves, gray.shape[1], char_height)
+    if model is None:
+        return page, 0
+    grid, a, s = model
     columns = np.arange(gray.shape[1], dtype=float)
     a_x = np.interp(columns, grid, a)
     s_x = np.interp(columns, grid, s)
@@ -309,8 +322,14 @@ def _paper_region(page: np.ndarray) -> np.ndarray | None:
     if round(min(height, width) * PAPER_MASK_SCALE) < 1:
         return None
     small = cv2.resize(page, None, fx=PAPER_MASK_SCALE, fy=PAPER_MASK_SCALE, interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    paper = ((hsv[..., 2] > PAPER_MIN_VALUE) & (hsv[..., 1] < PAPER_MAX_SATURATION)).astype(np.uint8) * 255
+    hue, saturation, value = cv2.split(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))
+    bright = value > PAPER_MIN_VALUE
+    base = bright & (saturation < PAPER_MAX_SATURATION)
+    colored = (
+        bright & (saturation >= PAPER_MAX_SATURATION) & (saturation <= 180)
+        & ((hue <= 20) | (hue >= 165))
+    )
+    paper = _exclude_edge_skin((base | colored).astype(np.uint8) * 255, colored)
     closing = np.ones((PAPER_CLOSE_SIZE, PAPER_CLOSE_SIZE), np.uint8)
     paper = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, closing)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
