@@ -23,7 +23,7 @@ import time
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 from typing import Callable
 
 import anthropic
@@ -204,7 +204,7 @@ def measure_metrics(measured: dict) -> dict:
     return {
         "bottom_delta": rendered_bottom - original_bottom,
         "position_delta": median(positions) if positions else 0.0,
-        "x_delta": median(x_positions) if x_positions else 0.0,
+        "x_delta": mean(x_positions) if x_positions else 0.0,
         "fit_scale": measured["fit_scale"],
         "overflow": measured["overflow"],
     }
@@ -319,9 +319,8 @@ def read_saved(path: Path, base_sha256: str, *, reusable_only: bool = True) -> d
     return saved
 
 
-def published_changes(original: str, saved: dict | None) -> Changes:
-    styles = REFINE_STYLE_RE.findall(original)
-    if len(styles) != 1 or saved is None or not isinstance(saved.get("changes"), dict):
+def published_changes(css: str, saved: dict | None) -> Changes:
+    if saved is None or "changes_partial" in saved or not isinstance(saved.get("changes"), dict):
         return {}
     changes: Changes = {}
     for index, values in saved["changes"].items():
@@ -334,7 +333,7 @@ def published_changes(original: str, saved: dict | None) -> Changes:
             if not lower <= value <= upper:
                 return {}
         changes[int(index)] = values
-    return changes if render_css(changes) == styles[0].strip() else {}
+    return changes if render_css(changes) == css else {}
 
 
 def refine_page(
@@ -365,17 +364,21 @@ def refine_page(
     result = {"base_sha256": base_sha256, "css": "", "rounds": rounds}
     before = after = None
     css = ""
+    published_css = "\n".join(style.strip() for style in REFINE_STYLE_RE.findall(original) if style.strip())
+    css_prefix = ""
     changes: Changes = {}
     try:
         page = get_page()
         measured = open_and_measure(page, path.parent, base)
         before = after = measure_metrics(measured)
         status = "ok" if passes(before) else "unchanged"
-        if status != "ok" and args.max_rounds:
-            changes = published_changes(original, read_saved(sidecar, base_sha256, reusable_only=False))
-            css = render_css(changes)
-            if css:
-                measured = open_and_measure(page, path.parent, insert_refine(base, css))
+        if args.max_rounds and (published_css or status != "ok"):
+            if published_css:
+                changes = published_changes(published_css, read_saved(sidecar, base_sha256, reusable_only=False))
+                css = published_css
+                if not changes:
+                    css_prefix = published_css + "\n"
+                measured = open_and_measure(page, path.parent, original)
                 after = measure_metrics(measured)
                 status = "improved"
             client = get_client()
@@ -409,7 +412,7 @@ def refine_page(
                     break
 
                 candidate = merge_changes(changes, updates)
-                record["css"] = render_css(candidate)
+                record["css"] = css_prefix + render_css(candidate)
                 trial = open_and_measure(page, path.parent, insert_refine(base, record["css"]))
                 trial_metrics = measure_metrics(trial)
                 record["score_after"] = score(trial_metrics)
@@ -429,7 +432,10 @@ def refine_page(
     status = result["status"]
     result.update(before=before, after=after, css=css,
                   changes={str(index): values for index, values in changes.items()})
-    if args.max_rounds and (status != "failed" or any(record["accepted"] for record in rounds)):
+    if css_prefix:
+        result["changes_partial"] = True
+    accepted = any(record["accepted"] for record in rounds)
+    if args.max_rounds and (accepted or (not published_css and status != "failed")):
         refined = insert_refine(base, css)
         rebuild._write_text(sidecar, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         if original != refined:

@@ -152,6 +152,22 @@ def test_missing_body_bounds_fails_even_with_running_bounds() -> None:
         client.assert_not_called()
 
 
+def test_one_horizontal_improvement_lowers_score() -> None:
+    aligned = {
+        "orig": [0.1, 0.7], "rendered": [0.1, 0.7],
+        "orig_x": 0.1, "rendered_x": 0.1, "exclude_bottom": False,
+    }
+    measured = {"fit_scale": 1.0, "overflow": False, "blocks": [
+        aligned, aligned, {**aligned, "rendered_x": 0.5},
+    ]}
+    before = refine.measure_metrics(measured)
+    measured["blocks"][2] = {**aligned, "rendered_x": 0.2}
+    after = refine.measure_metrics(measured)
+    assert math.isclose(before["x_delta"], 0.4 / 3)
+    assert math.isclose(after["x_delta"], 0.1 / 3)
+    assert refine.score(after) < refine.score(before)
+
+
 def test_passes_and_score() -> None:
     metrics = {"bottom_delta": -0.03, "position_delta": 0.15, "x_delta": 0.02, "fit_scale": 0.999, "overflow": False}
     assert refine.passes(metrics)
@@ -385,7 +401,7 @@ def test_round_failure_preserves_accepted_css() -> None:
         (book / "pages" / "0001L.png").write_bytes(b"png")
         (book / "html").mkdir()
         path = book / "html" / "0001L.html"
-        path.write_bytes(refine.insert_refine(BASE, refine.render_css({0: {"font_size": 1.5}})).encode())
+        path.write_bytes(BASE.encode("utf-8"))
         with (
             patch.object(refine, "open_and_measure", side_effect=[initial, improved]),
             patch.object(refine.cv2, "imdecode", return_value=object()),
@@ -475,6 +491,7 @@ def test_retry_scores_horizontal_changes_against_published_css() -> None:
             if flags:
                 saved.update(before=refine.measure_metrics(original), after=refine.measure_metrics(published))
             sidecar.write_text(json.dumps(saved), encoding="utf-8")
+            saved_bytes = sidecar.read_bytes()
             reply = SimpleNamespace(
                 content=[{"type": "text", "text": json.dumps({
                     "done": False, "blocks": [block(0, margin_left=2)],
@@ -503,8 +520,82 @@ def test_retry_scores_horizontal_changes_against_published_css() -> None:
             assert result["before"] == refine.measure_metrics(original)
             assert result["after"] == refine.measure_metrics(trial if accepted else published)
             assert result["changes"] == ({"0": candidate} if accepted else published_changes)
-            assert json.loads(sidecar.read_text(encoding="utf-8")) == result
+            if accepted:
+                assert json.loads(sidecar.read_text(encoding="utf-8")) == result
+            else:
+                assert sidecar.read_bytes() == saved_bytes
             assert path.read_bytes().decode("utf-8") == refine.insert_refine(BASE, result["css"])
+
+
+def test_retry_uses_published_css_without_complete_changes() -> None:
+    page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
+    original_block = {
+        "index": 0, "orig": [0.1, 0.8], "rendered": [0.1, 0.6], "exclude_bottom": False,
+    }
+    original = {"fit_scale": 1.0, "overflow": False, "blocks": [original_block]}
+    published = {**original, "blocks": [{**original_block, "rendered": [0.1, 0.7]}]}
+    trial = {**original, "blocks": [{**original_block, "rendered": [0.1, 0.8]}]}
+    published_css = refine.render_css({0: {"font_size": 1.2, "margin_top": 1}})
+    published_html = refine.insert_refine(BASE, published_css)
+    combined_css = published_css + "\n" + refine.render_css({0: {"margin_top": 2}})
+    args = refine.parse_args(["--book", "fixture", "--max-rounds", "1"])
+
+    for done, saved_changes in (
+        (True, {}),
+        (False, {}),
+        (False, {"changes": {"0": {"margin_top": 1}}}),
+        (False, {"changes": {"0": {"font_size": 1.2, "margin_top": 1}}, "changes_partial": True}),
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            (book / "pages").mkdir()
+            (book / "pages" / "0001L.png").write_bytes(b"png")
+            path = book / "0001L.html"
+            html_bytes = published_html.encode("utf-8")
+            path.write_bytes(html_bytes)
+            sidecar = path.with_suffix(".refine.json")
+            saved = {
+                "base_sha256": hashlib.sha256(BASE.encode("utf-8")).hexdigest(),
+                "status": "failed", "css": published_css, **saved_changes,
+            }
+            saved_bytes = json.dumps(saved).encode("utf-8")
+            sidecar.write_bytes(saved_bytes)
+            updates = [] if done else [block(0, margin_top=2)]
+            reply = SimpleNamespace(
+                content=[{"type": "text", "text": json.dumps({"done": done, "blocks": updates})}],
+                usage={}, stop_reason="end_turn",
+            )
+            create = MagicMock(return_value=reply)
+            client = SimpleNamespace(messages=SimpleNamespace(create=create))
+            with (
+                patch.object(refine, "open_and_measure", side_effect=[original, published, trial]) as measure,
+                patch.object(refine.cv2, "imdecode", return_value=object()),
+                patch.object(refine.rebuild, "prepare_image", return_value=(b"jpeg", 1, 1, 1)),
+            ):
+                status, result = refine.refine_page(
+                    path, book, args, lambda: page, lambda: client, [], run_id="20261203-103000",
+                )
+            content = create.call_args.kwargs["messages"][0]["content"]
+            sent = json.loads(content[-1]["text"])
+            assert sent["blocks"][0]["rendered"] == [0.1, 0.7]
+            assert status == "improved"
+            assert result["before"] == refine.measure_metrics(original)
+            assert result["rounds"][0]["score_before"] == refine.score(refine.measure_metrics(published))
+            rendered_html = [call.args[2] for call in measure.call_args_list]
+            if done:
+                assert rendered_html == [BASE, published_html]
+                assert path.read_bytes() == html_bytes
+                assert sidecar.read_bytes() == saved_bytes
+            else:
+                combined_html = refine.insert_refine(BASE, combined_css)
+                assert rendered_html == [BASE, published_html, combined_html]
+                assert result["after"] == refine.measure_metrics(trial)
+                assert result["rounds"][0]["accepted"]
+                assert path.read_bytes().decode("utf-8") == combined_html
+                assert json.loads(sidecar.read_text(encoding="utf-8")) == result
+                assert result["css"] == combined_css
+                assert result["changes"] == {"0": {"margin_top": 2}}
+                assert result["changes_partial"] is True
 
 
 def test_run_shares_its_start_timestamp_across_pages() -> None:
@@ -532,6 +623,7 @@ if __name__ == "__main__":
     test_merge_css()
     test_style_round_trip()
     test_measure_metrics()
+    test_one_horizontal_improvement_lowers_score()
     test_missing_body_bounds_fails_even_with_running_bounds()
     test_passes_and_score()
     test_measure_only_and_reuse()
@@ -541,4 +633,5 @@ if __name__ == "__main__":
     test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()
     test_retry_scores_horizontal_changes_against_published_css()
+    test_retry_uses_published_css_without_complete_changes()
     test_run_shares_its_start_timestamp_across_pages()
