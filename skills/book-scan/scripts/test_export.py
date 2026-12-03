@@ -1,0 +1,269 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import io
+import json
+import sys
+import tempfile
+from contextlib import ExitStack, nullcontext, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import export  # noqa: E402
+import page_input  # noqa: E402
+
+
+def test_page_sort_key() -> None:
+    assert sorted(["0010L", "0002R", "0010", "0002L"], key=export.page_sort_key) == [
+        "0002L", "0002R", "0010", "0010L",
+    ]
+
+
+def test_select_pages() -> None:
+    selected, skipped, missing = export.select_pages(["0001R", "0001L", "0001"], {"0001"})
+    assert selected == ["0001"]
+    assert skipped == ["0001L", "0001R"]
+    assert missing == []
+    assert export.select_pages(["0001L"], {"0001L", "0001R"}) == (["0001L"], [], ["0001R"])
+
+
+def test_overflow_and_exit_code() -> None:
+    assert 'document.body.dataset.overflow === "1"' in export.PAGE_OVERFLOW_JS
+    assert export.exit_code([], []) == 0
+    assert export.exit_code(["0001L"], []) == 1
+    assert export.exit_code([], ["0001R"]) == 1
+    assert export.exit_code(["0001L"], ["0001R"]) == 1
+    for overflowed, fallback_exists, expected_action, expected_code in (
+        (False, False, "print", 0),
+        (False, True, "print", 0),
+        (True, True, "fallback", 0),
+        (True, False, "clipped", 1),
+    ):
+        action = export.overflow_action(overflowed, fallback_exists)
+        assert action == expected_action
+        clipped = ["0001R"] if action == "clipped" else []
+        assert export.can_write_pdf([], clipped) == (expected_code == 0)
+        assert export.exit_code([], clipped) == expected_code
+    assert not export.can_write_pdf(["0001"], [])
+    assert not export.can_write_pdf([], [], stale=["0001"])
+    assert not export.can_write_pdf([], [], unrecorded=["0001"])
+
+
+def test_check_html_input() -> None:
+    assert export.check_html_input("<META content='current' name='rebuild-input'/>", "current") == "ok"
+    assert export.check_html_input('<meta name="rebuild-input" content="other">', "current") == "stale"
+    assert export.check_html_input('<meta name="rebuild-input">', "current") == "stale"
+    assert export.check_html_input('<meta name="rebuild" content="haiku">', "current") == "unrecorded"
+
+
+def test_rebuild_guidance() -> None:
+    args = SimpleNamespace(book="sample", books_dir=None)
+    command = "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002 --force"
+    guidance = export.rebuild_guidance(args, ["0001L", "0001R", "0002"])
+    assert command in guidance
+    assert "--books-dir" not in guidance
+    args.books_dir = "private-path"
+    guidance = export.rebuild_guidance(args, ["0001L", "0001R", "0002"])
+    assert command in guidance
+    assert "export と同じ --books-dir を付けてください" in guidance
+    assert args.books_dir not in guidance
+
+
+def test_page_overflow_in_chromium() -> None:
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError:
+        print("SKIP: Playwright がないため Chromium のはみ出しテストを実行できません")
+        return
+
+    tall = '<div style="height:200px"></div>'
+    fallback_meta = '<meta name="rebuild" content="fallback">'
+    wide_pre = '<pre style="width:30px;overflow:hidden">' + "x" * 60 + "</pre>"
+    wide_table = (
+        '<table style="display:block;width:30px;overflow:hidden">'
+        '<tr><td style="min-width:200px">文字</td></tr></table>'
+    )
+    cases = [
+        ("高さ超過", "", "", tall, True),
+        ("幅超過", "", "", '<div style="width:200px"></div>', True),
+        ("pre の幅超過", "", "", wide_pre, True),
+        ("table の幅超過", "", "", wide_table, True),
+        ("範囲内", "", "", '<div style="height:50px">本文</div>', False),
+        ("1px の超過", "", "", '<div style="height:101px"></div>', False),
+        ("画像ページ", fallback_meta, "", tall, False),
+        ("印がある画像ページ", fallback_meta, 'data-overflow="1"', "", False),
+        (".page がない場合", "", "", None, False),
+        (".page がなく印がある場合", "", 'data-overflow="1"', None, True),
+    ]
+    with ExitStack() as stack:
+        try:
+            playwright = stack.enter_context(sync_playwright())
+            browser = playwright.chromium.launch(headless=True)
+        except (PlaywrightError, OSError):
+            print("SKIP: Chromium を起動できないため、はみ出しテストを実行できません")
+            return
+        stack.callback(browser.close)
+        page = browser.new_page()
+        for label, meta, body_attrs, content, expected in cases:
+            wrapper = "" if content is None else (
+                f'<div class="page" style="height:100px;width:100px;overflow:hidden">{content}</div>'
+            )
+            page.set_content(
+                f'<!doctype html><head>{meta}</head><body {body_attrs}>{wrapper}'
+                '<script>window.__pageReady = true;</script></body>'
+            )
+            page.wait_for_function("window.__pageReady === true")
+            assert page.evaluate(export.PAGE_OVERFLOW_JS) is expected, label
+
+
+def _write_page_inputs(book: Path, page_id: str) -> str:
+    image = book / "pages" / f"{page_id}.png"
+    image.write_bytes(b"original image")
+    (book / "layout" / f"{page_id}.json").write_text('{"lines": []}', encoding="utf-8")
+    value = page_input.html_input(page_input.page_sha256(image), [])
+    return f'<meta name="rebuild-input" content="{value}">'
+
+
+def test_clipped_pages_preserve_existing_pdf() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        html, pages, pdf = (book / name for name in ("html", "pages", "pdf"))
+        for directory in (html, pages, pdf, book / "layout"):
+            directory.mkdir(parents=True, exist_ok=True)
+        for page_id in ("0001L", "0002", "0003R", "0004"):
+            meta = _write_page_inputs(book, page_id)
+            (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+            if page_id == "0002":
+                (html / "0002.fallback.html").write_text(meta, encoding="utf-8")
+        (html / "0003R.fallback.html").write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
+        (html / "0004.fallback.html").write_text("legacy", encoding="utf-8")
+        original = pdf / "book.pdf"
+        original.write_bytes(b"original PDF")
+
+        page = Mock()
+        page.evaluate.side_effect = [True, True, True, True]
+        browser = Mock()
+        browser.new_page.return_value = page
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+        writer = Mock()
+        modules = {
+            "playwright.sync_api": SimpleNamespace(
+                Error=RuntimeError, TimeoutError=TimeoutError,
+                sync_playwright=Mock(return_value=nullcontext(playwright)),
+            ),
+            "pypdf": SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock(return_value=writer)),
+        }
+        output = io.StringIO()
+        with patch.dict(sys.modules, modules), redirect_stdout(output):
+            assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+        assert page.goto.call_args_list == [call((html / name).resolve().as_uri()) for name in (
+            "0001L.html", "0002.html", "0002.fallback.html", "0003R.html", "0004.html",
+        )]
+        page.pdf.assert_not_called()
+        writer.write.assert_not_called()
+        assert original.read_bytes() == b"original PDF"
+        assert list(pdf.iterdir()) == [original]
+        summary = json.loads(output.getvalue())
+        assert summary["clipped"] == ["0001L", "0003R", "0004"]
+        assert summary["overflow"] == ["0001L", "0002", "0003R", "0004"]
+        assert summary["missing"] == []
+        assert summary["stale"] == ["0003R"]
+        assert summary["unrecorded"] == ["0004"]
+        assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001 --force" in summary["error"]
+        assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["notes"])
+
+
+def test_invalid_inputs_preserve_existing_pdf() -> None:
+    for problem in ("missing", "image_changed", "layout_invalid", "unrecorded"):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp) / "sample"
+            html, pages, layout, pdf = (book / name for name in ("html", "pages", "layout", "pdf"))
+            for directory in (html, pages, layout, pdf):
+                directory.mkdir(parents=True, exist_ok=True)
+            for page_id in ("0001", "0002"):
+                meta = _write_page_inputs(book, page_id)
+                (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+            target = html / "0002.html"
+            if problem == "missing":
+                target.unlink()
+            elif problem == "image_changed":
+                (pages / "0002.png").write_bytes(b"replacement image")
+            elif problem == "layout_invalid":
+                (layout / "0002.json").write_text('{"lines": [{}]}', encoding="utf-8")
+            else:
+                target.write_text("legacy HTML", encoding="utf-8")
+            original = pdf / "book.pdf"
+            original.write_bytes(b"original PDF")
+            output = io.StringIO()
+            sync_playwright = Mock(side_effect=AssertionError("unexpected Chromium launch"))
+            modules = {
+                "playwright.sync_api": SimpleNamespace(
+                    Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=sync_playwright,
+                ),
+                "pypdf": SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock()),
+            }
+            with patch.dict(sys.modules, modules), redirect_stdout(output):
+                assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+            sync_playwright.assert_not_called()
+            assert original.read_bytes() == b"original PDF"
+            assert list(pdf.iterdir()) == [original]
+            summary = json.loads(output.getvalue())
+            expected_status = "stale" if problem in ("image_changed", "layout_invalid") else problem
+            for status in ("missing", "stale", "unrecorded"):
+                assert summary[status] == (["0002"] if status == expected_status else [])
+            assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0002 --force" in summary["error"]
+            assert "export と同じ --books-dir を付けてください" in summary["error"]
+            assert ("ocr.py" in summary["error"]) == (problem != "unrecorded")
+            assert tmp not in output.getvalue()
+
+
+def test_export_reports_missing_when_no_html() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        pages = book / "pages"
+        pages.mkdir(parents=True)
+        for filename in ("0001R.png", "0001L.png", "cover.png"):
+            (pages / filename).touch()
+        (pages / "0002.png").mkdir()
+        html = book / "html"
+        html.mkdir()
+        (html / "0001L.fallback.html").touch()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+        summary = json.loads(output.getvalue())
+        assert "/html にページ HTML がありません" in summary["error"]
+        assert "ocr.py からやり直し" in summary["error"]
+        assert summary["missing"] == ["0001L", "0001R"]
+        assert summary["notes"] == [
+            f"{page}: HTML がないため PDF に入っていません" for page in summary["missing"]
+        ]
+        assert not (book / "pdf").exists()
+
+
+def test_read_page_size_mm() -> None:
+    assert export.read_page_size_mm(
+        '<head><meta name="page-size-mm" content="148.0 210.0"></head>'
+    ) == (148.0, 210.0)
+    assert export.read_page_size_mm("<META content='210.5 297' name='page-size-mm'/>") == (210.5, 297.0)
+    assert export.read_page_size_mm('<meta name="viewport" content="width=device-width">') is None
+    for value in ("broken", "148", "148 210 300", "0 210", "148 -210", "nan 210", "148 inf"):
+        assert export.read_page_size_mm(f'<meta name="page-size-mm" content="{value}">') is None
+
+
+if __name__ == "__main__":
+    test_page_sort_key()
+    test_select_pages()
+    test_overflow_and_exit_code()
+    test_check_html_input()
+    test_rebuild_guidance()
+    test_page_overflow_in_chromium()
+    test_clipped_pages_preserve_existing_pdf()
+    test_invalid_inputs_preserve_existing_pdf()
+    test_export_reports_missing_when_no_html()
+    test_read_page_size_mm()
+    print("OK")

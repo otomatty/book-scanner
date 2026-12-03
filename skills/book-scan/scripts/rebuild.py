@@ -1,0 +1,950 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "anthropic",
+# ]
+# ///
+"""補正済みのページ画像と OCR から HTML を組み立てる。"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime
+from html import escape
+from html.parser import HTMLParser
+from pathlib import Path
+from statistics import median
+
+import anthropic
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import page_input  # noqa: E402
+
+PX_PER_MM = 11.7
+HAIKU_USD_PER_MTOK_IN = 0.10
+HAIKU_USD_PER_MTOK_OUT = 0.50
+BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
+PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
+ALNUM_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
+ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+KINDS = [
+    "heading", "paragraph", "list_item", "code", "equation", "table",
+    "figure", "caption", "footnote", "page_number", "running_head", "other",
+]
+BLOCK_PROPERTIES = {
+    "kind": {"type": "string", "enum": KINDS},
+    "line_ids": {"type": "array", "items": {"type": "string"}},
+    "heading_level": {"type": "integer"},
+    "latex": {"type": "string"},
+    "table_rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "box": {"type": "array", "items": {"type": "integer"}},
+}
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "blocks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": BLOCK_PROPERTIES,
+                "required": list(BLOCK_PROPERTIES),
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["blocks"],
+    "additionalProperties": False,
+}
+
+SYSTEM_PROMPT = """\
+画像は技術書の 1 ページです。OCR の各行を ID、矩形座標、信頼度、本文の順にタブ区切りで渡します。
+ページを領域に分け、種類を判定し、blocks を読む順に並べてください。各領域の line_ids も読む順に並べてください。
+本文は OCR の行を line_ids で参照し、書き直さないでください。すべての OCR 行をちょうど 1 つの領域に入れ、図の中の文字は figure に入れてください。
+heading_level は見出しなら 1〜4、それ以外は 0 にしてください。数式は $ で囲わず LaTeX を latex に入れ、それ以外は空文字にしてください。
+表はセルの文字を table_rows の二次元配列に入れ、それ以外は空配列にしてください。
+写真、図版、グラフは figure にし、図の中の文字も含めた矩形を box に入れてください。
+box は送った画像の画素座標 [x0,y0,x1,y1] です。figure と table には必ず入れ、ほかの領域で分からない場合は空配列にしてください。
+"""
+
+OCR_SCRIPT = """\
+<script>
+function fitOcrText() {
+  for (const box of document.querySelectorAll(".ocr-box")) {
+    const text = box.firstElementChild;
+    const rect = box.getBoundingClientRect();
+    const vertical = box.dataset.vertical === "true";
+    const length = vertical ? text.scrollHeight : text.scrollWidth;
+    if (length > 0) {
+      const scale = (vertical ? rect.height : rect.width) / length;
+      text.style.transform = vertical ? `scale(1, ${scale})` : `scale(${scale}, 1)`;
+    }
+  }
+}
+</script>
+"""
+
+FALLBACK_SCRIPT = """\
+<script>
+Promise.all([document.fonts.ready, ...Array.from(document.images, img => img.decode().catch(() => {}))])
+  .then(() => {
+    fitOcrText();
+    window.__pageReady = true;
+  });
+</script>
+"""
+
+KATEX_SCRIPT = """\
+<script>
+(() => {
+  const style = document.createElement("link");
+  style.rel = "stylesheet";
+  style.href = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css";
+  const script = document.createElement("script");
+  script.src = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js";
+  const timeout = setTimeout(ready, 10000);
+  function ready() {
+    if (window.__pageReady) return;
+    clearTimeout(timeout);
+    const page = document.querySelector(".page");
+    const blocks = Array.from(page.querySelectorAll("pre, table"));
+    const overflows = () =>
+      page.scrollHeight > page.clientHeight + 1 ||
+      page.scrollWidth > page.clientWidth + 1 ||
+      blocks.some(block => block.scrollWidth > block.clientWidth + 1);
+    const originalSize = parseFloat(getComputedStyle(page).fontSize);
+    let scale = 1;
+    while (scale > 0.6 && overflows()) {
+      scale = Math.max(0.6, scale * 0.96);
+      page.style.fontSize = (originalSize * scale) + "px";
+    }
+    if (overflows()) document.body.dataset.overflow = "1";
+    document.body.dataset.fitScale = String(scale);
+    fitOcrText();
+    window.__pageReady = true;
+  }
+  function load(asset) {
+    return new Promise((resolve, reject) => {
+      asset.onload = resolve;
+      asset.onerror = reject;
+      document.head.append(asset);
+    });
+  }
+  Promise.all([load(style), load(script)]).then(() => {
+    if (window.__pageReady) return;
+    for (const el of document.querySelectorAll(".math")) {
+      const rendered = document.createElement("div");
+      window.katex.render(el.dataset.latex, rendered, {displayMode: true, throwOnError: false});
+      if (!rendered.querySelector(".katex-error")) {
+        el.replaceChildren(...rendered.childNodes);
+      }
+    }
+  }).catch(() => {}).then(() => {
+    // 画像とフォントの寸法が決まってから、はみ出しを測る。
+    const images = Array.from(document.images, img => img.decode().catch(() => {}));
+    return Promise.all([document.fonts.ready, ...images]);
+  }).then(ready, ready);
+})();
+</script>
+"""
+
+BASE_CSS = """\
+body { margin: 0; }
+@page { margin: 0; }
+.page { position: relative; box-sizing: border-box; overflow: hidden; }
+"""
+FLOW_CSS = """\
+.page { line-height: 1.5; }
+.page p, .page h1, .page h2, .page h3, .page h4, .page pre, .page figure { margin: 0 0 0.5em; }
+.li { padding-left: 1em; }
+.caption, .footnote, .running { font-size: 0.8em; }
+.running { color: #666; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+table { border-collapse: collapse; margin-bottom: 0.5em; }
+td { border: 1px solid #888; padding: 0.1em 0.3em; }
+.ocr-figure { position: relative; max-width: 100%; container-type: inline-size; }
+.ocr-figure img { width: 100%; height: auto; display: block; }
+"""
+FALLBACK_CSS = """\
+.page img { display: block; }
+"""
+OCR_CSS = """\
+.ocr-box { position: absolute; color: transparent; white-space: nowrap; line-height: 1; overflow: hidden; }
+.ocr-text { display: block; width: max-content; height: max-content; transform-origin: 0 0; }
+.ocr-hidden { position: absolute; left: 0; top: 0; color: transparent; font-size: 1px; overflow-wrap: anywhere; }
+"""
+
+
+def parse_pages(spec: str) -> list[int]:
+    numbers = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            start, end = map(int, part.split("-", 1))
+        else:
+            start = end = int(part)
+        if not 1 <= start <= end <= 9999:
+            raise ValueError("range")
+        numbers.update(dict.fromkeys(range(start, end + 1)))
+    return list(numbers)
+
+
+def resolve_books_dir(arg: str | None) -> Path:
+    return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
+
+
+def safe_message(exc: BaseException) -> str:
+    if isinstance(exc, (OSError, cv2.error, anthropic.APIError)):
+        return type(exc).__name__
+    message = str(exc).strip() or type(exc).__name__
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if key:
+        message = message.replace(key, "***")
+    if re.search(r"[A-Za-z]:[\\/]|\\\\|(?:^|[\s'\"])/", message):
+        return type(exc).__name__
+    return message
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is None:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+def _response_text(response) -> str:
+    parts = []
+    for block in getattr(response, "content", None) or []:
+        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if kind == "text":
+            parts.append(block["text"] if isinstance(block, dict) else block.text)
+    return "".join(parts)
+
+
+def _usage_tokens(response) -> tuple[int, int]:
+    usage = getattr(response, "usage", None)
+
+    def number(name: str) -> int:
+        if isinstance(usage, dict):
+            return int(usage.get(name) or 0)
+        return int(getattr(usage, name, 0) or 0)
+
+    return number("input_tokens"), number("output_tokens")
+
+
+def cost_usd(input_tokens: int, output_tokens: int) -> float:
+    return round((input_tokens * HAIKU_USD_PER_MTOK_IN + output_tokens * HAIKU_USD_PER_MTOK_OUT) / 1_000_000, 6)
+
+
+def valid_blocks(data: object) -> bool:
+    if not isinstance(data, dict) or data.keys() != {"blocks"} or not isinstance(data["blocks"], list):
+        return False
+    for block in data["blocks"]:
+        if not isinstance(block, dict) or block.keys() != BLOCK_PROPERTIES.keys():
+            return False
+        kind = block["kind"]
+        if kind not in KINDS or not _array_of(block["line_ids"], str):
+            return False
+        level = block["heading_level"]
+        if type(level) is not int or level not in (range(1, 5) if kind == "heading" else (0,)):
+            return False
+        latex, rows, box = block["latex"], block["table_rows"], block["box"]
+        if not isinstance(latex, str) or (kind != "equation" and latex):
+            return False
+        if not isinstance(rows, list) or (kind != "table" and rows):
+            return False
+        if not all(_array_of(row, str) for row in rows):
+            return False
+        if not _array_of(box, int) or len(box) not in ((4,) if kind in ("figure", "table") else (0, 4)):
+            return False
+    return True
+
+
+def _array_of(value: object, item_type: type) -> bool:
+    return isinstance(value, list) and all(type(item) is item_type for item in value)
+
+
+def _image_scale(width: int, height: int, max_edge: int) -> float:
+    return min(1.0, max_edge / max(width, height))
+
+
+def prepare_image(image: np.ndarray, max_edge: int) -> tuple[bytes, int, int, float]:
+    height, width = image.shape[:2]
+    scale = _image_scale(width, height, max_edge)
+    if scale < 1:
+        width = max(1, round(width * scale))
+        height = max(1, round(height * scale))
+        image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise ValueError("JPEG に符号化できませんでした")
+    return jpeg.tobytes(), width, height, scale
+
+
+def ocr_prompt(lines: list[dict], width: int, height: int, scale: float) -> str:
+    rows = [f"画像の幅: {width}px、高さ: {height}px"]
+    for line in lines:
+        box = json.dumps([round(coord * scale) for coord in line["box"]], separators=(",", ":"))
+        text = line["text"].replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+        rows.append(f'{line["id"]}\t{box}\t{line["confidence"]:.2f}\t{text}')
+    return "\n".join(rows)
+
+
+def request_haiku(
+    client, jpeg: bytes, prompt: str, book: Path, page_id: str, model: str, effort: str,
+    image_meta: dict,
+) -> tuple[dict | None, str, int, int]:
+    started = time.perf_counter()
+    try:
+        response = client.messages.create(
+            model=model,
+            max_tokens=16000,
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": SCHEMA}},
+            system=SYSTEM_PROMPT,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": base64.standard_b64encode(jpeg).decode("ascii"),
+                    }},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+        )
+    except anthropic.RateLimitError:
+        return None, "Haiku のレート制限", 0, 0
+    except anthropic.APIStatusError as exc:
+        return None, f"Haiku の API が状態 {exc.status_code} を返しました", 0, 0
+    except anthropic.APIConnectionError:
+        return None, "Haiku に接続できませんでした", 0, 0
+
+    elapsed = time.perf_counter() - started
+    in_tok, out_tok = _usage_tokens(response)
+    stop_reason = response.stop_reason
+    with (book / "usage.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps({
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "stage": "rebuild",
+            "page": page_id,
+            "model": model,
+            "effort": effort,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd": cost_usd(in_tok, out_tok),
+            "elapsed_s": round(elapsed, 3),
+            "stop_reason": stop_reason,
+        }, ensure_ascii=False) + "\n")
+    if stop_reason in ("refusal", "max_tokens"):
+        return None, stop_reason, in_tok, out_tok
+    content = _response_text(response)
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return None, "Haiku の応答を JSON として読めませんでした", in_tok, out_tok
+    if not valid_blocks(data):
+        return None, "Haiku の応答がスキーマに合いませんでした", in_tok, out_tok
+    html_dir = book / "html"
+    meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    meta = json.dumps({
+        **image_meta, "model": model, "effort": effort,
+        "response_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+    })
+    # Publish metadata last so an interrupted write cannot leave old coordinates in use.
+    meta_path.unlink(missing_ok=True)
+    _write_text(html_dir / f"{page_id}.haiku.json", content)
+    _write_text(meta_path, meta)
+    return data, "", in_tok, out_tok
+
+
+def source_box(box: list[int], scale: float, width: int, height: int) -> tuple[int, int, int, int]:
+    x0, y0, x1, y1 = box
+    return (
+        max(0, min(width, math.floor(x0 / scale))),
+        max(0, min(height, math.floor(y0 / scale))),
+        max(0, min(width, math.ceil(x1 / scale))),
+        max(0, min(height, math.ceil(y1 / scale))),
+    )
+
+
+def save_figures(
+    page_id: str, blocks: list[dict], image: np.ndarray, scale: float, directory: Path, notes: list[str],
+) -> tuple[dict[int, tuple[str, float]], list[Path]]:
+    """図を保存する。戻り値は (図, この呼び出しで新しく作ったファイル)。途中で失敗したら新しいファイルを消す。"""
+    height, width = image.shape[:2]
+    figures: dict[int, tuple[str, float]] = {}
+    created: list[Path] = []
+    try:
+        for index, block in enumerate(blocks):
+            if block["kind"] != "figure":
+                continue
+            box = block["box"]
+            x0, y0, x1, y1 = source_box(box, scale, width, height)
+            if x1 - x0 < 20 or y1 - y0 < 20:
+                notes.append(f"{page_id}: 領域 {index + 1} の図は幅または高さが 20px 未満")
+                continue
+            ok, png = cv2.imencode(".png", image[y0:y1, x0:x1])
+            if not ok:
+                raise ValueError("図を PNG に符号化できませんでした")
+            data = png.tobytes()
+            digest = hashlib.sha256(data).hexdigest()[:12]
+            name = f"{page_id}-fig{len(figures) + 1}-{digest}.png"
+            path = directory / name
+            if not path.is_file():
+                directory.mkdir(parents=True, exist_ok=True)
+                _write_bytes(path, data)
+                created.append(path)
+            figures[index] = (name, (box[2] - box[0]) / scale / PX_PER_MM)
+    except BaseException:
+        remove_files(created)
+        raise
+    return figures, created
+
+
+def remove_files(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remove_stale_figures(directory: Path, page_id: str, keep: set[str]) -> None:
+    pattern = re.compile(rf"{re.escape(page_id)}-fig\d+(-[0-9a-f]{{12}})?\.png")
+    try:
+        names = [entry.name for entry in directory.iterdir()]
+    except OSError:
+        return
+    remove_files([directory / name for name in names if pattern.fullmatch(name) and name not in keep])
+
+
+def _join_lines(texts: list[str]) -> str:
+    parts = []
+    for text in texts:
+        text = text.strip()
+        if not text:
+            continue
+        if parts and ALNUM_RE.fullmatch(parts[-1][-1]) and ALNUM_RE.fullmatch(text[0]):
+            parts.append(" ")
+        parts.append(text)
+    return "".join(parts)
+
+
+def _block_html(block: dict, texts: list[str]) -> str:
+    kind = block["kind"]
+    joined = escape(_join_lines(texts))
+    if kind == "heading":
+        level = block["heading_level"]
+        return f"<h{level}>{joined}</h{level}>"
+    if kind == "code":
+        code = escape("\n".join(texts))
+        return f"<pre><code>{code}</code></pre>"
+    if kind == "equation":
+        if not block["latex"].strip():
+            equation_text = "<br>".join(escape(text) for text in texts)
+            return f"<p>{equation_text}</p>"
+        latex = escape(block["latex"])
+        return f'<div class="math" data-latex="{latex}"><span class="ocr">{joined}</span></div>'
+    if kind == "table":
+        if not any(cell.strip() for row in block["table_rows"] for cell in row):
+            table_text = "<br>".join(escape(text) for text in texts)
+            return f'<p class="table-text">{table_text}</p>'
+        rows = []
+        for row in block["table_rows"]:
+            cells = "".join(f"<td>{escape(cell)}</td>" for cell in row)
+            rows.append(f"<tr>{cells}</tr>")
+        return "<table>" + "".join(rows) + "</table>"
+    if kind == "figure":
+        return f"<p>{joined}</p>" if joined else ""
+    if kind in ("running_head", "page_number"):
+        return f'<div class="running">{joined}</div>'
+    css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
+    attribute = f' class="{css_class}"' if css_class else ""
+    return f"<p{attribute}>{joined}</p>"
+
+
+def _ocr_span(
+    line: dict, box: tuple[int, int, int, int], *, crop_size: tuple[int, int] | None = None,
+) -> str:
+    x0, y0, x1, y1 = box
+    width, height = x1 - x0, y1 - y0
+    vertical = page_input.is_vertical(line.get("vertical"))
+    font_size = width if vertical else height
+    if crop_size is None:
+        left, top, w, h = (f"{value / PX_PER_MM:.2f}mm" for value in (x0, y0, width, height))
+        font = f"{font_size / PX_PER_MM:.2f}mm"
+    else:
+        crop_width, crop_height = crop_size
+        left, top, w, h = (
+            f"{value / extent:.6%}" for value, extent in
+            ((x0, crop_width), (y0, crop_height), (width, crop_width), (height, crop_height))
+        )
+        font = f"{100 * font_size / crop_width:.6f}cqw"
+    style = f"left:{left};top:{top};width:{w};height:{h};font-size:{font}"
+    if vertical:
+        style += ";writing-mode:vertical-rl"
+    return (
+        f'<span class="ocr-box" data-vertical="{str(vertical).lower()}" style="{style}">'
+        f'<span class="ocr-text">{escape(line["text"])}</span></span>'
+    )
+
+
+def _figure_html(
+    figure: tuple[str, float], lines: list[dict], crop: tuple[int, int, int, int],
+) -> str:
+    name, width = figure
+    x0, y0, x1, y1 = crop
+    overlays, hidden = [], []
+    for line in lines:
+        left, top, right, bottom = line["box"]
+        left, top = max(left, x0), max(top, y0)
+        right, bottom = min(right, x1), min(bottom, y1)
+        if right <= left or bottom <= top:
+            hidden.append(f'<span class="ocr-hidden">{escape(line["text"])}</span>')
+        else:
+            box = (left - x0, top - y0, right - x0, bottom - y0)
+            overlays.append(_ocr_span(line, box, crop_size=(x1 - x0, y1 - y0)))
+    image = f'<img src="../figures/{escape(name)}">'
+    return (
+        f'<figure class="ocr-figure" style="width: {width:.2f}mm">'
+        f'{image}{"".join(overlays)}</figure>{"".join(hidden)}'
+    )
+
+
+def _document(
+    width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
+    *, rebuild_input: str | None = None,
+) -> str:
+    w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
+    script = KATEX_SCRIPT if mode == "haiku" else FALLBACK_SCRIPT
+    body = "\n".join(content)
+    input_meta = "" if rebuild_input is None else (
+        f'<meta name="rebuild-input" content="{escape(rebuild_input)}">\n'
+    )
+    return f"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="page-size-mm" content="{w} {h}">
+<meta name="rebuild" content="{mode}">
+{input_meta}<style>
+{BASE_CSS}{css}{OCR_CSS}
+</style>
+</head>
+<body>
+<div class="page" style="width: {w}mm; height: {h}mm;{page_style}">
+{body}
+</div>
+{OCR_SCRIPT}{script}
+</body>
+</html>
+"""
+
+
+def estimate_font_size_mm(lines: list[dict]) -> float:
+    widths = []
+    heights = []
+    for line in lines:
+        x0, y0, x1, y1 = line["box"]
+        text = "".join(line["text"].split())
+        characters = len(text) - 0.45 * len(ASCII_ALNUM_RE.findall(text))
+        if characters >= 10 and x1 > x0:
+            widths.append((x1 - x0) / characters)
+        if y1 > y0:
+            heights.append(y1 - y0)
+    if widths:
+        return median(widths) / PX_PER_MM
+    if heights:
+        return median(heights) / PX_PER_MM * 0.8
+    return 3.5
+
+
+def _page_style(boxes: list[tuple[int, int, int, int]], font_size: float, width: int, height: int) -> str:
+    padding = (0, 0, 0, 0)
+    if boxes:
+        x0, y0, x1, y1 = zip(*boxes)
+        padding = (min(y0), width - max(x1), height - max(y1), min(x0))
+    padding_mm = " ".join(f"{max(0, value) / PX_PER_MM:.2f}mm" for value in padding)
+    return f" padding: {padding_mm}; font-size: {font_size:.2f}mm;"
+
+
+def render_haiku(
+    page_id: str, layout: dict, data: dict, width: int, height: int,
+    figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
+    rebuild_input: str | None = None,
+) -> str:
+    lines = {line["id"]: line for line in layout["lines"]}
+    placed = set()
+    unknown = set()
+    content = []
+    body_lines = []
+    for index, block in enumerate(data["blocks"]):
+        block_lines = []
+        for line_id in block["line_ids"]:
+            if line_id not in lines:
+                unknown.add(line_id)
+                continue
+            if line_id in placed:
+                continue
+            placed.add(line_id)
+            line = lines[line_id]
+            block_lines.append(line)
+            if block["kind"] in ("paragraph", "list_item"):
+                body_lines.append(line)
+        if index in figures:
+            crop = source_box(block["box"], scale, width, height)
+            content.append(_figure_html(figures[index], block_lines, crop))
+        else:
+            content.append(_block_html(block, [line["text"] for line in block_lines]))
+    unplaced = [line["text"] for line_id, line in lines.items() if line_id not in placed]
+    if unplaced:
+        content.append(f'<p class="unplaced">{escape(_join_lines(unplaced))}</p>')
+        notes.append(f"{page_id}: 未配置の OCR 行が {len(unplaced)} 件")
+    if unknown:
+        notes.append(f"{page_id}: 存在しない line_id が {len(unknown)} 件")
+    boxes = [tuple(line["box"]) for line in layout["lines"]]
+    boxes.extend(
+        source_box(block["box"], scale, width, height)
+        for block in data["blocks"] if len(block["box"]) == 4
+    )
+    style = _page_style(boxes, estimate_font_size_mm(body_lines), width, height)
+    return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
+
+
+def render_fallback(
+    page_id: str, layout: dict, width: int, height: int, *, rebuild_input: str | None = None,
+) -> str:
+    content = [f'<img src="../pages/{escape(page_id)}.png" style="width:100%;height:100%">']
+    content.extend(_ocr_span(line, tuple(line["box"])) for line in layout["lines"])
+    return _document(width, height, "fallback", content, FALLBACK_CSS, rebuild_input=rebuild_input)
+
+
+def _page_ids(pages_dir: Path, numbers: list[int] | None, notes: list[str]) -> list[str]:
+    by_shot: dict[int, list[str]] = {}
+    for path in sorted(pages_dir.iterdir()):
+        if path.is_file() and path.suffix == ".png" and PAGE_ID_RE.fullmatch(path.stem):
+            by_shot.setdefault(int(path.stem[:4]), []).append(path.stem)
+    if numbers is None:
+        numbers = list(by_shot)
+        if not numbers:
+            notes.append("ページ画像がありません")
+    page_ids = []
+    for number in numbers:
+        ids = by_shot.get(number, [])
+        if not ids:
+            notes.append(f"{number:04d}: ページ画像がありません")
+        page_ids.extend(ids)
+    return page_ids
+
+
+def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray, str]:
+    layout_path = book / "layout" / f"{page_id}.json"
+    if not layout_path.is_file():
+        raise ValueError("layout がありません")
+    layout = json.loads(layout_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(layout, dict) or not isinstance(layout.get("lines"), list):
+        raise ValueError("layout に OCR 行の配列がありません")
+    for line in layout["lines"]:
+        if (not isinstance(line, dict)
+                or not isinstance(line.get("id"), str)
+                or not isinstance(line.get("text"), str)
+                or not _array_of(line.get("box"), int)
+                or len(line["box"]) != 4
+                or type(line.get("confidence")) not in (float, int)):
+            raise ValueError("layout に不正な OCR 行があります")
+    data = np.fromfile(book / "pages" / f"{page_id}.png", dtype=np.uint8)
+    page_sha256 = hashlib.sha256(data).hexdigest()
+    source = layout.get("source")
+    if (not isinstance(source, dict)
+            or type(source.get("bytes")) is not int
+            or source["bytes"] != data.nbytes
+            or source.get("sha256") != page_sha256):
+        raise ValueError("layout が今のページ画像のものではありません。ocr.py をやり直してください")
+    image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    if image is None:
+        raise ValueError("ページ画像を読めませんでした")
+    return layout, image, page_sha256
+
+
+def _write_text(path: Path, content: str) -> None:
+    _write_bytes(path, content.encode("utf-8"))
+
+
+def _write_bytes(path: Path, content: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
+        temp_path = Path(handle.name)
+    try:
+        temp_path.write_bytes(content)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _read_saved_response(
+    html_dir: Path, page_id: str, width: int, height: int, input_hashes: dict[str, str],
+) -> tuple[dict | None, float, str]:
+    meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    invalid_meta = "保存済み Haiku 応答のメタデータが壊れています"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None, 1.0, "保存済み Haiku 応答のメタデータがありません"
+    except (OSError, ValueError):
+        return None, 1.0, invalid_meta
+    if (
+        not isinstance(meta, dict)
+        or any(type(meta.get(key)) is not int or meta[key] <= 0
+               for key in ("sent_width", "sent_height", "page_width", "page_height"))
+        or any(not isinstance(meta.get(key), str) for key in ("model", "effort"))
+        or type(meta.get("scale")) not in (int, float)
+        or not 0 < meta["scale"] < math.inf
+    ):
+        return None, 1.0, invalid_meta
+    if (meta["page_width"], meta["page_height"]) != (width, height):
+        return None, 1.0, "保存時と現在のページ画像の寸法が一致しません"
+    if any(key not in meta for key in input_hashes):
+        return None, 1.0, "保存済み Haiku 応答に入力のハッシュがありません"
+    if meta["page_sha256"] != input_hashes["page_sha256"]:
+        return None, 1.0, "保存時と現在のページ画像のハッシュが一致しません"
+    if meta["layout_sha256"] != input_hashes["layout_sha256"]:
+        return None, 1.0, "保存時と現在の OCR 行のハッシュが一致しません"
+    if "response_sha256" not in meta:
+        return None, 1.0, "保存済み Haiku 応答に本文のハッシュがありません"
+
+    path = html_dir / f"{page_id}.haiku.json"
+    try:
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != meta["response_sha256"]:
+            return None, 1.0, "保存済み Haiku 応答の本文のハッシュが一致しません"
+        data = json.loads(content.decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return None, 1.0, "保存済み Haiku 応答を読めませんでした"
+    if not valid_blocks(data):
+        return None, 1.0, "保存済み Haiku 応答がスキーマに合いませんでした"
+    return data, float(meta["scale"]), ""
+
+
+class RebuildMetaParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.haiku = False
+        self.rebuild_input: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "meta":
+            meta = dict(attrs)
+            if meta.get("name") == "rebuild" and meta.get("content") == "haiku":
+                self.haiku = True
+            if meta.get("name") == "rebuild-input":
+                self.rebuild_input = meta.get("content")
+
+
+def _read_rebuild_meta(html_path: Path) -> RebuildMetaParser:
+    parser = RebuildMetaParser()
+    parser.feed(html_path.read_text(encoding="utf-8-sig"))
+    parser.close()
+    return parser
+
+
+def _refresh_fallback(html_path: Path, layout: dict, width: int, height: int, rebuild_input: str) -> bool:
+    fallback_path = html_path.with_suffix(".fallback.html")
+    try:
+        if _read_rebuild_meta(fallback_path).rebuild_input == rebuild_input:
+            return False
+    except (ValueError, OSError):
+        pass
+    _write_text(fallback_path, render_fallback(html_path.stem, layout, width, height, rebuild_input=rebuild_input))
+    return True
+
+
+def run(args: argparse.Namespace) -> int:
+    started = time.perf_counter()
+    book = resolve_books_dir(args.books_dir) / args.book
+    pages_dir = book / "pages"
+    if not pages_dir.is_dir():
+        return emit_error("本の pages フォルダがありません")
+    try:
+        numbers = parse_pages(args.pages) if args.pages is not None else None
+    except ValueError:
+        return emit_error("pages の指定を解釈できません")
+
+    notes: list[str] = []
+    pages = _page_ids(pages_dir, numbers, notes)
+    html_dir = book / "html"
+    skipped, fallback_written = [], []
+    client = None
+    client_checked = args.no_haiku
+    reason = "--no-haiku"
+
+    if pages:
+        html_dir.mkdir(parents=True, exist_ok=True)
+    rebuilt, reused, fallback, failed = [], [], [], []
+    figures, input_tokens, output_tokens = 0, 0, 0
+    for page_id in pages:
+        html_path = html_dir / f"{page_id}.html"
+        existing_html = not args.force and html_path.is_file()
+        try:
+            layout, image, page_sha256 = _read_page(book, page_id)
+        except (ValueError, OSError, cv2.error) as exc:
+            if existing_html:
+                notes.append(f"{page_id}: 入力を確認できないため既存 HTML を再利用できません")
+            failed.append({"page": page_id, "reason": safe_message(exc)})
+            continue
+        height, width = image.shape[:2]
+        layout_sha256 = page_input.layout_sha256(layout["lines"])
+        input_hashes = {"page_sha256": page_sha256, "layout_sha256": layout_sha256}
+        rebuild_input = page_input.html_input(page_sha256, layout["lines"])
+        if existing_html:
+            try:
+                meta = _read_rebuild_meta(html_path)
+            except (ValueError, OSError):
+                notes.append(f"{page_id}: 既存 HTML の入力情報を読めないため作り直します")
+            else:
+                if meta.rebuild_input == rebuild_input:
+                    skipped.append(page_id)
+                    if meta.haiku:
+                        try:
+                            if _refresh_fallback(html_path, layout, width, height, rebuild_input):
+                                fallback_written.append(page_id)
+                        except (ValueError, OSError) as exc:
+                            failure = f"差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
+                            failed.append({"page": page_id, "reason": failure})
+                            notes.append(f"{page_id}: {failure}")
+                    continue
+                rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
+                notes.append(f"{page_id}: {rebuild_reason}ため作り直します")
+        created_figures: list[Path] = []
+        try:
+            scale = 1.0
+            data = None
+            if args.reuse and not args.no_haiku:
+                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height, input_hashes)
+                if cache_note:
+                    notes.append(f"{page_id}: {cache_note}")
+            used_saved = data is not None
+            if not used_saved and not client_checked:
+                load_dotenv()
+                if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                    client = anthropic.Anthropic()
+                else:
+                    reason = "API キーがありません"
+                    notes.append("API キーがないため画像のページを作ります")
+                client_checked = True
+            fallback_reason = reason
+            if not used_saved and client is not None:
+                jpeg, sent_width, sent_height, scale = prepare_image(image, args.max_edge)
+                prompt = ocr_prompt(layout["lines"], sent_width, sent_height, scale)
+                data, fallback_reason, in_tok, out_tok = request_haiku(
+                    client, jpeg, prompt, book, page_id, args.model, args.effort,
+                    {
+                        "sent_width": sent_width, "sent_height": sent_height, "scale": scale,
+                        "page_width": width, "page_height": height, **input_hashes,
+                    },
+                )
+                input_tokens += in_tok
+                output_tokens += out_tok
+            fallback_path = html_path.with_suffix(".fallback.html")
+            fallback_html = render_fallback(page_id, layout, width, height, rebuild_input=rebuild_input)
+            if data is None:
+                html = fallback_html
+            else:
+                crops, created_figures = save_figures(
+                    page_id, data["blocks"], image, scale, book / "figures", notes,
+                )
+                html = render_haiku(
+                    page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
+                )
+                _write_text(fallback_path, fallback_html)
+            _write_text(html_path, html)
+            if data is None:
+                fallback_path.unlink(missing_ok=True)
+            keep = set() if data is None else {name for name, _ in crops.values()}
+            remove_stale_figures(book / "figures", page_id, keep)
+        except (ValueError, OSError, cv2.error) as exc:
+            remove_files(created_figures)
+            failed.append({"page": page_id, "reason": safe_message(exc)})
+            continue
+        if data is None:
+            fallback.append({"page": page_id, "reason": fallback_reason})
+        else:
+            rebuilt.append(page_id)
+            if used_saved:
+                reused.append(page_id)
+            figures += len(crops)
+
+    print(json.dumps({
+        "pages": pages,
+        "rebuilt": rebuilt,
+        "reused": reused,
+        "fallback": fallback,
+        "fallback_written": fallback_written,
+        "skipped": skipped,
+        "failed": failed,
+        "figures": figures,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd(input_tokens, output_tokens),
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "notes": notes,
+    }, ensure_ascii=False, indent=2), flush=True)
+    return 1 if failed else 0
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="rebuild.py", description="補正済みページと OCR から HTML を作る")
+    parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければ ./books）")
+    parser.add_argument("--pages", help="撮影番号（例: 1,3-5。省略すると全ページ）")
+    parser.add_argument("--force", action="store_true", help="既存の HTML を上書きする")
+    parser.add_argument("--reuse", action="store_true", help="保存済みの有効な Haiku 応答を再利用する")
+    parser.add_argument("--model", default="claude-haiku-5-5", help="Haiku のモデル（既定: %(default)s）")
+    parser.add_argument("--max-edge", type=int, default=2576, help="送信画像の長辺の上限（既定: %(default)s px）")
+    parser.add_argument("--effort", default="medium", help="Haiku の effort（既定: %(default)s）")
+    parser.add_argument("--no-haiku", action="store_true", help="画像に透明な OCR テキストを重ねる")
+    return parser.parse_args(argv)
+
+
+def emit_error(message: str) -> int:
+    print(json.dumps({"error": message}, ensure_ascii=False), flush=True)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+    args = parse_args(argv)
+    if BOOK_ID_RE.fullmatch(args.book) is None:
+        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
+    if args.max_edge < 1:
+        return emit_error("max-edge には正の整数を指定してください")
+    try:
+        return run(args)
+    except Exception as exc:
+        return emit_error(safe_message(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

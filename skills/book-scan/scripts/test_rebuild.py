@@ -1,0 +1,812 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "anthropic",
+# ]
+# ///
+import contextlib
+import hashlib
+import io
+import json
+import math
+import re
+import sys
+import tempfile
+from html import escape
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import page_input  # noqa: E402
+import rebuild  # noqa: E402
+
+
+def line(number: int, text: str, box=(10, 20, 100, 50)) -> dict:
+    return {
+        "id": f"l{number}", "block": 0, "order": number, "text": text,
+        "box": list(box), "confidence": 0.91, "vertical": False, "class_index": 1,
+    }
+
+
+def block(kind: str, *ids: str, **overrides) -> dict:
+    return {
+        "kind": kind, "line_ids": list(ids), "heading_level": 0,
+        "latex": "", "table_rows": [], "box": [], **overrides,
+    }
+
+
+def test_render_haiku() -> None:
+    layout = {"lines": [
+        line(0, "見出し <1>"), line(1, "最初の"), line(2, "段落です。"),
+        line(3, "one", (10, 20, 100, 60)), line(4, "two", (10, 20, 100, 60)),
+        line(5, "if x < 2:"), line(6, "    print(x)"),
+        line(7, 'x < "y"'), line(8, "余った & 行"),
+    ]}
+    data = {"blocks": [
+        block("heading", "l0", heading_level=2),
+        block("paragraph", "l1", "l2"),
+        block("paragraph", "l3", "l4", "l999"),
+        block("code", "l5", "l6"),
+        block("equation", "l7", latex='x < "y"'),
+        block("table", table_rows=[["<a>", "&b"]], box=[10, 10, 80, 50]),
+        block("figure", box=[20, 20, 80, 80]),
+    ]}
+    assert rebuild.valid_blocks(data)
+    notes = []
+    html = rebuild.render_haiku("0001L", layout, data, 2456, 3720, {6: ("0001L-fig1.png", 10.26)}, notes)
+    assert '<meta name="page-size-mm" content="209.9 317.9">' in html
+    assert '<meta name="rebuild" content="haiku">' in html
+    assert 'padding: 0.85mm 201.37mm 311.11mm 0.85mm; font-size: 2.39mm;' in html
+    assert "<h2>見出し &lt;1&gt;</h2>" in html
+    assert "<p>最初の段落です。</p>" in html
+    assert "<p>one two</p>" in html
+    assert "<pre><code>if x &lt; 2:\n    print(x)</code></pre>" in html
+    assert 'data-latex="x &lt; &quot;y&quot;"><span class="ocr">x &lt; &quot;y&quot;</span>' in html
+    assert "<table><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>" in html
+    assert (
+        '<figure class="ocr-figure" style="width: 10.26mm">'
+        '<img src="../figures/0001L-fig1.png"></figure>'
+    ) in html
+    assert '<p class="unplaced">余った &amp; 行</p>' in html
+    assert "l999" not in html
+    assert any("未配置の OCR 行が 1 件" in note for note in notes)
+    assert any("存在しない line_id が 1 件" in note for note in notes)
+    assert "katex@0.16.22/dist/katex.min.css" in html
+    assert "katex@0.16.22/dist/katex.min.js" in html
+    assert "white-space: pre-wrap; overflow-wrap: anywhere;" in html
+    assert "page.scrollHeight > page.clientHeight + 1" in html
+    assert "page.scrollWidth > page.clientWidth + 1" in html
+    assert 'page.querySelectorAll("pre, table")' in html
+    assert "block.scrollWidth > block.clientWidth + 1" in html
+    assert 'document.body.dataset.overflow = "1"' in html
+    assert "document.body.dataset.fitScale" in html
+    assert "window.__pageReady = true;" in html
+
+
+def test_empty_table_preserves_ocr_lines() -> None:
+    layout = {"lines": [line(0, "<項目>"), line(1, "値 & 単位")]}
+    for rows, ids, expected in (
+        ([], ["l0"], "&lt;項目&gt;"),
+        ([[" ", "\t"]], ["l0"], "&lt;項目&gt;"),
+        ([["", ""], [""]], ["l0", "l1"], "&lt;項目&gt;<br>値 &amp; 単位"),
+    ):
+        data = {"blocks": [block("table", *ids, table_rows=rows, box=[10, 10, 80, 50])]}
+        html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, [])
+        assert f'<p class="table-text">{expected}</p>' in html
+        assert "<table>" not in html
+
+
+def test_empty_latex_preserves_ocr_lines() -> None:
+    layout = {"lines": [line(0, "x < 2 & y"), line(1, "y > 0")]}
+    for latex in ("", " \t\n"):
+        data = {"blocks": [block("equation", "l0", "l1", latex=latex)]}
+        assert rebuild.valid_blocks(data)
+        notes = []
+        html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, notes)
+        assert "data-latex" not in html
+        assert "<p>x &lt; 2 &amp; y<br>y &gt; 0</p>" in html
+        assert notes == []
+
+
+def test_figure_sets_top_padding() -> None:
+    layout = {"lines": [line(0, "図の説明", (100, 1317, 500, 1350))]}
+    data = {"blocks": [
+        block("figure", box=[60, 117, 500, 650]),
+        block("caption", "l0"),
+    ]}
+    html = rebuild.render_haiku("0001L", layout, data, 1404, 2792, {}, [], scale=0.5)
+    assert "padding: 20.00mm" in html
+
+
+def test_figure_preserves_ocr_lines() -> None:
+    layout = {"lines": [
+        {**line(0, "縦 & ラベル", (10, 10, 40, 100)), "vertical": "true"},
+        line(1, "図の外", (0, 0, 10, 10)),
+    ]}
+    data = {"blocks": [block("figure", "l0", "l1", box=[10, 10, 50, 60])]}
+    figures = {0: ("0001L-fig1.png", 6.84)}
+    html = rebuild.render_haiku("0001L", layout, data, 150, 200, figures, [], scale=0.5)
+    assert '.ocr-figure { position: relative;' in html
+    figure = html.split('<figure class="ocr-figure"', 1)[1].split('</figure>', 1)[0]
+    assert '<span class="ocr-box" data-vertical="true"' in figure
+    assert 'left:0.000000%;top:0.000000%;width:25.000000%;height:80.000000%;' in figure
+    assert 'font-size:25.000000cqw;writing-mode:vertical-rl' in figure
+    assert '<span class="ocr-text">縦 &amp; ラベル</span>' in figure
+    assert '.ocr-box { position: absolute; color: transparent;' in html
+    assert '</figure><span class="ocr-hidden">図の外</span>' in html
+    assert '.ocr-hidden { position: absolute; left: 0; top: 0; color: transparent;' in html
+    assert 'fitOcrText();' in html
+    without_crop = rebuild.render_haiku("0001L", layout, data, 150, 200, {}, [], scale=0.5)
+    assert '<p>縦 &amp; ラベル図の外</p>' in without_crop
+
+
+def test_estimate_font_size_mm() -> None:
+    lines = [
+        line(i, "文" * 33, (10, 20, 10 + width, 49))
+        for i, width in enumerate((660, 630, 690))
+    ]
+    assert math.isclose(rebuild.estimate_font_size_mm(lines), 20 / 11.7)
+
+    mixed = line(0, " Ａ 文 " + "a1 " * 10, (10, 20, 270, 49))
+    assert math.isclose(rebuild.estimate_font_size_mm([mixed]), 20 / 11.7)
+
+    short = line(0, "短い行", (10, 20, 100, 50))
+    assert math.isclose(rebuild.estimate_font_size_mm([short]), 30 / 11.7 * 0.8)
+    assert rebuild.estimate_font_size_mm([]) == 3.5
+
+
+def test_figure_box() -> None:
+    assert rebuild.source_box([10, 20, 40, 60], 0.5, 150, 200) == (20, 40, 80, 120)
+    assert rebuild.source_box([-5, 10, 90, 120], 0.5, 150, 200) == (0, 20, 150, 200)
+    assert rebuild.source_box([1, 1, 4, 4], 0.75, 150, 200) == (1, 1, 6, 6)
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    image[20:200, :150] = (10, 20, 30)
+    notes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "figures"
+        blocks = [
+            block("figure", box=[1, 1, 7, 10]),
+            block("figure", box=[-5, 10, 90, 120]),
+        ]
+        figures, created = rebuild.save_figures("0001L", blocks, image, 0.5, directory, notes)
+        assert list(figures) == [1]
+        name, width = figures[1]
+        assert re.fullmatch(r"0001L-fig1-[0-9a-f]{12}\.png", name)
+        assert created == [directory / name]
+        again, created_again = rebuild.save_figures("0001L", blocks, image, 0.5, directory, [])
+        assert again == figures and created_again == []
+        assert width == 190 / rebuild.PX_PER_MM
+        crop = cv2.imdecode(np.fromfile(directory / name, np.uint8), cv2.IMREAD_COLOR)
+        assert np.array_equal(crop, image[20:200, :150])
+        assert len(notes) == 1 and "20px 未満" in notes[0]
+
+
+def test_image_and_prompt() -> None:
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    jpeg, width, height, scale = rebuild.prepare_image(image, 100)
+    assert (width, height, scale) == (75, 100, 0.5)
+    assert cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape == (100, 75, 3)
+    prompt = rebuild.ocr_prompt([line(3, "本文")], width, height, scale)
+    assert prompt.splitlines() == ["画像の幅: 75px、高さ: 100px", "l3\t[5,10,50,25]\t0.91\t本文"]
+
+
+def test_render_fallback() -> None:
+    horizontal = line(0, "<1>")
+    del horizontal["vertical"]
+    lines = [
+        horizontal,
+        {**line(1, "日本語 & OCR"), "vertical": "false"},
+        {**line(2, "縦書き", (100, 100, 140, 900)), "vertical": True},
+    ]
+    html = rebuild.render_fallback("0001R", {"lines": lines}, 2456, 3720)
+    assert '<meta name="page-size-mm" content="209.9 317.9">' in html
+    assert '<meta name="rebuild" content="fallback">' in html
+    assert '<img src="../pages/0001R.png" style="width:100%;height:100%">' in html
+    assert "position: absolute; color: transparent; white-space: nowrap" in html
+    assert 'left:0.85mm;top:1.71mm;width:7.69mm;height:2.56mm;font-size:2.56mm' in html
+    assert html.count('<span class="ocr-box" data-vertical="false"') == 2
+    assert (
+        'data-vertical="true" style="left:8.55mm;top:8.55mm;'
+        'width:3.42mm;height:68.38mm;font-size:3.42mm;writing-mode:vertical-rl"'
+    ) in html
+    assert html.count('<span class="ocr-text">') == len(lines)
+    assert all(f'>{escape(item["text"])}</span>' in html for item in lines)
+    assert 'text.scrollHeight : text.scrollWidth' in html
+    assert 'transform-origin: 0 0' in html
+    assert '`scale(1, ${scale})` : `scale(${scale}, 1)`' in html
+    assert html.index('fitOcrText();') < html.index('window.__pageReady = true;')
+    assert "katex" not in html
+
+
+def _page_source(png: bytes) -> dict:
+    return {"bytes": len(png), "sha256": hashlib.sha256(png).hexdigest()}
+
+
+def _make_book(tmp: str) -> Path:
+    book = Path(tmp) / "テスト" / "book-1"
+    (book / "pages").mkdir(parents=True)
+    (book / "layout").mkdir()
+    image = np.arange(234 * 117 * 3, dtype=np.uint8).reshape(234, 117, 3)
+    ok, png = cv2.imencode(".png", image)
+    assert ok
+    png_bytes = png.tobytes()
+    (book / "pages" / "0001L.png").write_bytes(png_bytes)
+    layout = {
+        "page": "0001L", "image": "pages/0001L.png", "width": 117, "height": 234,
+        "engine": "ndlocr-lite", "lines": [line(0, "テスト")], "text": "テスト",
+        "source": _page_source(png_bytes),
+    }
+    (book / "layout" / "0001L.json").write_text(json.dumps(layout), encoding="utf-8")
+    return book
+
+
+def _saved_input_hashes(book: Path) -> dict[str, str]:
+    page_bytes = (book / "pages" / "0001L.png").read_bytes()
+    canonical_lines = '[{"box":[10,20,100,50],"id":"l0","text":"テスト"}]'
+    return {
+        "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
+        "layout_sha256": hashlib.sha256(canonical_lines.encode("utf-8")).hexdigest(),
+    }
+
+
+def _rebuild_input(book: Path) -> str:
+    layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+    return page_input.html_input(page_input.page_sha256(book / "pages" / "0001L.png"), layout["lines"])
+
+
+def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status = rebuild.main(["--books-dir", str(book.parent), "--book", book.name, *options])
+    assert status == expected_status
+    assert str(book.parent) not in out.getvalue()
+    return json.loads(out.getvalue())
+
+
+def test_haiku_response() -> None:
+    response = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="thinking", thinking="無視される"),
+            SimpleNamespace(type="text", text=' {"blocks": ['),
+            {"type": "text", "text": ']}\n'},
+        ],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=40),
+    )
+    assert rebuild._response_text(response) == ' {"blocks": []}\n'
+    expected_effort = "medium"
+
+    def create(**kwargs):
+        assert kwargs["max_tokens"] == 16000
+        assert kwargs["output_config"] == {
+            "effort": expected_effort, "format": {"type": "json_schema", "schema": rebuild.SCHEMA},
+        }
+        content = kwargs["messages"][0]["content"]
+        assert content[0]["source"]["media_type"] == "image/jpeg"
+        assert "l0\t[10,20,100,50]\t0.91\tテスト" in content[1]["text"]
+        return response
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        fallback_path = html_path.with_suffix(".fallback.html")
+        raw_path = book / "html" / "0001L.haiku.json"
+        meta_path = raw_path.with_suffix(".meta.json")
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(rebuild.anthropic, "Anthropic", return_value=client),
+        ):
+            for stop_reason in ("refusal", "max_tokens"):
+                response.stop_reason = stop_reason
+                summary = _run(book, "--force")
+                assert summary["fallback"] == [{"page": "0001L", "reason": stop_reason}]
+                assert summary["input_tokens"] == 100
+                assert summary["output_tokens"] == 40
+                assert summary["cost_usd"] == 0.00003
+                assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
+                assert not fallback_path.exists()
+                assert not raw_path.exists()
+                assert not meta_path.exists()
+            response.stop_reason = "end_turn"
+            summary = _run(book, "--force")
+            assert summary["rebuilt"] == ["0001L"]
+            html = html_path.read_text(encoding="utf-8")
+            assert '<meta name="rebuild" content="haiku">' in html
+            rebuild_input = _rebuild_input(book)
+            assert f'<meta name="rebuild-input" content="{rebuild_input}">' in html
+            layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+            assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
+                "0001L", layout, 117, 234, rebuild_input=rebuild_input,
+            )
+            assert raw_path.read_bytes() == b' {"blocks": []}\n'
+            assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+                "sent_width": 117, "sent_height": 234, "scale": 1.0,
+                "page_width": 117, "page_height": 234,
+                "model": "claude-haiku-5-5", "effort": "medium",
+                "response_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
+                **_saved_input_hashes(book),
+            }
+            original_meta = meta_path.read_bytes()
+            expected_effort = "high"
+            for content, stop_reason, reason in [
+                ('{"blocks":[]}', "max_tokens", "max_tokens"),
+                ("{", "end_turn", "JSON"),
+                ('{"blocks":[{}]}', "end_turn", "スキーマ"),
+            ]:
+                response.stop_reason = stop_reason
+                response.content = [{"type": "text", "text": content}]
+                summary = _run(book, "--force", "--effort", "high")
+                assert reason in summary["fallback"][0]["reason"]
+                assert not fallback_path.exists()
+                assert raw_path.read_bytes() == b' {"blocks": []}\n'
+                assert meta_path.read_bytes() == original_meta
+        usage = [
+            json.loads(entry) for entry in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert [entry["stop_reason"] for entry in usage] == [
+            "refusal", "max_tokens", "end_turn", "max_tokens", "end_turn", "end_turn",
+        ]
+        assert all(entry["stage"] == "rebuild" and entry["page"] == "0001L" for entry in usage)
+        assert all(entry["cost_usd"] == 0.00003 for entry in usage)
+
+
+def test_no_haiku_cli() -> None:
+    assert rebuild.parse_pages("2, 1-3, 0001") == [2, 1, 3]
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        (book / "pages" / "0001R.png").write_bytes((book / "pages" / "0001L.png").read_bytes())
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            summary = _run(book, "--no-haiku", "--pages", "1", expected_status=1)
+            assert _run(book, "--no-haiku", expected_status=1)["skipped"] == ["0001L"]
+        assert summary["pages"] == ["0001L", "0001R"]
+        assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+        assert summary["failed"] == [{"page": "0001R", "reason": "layout がありません"}]
+        assert summary["input_tokens"] == summary["output_tokens"] == 0
+        assert not (book / "usage.jsonl").exists()
+        html = (book / "html" / "0001L.html").read_text(encoding="utf-8")
+        assert '<meta name="page-size-mm" content="10.0 20.0">' in html
+        assert "テスト</span>" in html
+
+
+def test_backfill_existing_haiku_page() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        rebuild_input = _rebuild_input(book)
+        meta = f'<meta name="rebuild-input" content="{rebuild_input}">'
+        haiku = '<meta name="rebuild" content="haiku">' + meta
+        haiku_path = html_dir / "0001L.html"
+        haiku_path.write_text(haiku, encoding="utf-8")
+        (html_dir / "0001R.html").write_text('<meta name="rebuild" content="fallback">' + meta, encoding="utf-8")
+        (html_dir / "0002.html").write_text(haiku, encoding="utf-8")
+        fallback_path = haiku_path.with_suffix(".fallback.html")
+        blocked_fallback = html_dir / "0002.fallback.html"
+        blocked_fallback.mkdir()
+        image = (book / "pages" / "0001L.png").read_bytes()
+        layout_bytes = (book / "layout" / "0001L.json").read_bytes()
+        for page_id in ("0001R", "0002"):
+            (book / "pages" / f"{page_id}.png").write_bytes(image)
+            (book / "layout" / f"{page_id}.json").write_bytes(layout_bytes)
+
+        with (
+            patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book, expected_status=1)
+            repeated = _run(book, expected_status=1)
+            fallback_path.write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
+            refreshed = _run(book, expected_status=1)
+        assert summary["skipped"] == ["0001L", "0001R", "0002"]
+        assert summary["fallback_written"] == ["0001L"]
+        assert [failure["page"] for failure in summary["failed"]] == ["0002"]
+        assert "画像ページを書けませんでした" in summary["failed"][0]["reason"]
+        assert any(note.startswith("0002:") and "画像ページを書けませんでした" in note for note in summary["notes"])
+        assert repeated["fallback_written"] == []
+        assert refreshed["skipped"] == summary["skipped"]
+        assert refreshed["fallback_written"] == ["0001L"]
+        assert haiku_path.read_text(encoding="utf-8") == haiku
+        assert (html_dir / "0002.html").read_text(encoding="utf-8") == haiku
+        layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
+        assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
+            "0001L", layout, 117, 234, rebuild_input=rebuild_input,
+        )
+        assert not (html_dir / "0001R.fallback.html").exists()
+        assert blocked_fallback.is_dir()
+
+
+def test_rebuilds_existing_html_when_inputs_change() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        html_path.parent.mkdir()
+        html_path.write_text('<meta name="rebuild" content="fallback">旧版', encoding="utf-8")
+        page_path = book / "pages" / "0001L.png"
+        layout_path = book / "layout" / "0001L.json"
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            legacy = _run(book, "--no-haiku")
+            original_input = _rebuild_input(book)
+            original_html = html_path.read_text(encoding="utf-8")
+            assert "旧版" not in original_html
+            assert f'<meta name="rebuild-input" content="{original_input}">' in original_html
+            assert _run(book, "--no-haiku")["skipped"] == ["0001L"]
+            assert html_path.read_text(encoding="utf-8") == original_html
+
+            ok, replacement = cv2.imencode(".png", np.zeros((234, 117, 3), dtype=np.uint8))
+            assert ok
+            replacement_bytes = replacement.tobytes()
+            page_path.write_bytes(replacement_bytes)
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"] = _page_source(replacement_bytes)
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_page = _run(book, "--no-haiku")
+            changed_input = _rebuild_input(book)
+            assert changed_input != original_input
+            assert f'<meta name="rebuild-input" content="{changed_input}">' in html_path.read_text(encoding="utf-8")
+
+            layout["lines"][0]["text"] = "更新後の OCR"
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_layout = _run(book, "--no-haiku")
+        updated_html = html_path.read_text(encoding="utf-8")
+        assert changed_input not in updated_html
+        assert "更新後の OCR</span>" in updated_html
+        for summary, reason in ((legacy, "入力の記録がない"), (changed_page, "入力が変わった"),
+                                (changed_layout, "入力が変わった")):
+            assert summary["skipped"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+            assert any(reason in note for note in summary["notes"])
+
+
+def test_rebuilds_when_only_orientation_changes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        layout_path = book / "layout" / "0001L.json"
+        html_path = book / "html" / "0001L.html"
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            _run(book, "--no-haiku")
+            assert 'data-vertical="false"' in html_path.read_text(encoding="utf-8")
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["lines"][0]["vertical"] = " TRUE "
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            summary = _run(book, "--no-haiku")
+        assert summary["skipped"] == summary["failed"] == []
+        assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
+        assert 'data-vertical="true"' in html_path.read_text(encoding="utf-8")
+
+
+def test_rejects_unverified_layout_source() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        layout_path = book / "layout" / "0001L.json"
+        layout = json.loads(layout_path.read_text(encoding="utf-8"))
+        valid = layout.pop("source")
+        html_path = book / "html" / "0001L.html"
+        fallback_path = html_path.with_suffix(".fallback.html")
+        reason = "layout が今のページ画像のものではありません。ocr.py をやり直してください"
+        bad_sources = (
+            {},
+            {"source": "legacy"},
+            {"source": {"mtime_ns": 123}},
+            {"source": {**valid, "bytes": float(valid["bytes"])}},
+            {"source": {**valid, "bytes": valid["bytes"] + 1}},
+            {"source": {**valid, "sha256": "0" * 64}},
+        )
+        with patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+            for bad_source in bad_sources:
+                layout_path.write_text(json.dumps({**layout, **bad_source}), encoding="utf-8")
+                summary = _run(book, "--no-haiku", expected_status=1)
+                assert summary["failed"] == [{"page": "0001L", "reason": reason}]
+                assert not html_path.exists()
+                assert not fallback_path.exists()
+
+            haiku = '<meta name="rebuild" content="haiku">' + (
+                f'<meta name="rebuild-input" content="{_rebuild_input(book)}">'
+            )
+            html_path.write_text(haiku, encoding="utf-8")
+            summary = _run(book, expected_status=1)
+            assert summary["failed"] == [{"page": "0001L", "reason": reason}]
+            assert summary["skipped"] == summary["fallback_written"] == []
+            assert any("入力を確認できない" in note for note in summary["notes"])
+            assert html_path.read_text(encoding="utf-8") == haiku
+            assert not fallback_path.exists()
+
+
+def test_missing_key() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None) as load_dotenv,
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book)
+        assert load_dotenv.call_count == 1
+        assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+        assert any("API キーがない" in note for note in summary["notes"])
+
+
+def _write_saved_meta(path: Path, **overrides) -> None:
+    meta = {
+        "sent_width": 58, "sent_height": 117, "scale": 0.5,
+        "page_width": 117, "page_height": 234,
+        "model": "claude-haiku-5-5", "effort": "medium",
+        **overrides,
+    }
+    path.write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_reuse_without_key() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        html_path.parent.mkdir()
+        html_path.write_text("before", encoding="utf-8")
+        saved = html_path.with_suffix(".haiku.json")
+        data = {"blocks": [
+            block("figure", box=[5, 5, 35, 40]),
+            block("list_item", "l0"),
+        ]}
+        saved.write_text(json.dumps(data), encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        with (
+            patch.object(rebuild, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
+        ):
+            summary = _run(book, "--force", "--reuse", "--max-edge", "234")
+            layout_path = book / "layout" / "0001L.json"
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"]["mtime_ns"] = 456
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            after_source_change = _run(book, "--force", "--reuse", "--max-edge", "234")
+        assert summary["rebuilt"] == summary["reused"] == ["0001L"]
+        assert after_source_change["rebuilt"] == after_source_change["reused"] == ["0001L"]
+        assert summary["fallback"] == summary["failed"] == []
+        assert summary["input_tokens"] == summary["output_tokens"] == 0
+        assert not (book / "usage.jsonl").exists()
+        assert json.loads(saved.read_text(encoding="utf-8")) == data
+        html = html_path.read_text(encoding="utf-8")
+        assert '<meta name="rebuild" content="haiku">' in html
+        assert '<p class="li">テスト</p>' in html
+        assert "padding: 0.85mm" in html
+        (figure_path,) = (book / "figures").glob("0001L-fig1-*.png")
+        crop = cv2.imdecode(np.fromfile(figure_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        source = cv2.imdecode(np.fromfile(book / "pages" / "0001L.png", np.uint8), cv2.IMREAD_COLOR)
+        assert np.array_equal(crop, source[10:80, 10:70])
+
+
+def test_reuse_rejects_missing_or_invalid_meta() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        (html_dir / "0001L.haiku.json").write_text('{"blocks": []}', encoding="utf-8")
+        meta_path = html_dir / "0001L.haiku.meta.json"
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            missing = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path)
+            missing_hashes = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, **_saved_input_hashes(book))
+            missing_response_hash = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, page_height=236)
+            mismatched = _run(book, "--force", "--reuse")
+            _write_saved_meta(meta_path, scale=0)
+            invalid = _run(book, "--force", "--reuse")
+        for summary, note in (
+            (missing, "メタデータがありません"),
+            (missing_hashes, "入力のハッシュがありません"),
+            (missing_response_hash, "本文のハッシュがありません"),
+            (mismatched, "ページ画像の寸法が一致しません"),
+            (invalid, "メタデータが壊れています"),
+        ):
+            assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+            assert any(note in message for message in summary["notes"])
+        assert '<meta name="rebuild" content="fallback">' in (html_dir / "0001L.html").read_text(encoding="utf-8")
+
+
+def test_reuse_rejects_changed_response() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        saved = html_dir / "0001L.haiku.json"
+        saved.write_bytes(b'{"blocks": []}')
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        saved.write_bytes(b'{"blocks": []}\r\n')
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            summary = _run(book, "--reuse")
+        assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+        assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+        assert any("本文のハッシュが一致しません" in note for note in summary["notes"])
+
+
+def test_reuse_rejects_changed_inputs() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_dir = book / "html"
+        html_dir.mkdir()
+        saved = html_dir / "0001L.haiku.json"
+        saved.write_text('{"blocks": []}', encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        page_path = book / "pages" / "0001L.png"
+        original_png = page_path.read_bytes()
+        ok, changed_png = cv2.imencode(".png", np.zeros((234, 117, 3), dtype=np.uint8))
+        assert ok
+        with (
+            patch.object(rebuild, "load_dotenv", return_value=None),
+            patch.object(rebuild.os, "environ", {}),
+            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        ):
+            changed_bytes = changed_png.tobytes()
+            page_path.write_bytes(changed_bytes)
+            layout_path = book / "layout" / "0001L.json"
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout["source"] = _page_source(changed_bytes)
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_page = _run(book, "--force", "--reuse")
+            page_path.write_bytes(original_png)
+            layout["source"] = _page_source(original_png)
+            layout["lines"][0]["text"] = "変更後の OCR"
+            layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            changed_layout = _run(book, "--force", "--reuse")
+        for summary, note in (
+            (changed_page, "ページ画像のハッシュが一致しません"),
+            (changed_layout, "OCR 行のハッシュが一致しません"),
+        ):
+            assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
+            assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
+            assert any(note in message for message in summary["notes"])
+        assert "変更後の OCR</span>" in (html_dir / "0001L.html").read_text(encoding="utf-8")
+
+
+def test_save_figures_failure_removes_new_files() -> None:
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    image[:100] = 50
+    blocks = [block("figure", box=[0, 0, 60, 40]), block("figure", box=[0, 50, 60, 90])]
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "figures"
+        directory.mkdir()
+        old = directory / "0001L-fig1.png"
+        old.write_bytes(b"old")
+        real_imencode = cv2.imencode
+        calls = []
+
+        def failing_imencode(ext, img, *rest):
+            calls.append(1)
+            if len(calls) == 2:
+                return False, None
+            return real_imencode(ext, img, *rest)
+
+        with patch.object(rebuild.cv2, "imencode", failing_imencode):
+            try:
+                rebuild.save_figures("0001L", blocks, image, 1.0, directory, [])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError")
+        assert len(calls) == 2
+        assert [path.name for path in directory.iterdir()] == ["0001L-fig1.png"]
+        assert old.read_bytes() == b"old"
+
+
+def _reuse_book(tmp: str, box: list[int]) -> tuple[Path, Path]:
+    book = _make_book(tmp)
+    html_dir = book / "html"
+    html_dir.mkdir()
+    saved = html_dir / "0001L.haiku.json"
+    saved.write_text(json.dumps({"blocks": [block("figure", box=box), block("list_item", "l0")]}), encoding="utf-8")
+    _write_saved_meta(
+        saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+        response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+    )
+    return book, html_dir / "0001L.html"
+
+
+def _run_reuse(book: Path, *, expected_status: int = 0) -> dict:
+    with (
+        patch.object(rebuild, "load_dotenv", return_value=None),
+        patch.object(rebuild.os, "environ", {}),
+        patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+    ):
+        return _run(book, "--force", "--reuse", "--max-edge", "234", expected_status=expected_status)
+
+
+def test_rebuild_replaces_stale_figures() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book, html_path = _reuse_book(tmp, [5, 5, 35, 40])
+        figures = book / "figures"
+        figures.mkdir()
+        (figures / "0001L-fig1.png").write_bytes(b"legacy")
+        (figures / "0001-fig1.png").write_bytes(b"other page")
+        (figures / "0001LR-fig1-0123456789ab.png").write_bytes(b"other page")
+        assert _run_reuse(book)["rebuilt"] == ["0001L"]
+        (first,) = [p.name for p in figures.glob("0001L-fig*.png")]
+        assert f'../figures/{first}"' in html_path.read_text(encoding="utf-8")
+        assert (figures / "0001-fig1.png").exists()
+        assert (figures / "0001LR-fig1-0123456789ab.png").exists()
+
+        saved = html_path.with_suffix(".haiku.json")
+        saved.write_text(json.dumps({"blocks": [block("figure", box=[10, 10, 50, 60])]}), encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        old_html = html_path.read_text(encoding="utf-8")
+        assert _run_reuse(book)["rebuilt"] == ["0001L"]
+        (second,) = [p.name for p in figures.glob("0001L-fig*.png")]
+        assert second != first
+        new_html = html_path.read_text(encoding="utf-8")
+        assert f'../figures/{second}"' in new_html and first not in new_html
+
+        # HTML の書き込みに失敗したら、古い HTML と古い図を残し、新しい図を残さない。
+        saved.write_text(json.dumps({"blocks": [block("figure", box=[20, 20, 60, 90])]}), encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        real_write_text = rebuild._write_text
+
+        def failing_write_text(path: Path, content: str) -> None:
+            if path == html_path:
+                raise OSError("disk full")
+            real_write_text(path, content)
+
+        with patch.object(rebuild, "_write_text", failing_write_text):
+            summary = _run_reuse(book, expected_status=1)
+        assert [item["page"] for item in summary["failed"]] == ["0001L"]
+        assert html_path.read_text(encoding="utf-8") == new_html
+        assert [p.name for p in figures.glob("0001L-fig*.png")] == [second]
+
+
+if __name__ == "__main__":
+    test_render_haiku()
+    test_empty_table_preserves_ocr_lines()
+    test_empty_latex_preserves_ocr_lines()
+    test_figure_sets_top_padding()
+    test_figure_preserves_ocr_lines()
+    test_estimate_font_size_mm()
+    test_figure_box()
+    test_save_figures_failure_removes_new_files()
+    test_image_and_prompt()
+    test_render_fallback()
+    test_haiku_response()
+    test_no_haiku_cli()
+    test_backfill_existing_haiku_page()
+    test_rebuilds_existing_html_when_inputs_change()
+    test_rebuilds_when_only_orientation_changes()
+    test_rejects_unverified_layout_source()
+    test_missing_key()
+    test_reuse_without_key()
+    test_reuse_rejects_missing_or_invalid_meta()
+    test_reuse_rejects_changed_response()
+    test_reuse_rejects_changed_inputs()
+    test_rebuild_replaces_stale_figures()
+    print("OK")

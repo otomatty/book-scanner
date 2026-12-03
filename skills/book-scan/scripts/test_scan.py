@@ -1,0 +1,432 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "cv2-enumerate-cameras",
+# ]
+# ///
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+from contextlib import nullcontext, redirect_stdout
+from dataclasses import dataclass, field
+from datetime import datetime
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import scan  # noqa: E402
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+
+@dataclass
+class FakeConfig:
+    threshold: float = 0.5
+
+
+@dataclass
+class FakeDecision:
+    state: str
+    capture: bool = False
+    warnings: list[str] = field(default_factory=list)
+    features: dict[str, float] = field(default_factory=dict)
+
+
+class FakeDetector:
+    def __init__(self, decisions):
+        self.decisions = iter(decisions)
+        self.undos = 0
+
+    def update(self, t, small):
+        assert t >= 0
+        assert small.shape == (8, 10, 3)
+        return next(self.decisions)
+
+    def undo_last(self):
+        self.undos += 1
+
+
+def frame(level):
+    return np.full((64, 80, 3), level, dtype=np.uint8)
+
+
+def downscale(image):
+    return image[::8, ::8]
+
+
+def decode(data):
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert image is not None
+    return image
+
+
+def wait_for_shots(scanner, count):
+    with scanner.changed:
+        assert scanner.changed.wait_for(lambda: len(scanner.shots) == count or scanner.error, timeout=5)
+        assert scanner.error is None
+
+
+def test_capture_and_recording():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "example"
+        scanner = scan.Scanner(book, sound=False)
+        decisions = [
+            FakeDecision("no_book"),
+            FakeDecision("captured", True, features={"sharpness": 2.0}),
+            FakeDecision("hand", warnings=["hand"]),
+            FakeDecision("captured", True, features={"sharpness": 3.0}),
+            FakeDecision("same_page"),
+        ]
+        scanner.run(nullcontext(map(frame, [10, 20, 30, 40, 50])),
+                    FakeDetector(decisions), downscale, FakeConfig())
+        assert scanner.error is None
+        raw = book / "raw"
+        assert sorted(path.name for path in raw.iterdir()) == ["0001.jpg", "0002.jpg"]
+        for filename, level in [("0001.jpg", 20), ("0002.jpg", 40)]:
+            image = decode((raw / filename).read_bytes())
+            assert image.shape == (64, 80, 3)
+            assert abs(float(image.mean()) - level) < 1
+
+        result = scanner.summary()
+        assert result["book"] == "example"
+        assert result["count"] == 2
+        assert result["frames"] == 5
+        assert result["states"] == {"no_book": 1, "captured": 2, "hand": 1, "same_page": 1}
+        assert result["warnings"] == {"hand": 1}
+        assert result["record_dropped"] == 0
+        record = book / result["record"]
+        assert record.parent == book / "rec"
+        assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", record.name)
+        assert json.loads((record / "config.json").read_text(encoding="utf-8")) == {"threshold": 0.5}
+        entries = [json.loads(line) for line in (record / "frames.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(entries) == 5
+        for i, (entry, decision) in enumerate(zip(entries, decisions), 1):
+            name = f"{i:06d}.jpg"
+            assert entry == {"i": i, "file": name, "t": entry["t"], **vars(decision)}
+            assert decode((record / name).read_bytes()).shape == (8, 10, 3)
+        assert result["shots"] == [
+            {"file": "0001.jpg", "t": entries[1]["t"], "features": {"sharpness": 2.0}},
+            {"file": "0002.jpg", "t": entries[3]["t"], "features": {"sharpness": 3.0}},
+        ]
+
+
+def test_retake_saved():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        raw = scanner.raw_dir
+        raw.mkdir()
+        (raw / "0003.jpg").write_bytes(b"older scan")
+        detector = FakeDetector([FakeDecision("captured", True)] * 3)
+
+        def frames():
+            for level in (35, 80):
+                yield frame(level)
+                wait_for_shots(scanner, 1)
+                assert scanner.retake() == {"retaken": True, "count": 0}
+                assert not (raw / "0004.jpg").exists()
+            yield frame(140)
+
+        scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None
+        assert detector.undos == 2
+        assert (raw / "0003.jpg").read_bytes() == b"older scan"
+        archive = raw / "_retake"
+        assert abs(float(decode((archive / "0004.jpg").read_bytes()).mean()) - 35) < 1
+        backed_up = list(archive.glob("*/0004.jpg"))
+        assert len(backed_up) == 1
+        assert abs(float(decode(backed_up[0].read_bytes()).mean()) - 80) < 1
+        assert abs(float(decode((raw / "0004.jpg").read_bytes()).mean()) - 140) < 1
+        assert scanner.summary()["retaken"] == ["0004.jpg", "0004.jpg"]
+        assert scanner.status()["shots"] == ["0004.jpg"]
+        assert scanner.summary()["record"] is None
+        assert not (Path(tmp) / "rec").exists()
+
+
+def test_retake_during_save():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        detector = FakeDetector([FakeDecision("captured", True)] * 3)
+        saving = threading.Event()
+        resume = threading.Event()
+        save_jpeg = scan.capture.save_jpeg
+
+        def delayed_save(image, path, quality=95):
+            if not saving.is_set():
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            yield frame(30)
+            assert saving.wait(5)
+            yield frame(60)
+            assert scanner.retake() == {"retaken": True, "count": 0}
+            assert scanner.retake() == {"retaken": True, "count": 0}
+            yield frame(90)
+            resume.set()
+
+        with patch.object(scan.capture, "save_jpeg", delayed_save):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None
+        assert scanner.summary()["retaken"] == ["0002.jpg", "0001.jpg"]
+        assert scanner.status()["shots"] == ["0001.jpg"]
+        assert detector.undos == 2
+        assert [path.name for path in scanner.raw_dir.iterdir()] == ["0001.jpg"]
+        image = decode((scanner.raw_dir / "0001.jpg").read_bytes())
+        assert abs(float(image.mean()) - 90) < 1
+
+
+def test_recording_retake():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, sound=False)
+        detector = FakeDetector([FakeDecision("captured", True)] * 2)
+
+        def frames():
+            yield frame(30)
+            wait_for_shots(scanner, 1)
+            assert scanner.retake() == {"retaken": True, "count": 0}
+            yield frame(80)
+
+        scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None and detector.undos == 1
+        log = book / scanner.summary()["record"] / "frames.jsonl"
+        first, event, second = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert first["i"] == 1 and first["capture"]
+        assert second["i"] == 2 and second["capture"]
+        assert event == {"event": "retake", "before_i": second["i"], "t": event["t"]}
+        assert first["t"] <= event["t"] <= second["t"]
+
+
+def test_recording_overflow():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, sound=False)
+        count = scan.RECORD_QUEUE_SIZE + 4
+        detector = FakeDetector([FakeDecision("no_book")] * count)
+        saving = threading.Event()
+        resume = threading.Event()
+        save_jpeg = scan.capture.save_jpeg
+
+        def delayed_save(image, path, quality=95):
+            if path.name == "000001.jpg":
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            yield frame(0)
+            assert saving.wait(5)
+            for level in range(1, count):
+                yield frame(level)
+            resume.set()
+
+        with patch.object(scan.capture, "save_jpeg", delayed_save):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None
+        result = scanner.summary()
+        assert result["frames"] == count
+        assert result["record_dropped"] == 3
+        log = book / result["record"] / "frames.jsonl"
+        assert [json.loads(line)["i"] for line in log.read_text(encoding="utf-8").splitlines()] == [
+            1, *range(5, count + 1),
+        ]
+
+
+def test_recording_overflow_preserves_captures():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, sound=False)
+        captured = FakeDecision("captured", True)
+        ordinary = FakeDecision("settling")
+        detector = FakeDetector([ordinary, captured, ordinary, captured, ordinary, captured])
+        saving = threading.Event()
+        resume = threading.Event()
+        save_jpeg = scan.capture.save_jpeg
+
+        def delayed_save(image, path, quality=95):
+            if path.name == "000001.jpg":
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            yield frame(0)
+            assert saving.wait(5)
+            for level in range(1, 6):
+                yield frame(level)
+            resume.set()
+
+        with patch.object(scan, "RECORD_QUEUE_SIZE", 2), patch.object(scan.capture, "save_jpeg", delayed_save):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None
+        result = scanner.summary()
+        assert result["frames"] == 6 and result["record_dropped"] == 2
+        log = book / result["record"] / "frames.jsonl"
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert [entry["i"] for entry in entries] == [1, 2, 4, 6]
+        assert [entry["i"] for entry in entries if entry["capture"]] == [2, 4, 6]
+
+
+def test_scan_lock():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "example"
+        lock = book / "scan.lock"
+        with scan.capture.book_lock(book):
+            content = lock.read_text(encoding="utf-8")
+            metadata = json.loads(content)
+            assert metadata["pid"] == os.getpid()
+            assert datetime.fromisoformat(metadata["started_at"]).tzinfo is not None
+            output = io.StringIO()
+            with redirect_stdout(output), patch.object(scan, "make_server") as make_server:
+                assert scan.main(["--books-dir", tmp, "--book", "example", "--no-browser"]) == 1
+                make_server.assert_not_called()
+            error = json.loads(output.getvalue())["error"]
+            assert error.startswith("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）。")
+            assert "scan.lock を削除" in error and tmp not in error
+            assert lock.read_text(encoding="utf-8") == content
+        assert not lock.exists()
+
+        for interruption in (RuntimeError, KeyboardInterrupt):
+            try:
+                with scan.capture.book_lock(book):
+                    raise interruption
+            except interruption:
+                pass
+            assert not lock.exists()
+
+
+def test_shot_does_not_overwrite():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        detector = FakeDetector([FakeDecision("captured", True)] * 2)
+        collision = scanner.raw_dir / "0001.jpg"
+        existing_image = scan.jpeg_bytes(frame(120), 95)
+        publish = scan.capture.publish_no_overwrite
+        attempted = []
+
+        def publish_with_collision(temporary, destination):
+            attempted.append(destination.name)
+            if len(attempted) == 1:
+                assert destination == collision
+                with destination.open("xb") as image:
+                    image.write(existing_image)
+            publish(temporary, destination)
+
+        with patch.object(scan.capture, "publish_no_overwrite", publish_with_collision):
+            scanner.run(nullcontext(map(frame, [30, 80])), detector, downscale, FakeConfig())
+        assert scanner.error is None and collision.read_bytes() == existing_image
+        assert attempted == ["0001.jpg", "0002.jpg", "0003.jpg"]
+        result = scanner.summary()
+        assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
+        assert any("0001.jpg" in note and "0002.jpg" in note for note in result["notes"])
+        for filename, level in [("0002.jpg", 30), ("0003.jpg", 80)]:
+            assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
+
+
+def test_http():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        streaming = threading.Event()
+        detector = FakeDetector([FakeDecision("captured", True, features={"sharpness": 2.0})])
+
+        def frames():
+            yield frame(120)
+            assert streaming.wait(5)
+
+        reader = threading.Thread(
+            target=scanner.run, args=(nullcontext(frames()), detector, downscale, FakeConfig()),
+        )
+        with scan.make_server(scanner, 0) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def request(method, path, **headers):
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    conn.request(method, path, headers=headers)
+                    response = conn.getresponse()
+                    return response.status, response.read()
+                finally:
+                    conn.close()
+
+            try:
+                assert request("GET", "/api/status", Host=f"wrong.test:{server.server_port}")[0] == 403
+                assert request("POST", "/api/stop")[0] == 403
+                assert request("POST", "/api/retake", **{"X-Scan-Token": "wrong"})[0] == 403
+                assert request("GET", "/preview.jpg")[0] == 503
+                assert request("GET", "/thumb/abc.jpg")[0] == 404
+                code, body = request("GET", "/", Host=f"localhost:{server.server_port}")
+                assert code == 200
+                html = body.decode("utf-8")
+                assert "撮影状態を確認できません（再試行中）" in html
+                poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
+                failure = poll.split("} catch {", 1)[1].split("} finally {", 1)[0]
+                assert "let pollFailures = 0;" in html
+                assert "pollFailures = 0;" in poll.split("} catch {", 1)[0]
+                assert "pollFailures += 1;" in failure
+                assert "pollFailures >= 5" in failure
+                assert (
+                    "撮影状態を確認できません。撮影が終了した可能性があります。"
+                    "ターミナルを確認してください（再試行中）"
+                ) in failure
+                assert "finish()" not in failure
+                assert "setTimeout(poll, delay)" in poll
+                token_match = re.search(rb'const token = "([A-Za-z0-9_-]+)";', body)
+                assert token_match is not None
+                token = token_match[1].decode("ascii")
+                code, body = request("GET", "/api/status")
+                assert code == 200
+                assert json.loads(body) == {
+                    "phase": "starting", "state": None, "warnings": [], "count": 0, "shots": [],
+                    "fps": 0.0, "features": {}, "elapsed_s": 0.0,
+                }
+
+                reader.start()
+                wait_for_shots(scanner, 1)
+                code, body = request("GET", "/api/status")
+                assert code == 200
+                status = json.loads(body)
+                assert status["phase"] == "running" and status["state"] == "captured"
+                assert status["count"] == 1 and status["shots"] == ["0001.jpg"]
+                assert status["features"] == {"sharpness": 2.0}
+                code, body = request("GET", "/preview.jpg?v=1")
+                assert code == 200 and decode(body).shape == (8, 10, 3)
+                code, body = request("GET", "/thumb/0001.jpg")
+                assert code == 200 and decode(body).shape[1] == 240
+
+                code, body = request("POST", "/api/retake", **{"X-Scan-Token": token})
+                assert code == 200 and json.loads(body) == {"retaken": True, "count": 0}
+                assert request("GET", "/thumb/0001.jpg")[0] == 404
+                code, body = request("POST", "/api/stop", **{"X-Scan-Token": token})
+                assert code == 200 and json.loads(body) == {"phase": "stopping"}
+                assert scanner.stop_event.is_set()
+                assert scanner.summary()["stopped_by"] == "button"
+            finally:
+                streaming.set()
+                if reader.ident is not None:
+                    reader.join(5)
+                server.shutdown()
+                thread.join()
+        assert scanner.done.is_set() and scanner.error is None
+
+
+if __name__ == "__main__":
+    test_capture_and_recording()
+    test_retake_saved()
+    test_retake_during_save()
+    test_recording_retake()
+    test_recording_overflow()
+    test_recording_overflow_preserves_captures()
+    test_scan_lock()
+    test_shot_does_not_overwrite()
+    test_http()
+    print("OK")

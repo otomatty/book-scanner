@@ -13,8 +13,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -111,11 +114,51 @@ class Camera:
                 return elapsed
 
 
-def is_settled(values: list[float], window: int = 8, tol: float = 1.0) -> bool:
+def is_settled(
+    values: list[float], window: int = 8, tol: float = 1.0, min_level: float = 20.0
+) -> bool:
     if len(values) < window:
         return False
     recent = values[-window:]
-    return max(recent) - min(recent) < tol
+    low = min(recent)
+    return low >= min_level and max(recent) - low < tol
+
+
+@contextmanager
+def book_lock(book_dir: Path):
+    book_dir.mkdir(parents=True, exist_ok=True)
+    path = book_dir / "scan.lock"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            "この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）。"
+            "撮影がすべて終了してもロックが残っている場合は、本のフォルダ内の scan.lock を削除してください。"
+        ) from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as lock:
+            lock.write(json.dumps({
+                "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
+            }) + "\n")
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def publish_no_overwrite(temporary: Path, destination: Path) -> None:
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        output = open(destination, "xb")
+        try:
+            with output, temporary.open("rb") as source:
+                shutil.copyfileobj(source, output)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+    temporary.unlink()
 
 
 def next_index(raw_dir: Path) -> int:
@@ -144,7 +187,18 @@ def capture_one(cam: Camera, raw_dir: Path) -> dict:
     height, width = frame.shape[:2]
     path = raw_dir / f"{next_index(raw_dir):04d}.jpg"
     started = time.perf_counter()
-    nbytes = save_jpeg(frame, path)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(suffix=".tmp", dir=raw_dir)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        nbytes = save_jpeg(frame, temporary)
+        try:
+            publish_no_overwrite(temporary, path)
+        except FileExistsError:
+            raise RuntimeError(f"撮影画像 {path.name} は既に存在します") from None
+    finally:
+        temporary.unlink(missing_ok=True)
     save_ms = (time.perf_counter() - started) * 1000
     return {
         "file": path.name,
@@ -190,8 +244,13 @@ def safe_message(exc: BaseException) -> str:
 
 
 def run(args: argparse.Namespace) -> int:
-    books_dir = resolve_books_dir(args.books_dir)
-    raw_dir = books_dir / args.book / "raw"
+    book_dir = resolve_books_dir(args.books_dir) / args.book
+    with book_lock(book_dir):
+        return _run_locked(args, book_dir)
+
+
+def _run_locked(args: argparse.Namespace, book_dir: Path) -> int:
+    raw_dir = book_dir / "raw"
     total_started = time.perf_counter()
     open_started = time.perf_counter()
     with Camera() as cam:
@@ -211,8 +270,7 @@ def run(args: argparse.Namespace) -> int:
         "shots": shots,
         "total_s": round(time.perf_counter() - total_started, 3),
     }
-    log_path = books_dir / args.book / "capture_log.jsonl"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = book_dir / "capture_log.jsonl"
     with log_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     print(json.dumps(record, ensure_ascii=False, indent=2), flush=True)
