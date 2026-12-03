@@ -19,7 +19,11 @@ import tempfile
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Literal, Sequence
+from statistics import median
+from typing import TYPE_CHECKING, Literal, Sequence
+
+if TYPE_CHECKING:
+    from pypdf import PageObject
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -126,6 +130,37 @@ def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
     return width, height
 
 
+def normalize_page_sizes(pages: Sequence[tuple[str, PageObject]]) -> dict:
+    """ページの内容と用紙枠をその場で調整し、要約を返す。"""
+    from pypdf import Transformation
+    from pypdf.generic import NameObject, RectangleObject
+
+    if not pages:
+        return {"page_size_mm": None, "scaled_pages": []}
+
+    width = median(float(page.mediabox.width) for _, page in pages)
+    height = median(float(page.mediabox.height) for _, page in pages)
+    scaled_pages = []
+    for page_id, page in pages:
+        box = page.mediabox
+        page_width, page_height = float(box.width), float(box.height)
+        scale = 1.0
+        if page_width > width + 0.5 or page_height > height + 0.5:
+            scale = min(width / page_width, height / page_height)
+            scaled_pages.append({"page_id": page_id, "scale": round(scale, 3)})
+        x = (width - page_width * scale) / 2 - float(box.left) * scale
+        y = (height - page_height * scale) / 2 - float(box.bottom) * scale
+        page.add_transformation(Transformation().scale(scale).translate(x, y))
+        for name in ("/MediaBox", "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox"):
+            if name in page:
+                page[NameObject(name)] = RectangleObject((0, 0, width, height))
+
+    return {
+        "page_size_mm": [round(size * 25.4 / 72, 1) for size in (width, height)],
+        "scaled_pages": scaled_pages,
+    }
+
+
 def resolve_books_dir(arg: str | None) -> Path:
     return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
 
@@ -167,6 +202,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または ./books）")
     parser.add_argument("--force", action="store_true", help="互換用の指定。PDF は毎回作り直す")
     parser.add_argument("--output", default="book.pdf", help="pdf/ に保存するファイル名（既定は book.pdf）")
+    parser.add_argument("--keep-page-size", action="store_true", help="ページごとの用紙寸法を維持する")
     return parser.parse_args(argv)
 
 
@@ -314,6 +350,10 @@ def run(args: argparse.Namespace) -> int:
             stale=stale, unrecorded=unrecorded,
         )
 
+    page_size_summary = {"page_size_mm": None, "scaled_pages": []}
+    if not args.keep_page_size:
+        page_size_summary = normalize_page_sizes(list(zip(page_ids, writer.pages, strict=True)))
+
     output = book / "pdf" / args.output
     output.parent.mkdir(exist_ok=True)
     text_chars = {}
@@ -336,6 +376,7 @@ def run(args: argparse.Namespace) -> int:
         "failed": [],
         "pdf": output.relative_to(book).as_posix(),
         "pdf_bytes": pdf_bytes,
+        **page_size_summary,
         "text_chars": text_chars,
         "notes": notes,
         "elapsed_s": round(time.perf_counter() - started, 3),
