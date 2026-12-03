@@ -102,6 +102,8 @@ def test_render_haiku() -> None:
     assert "page.scrollHeight > page.clientHeight + 1" in html
     assert "page.scrollWidth > page.clientWidth + 1" in html
     assert 'page.querySelectorAll("pre, table")' in html
+    assert rebuild.FIT_SCALE_STEP == 0.99
+    assert "scale = Math.max(0.6, scale * 0.99);" in html
     assert "block.scrollWidth > block.clientWidth + 1" in html
     assert 'document.body.dataset.overflow = "1"' in html
     assert "document.body.dataset.fitScale" in html
@@ -126,15 +128,35 @@ def test_haiku_transcriptions_and_code_style() -> None:
     assert "background: #eee; padding: 0.5em; font-family: monospace;" in html
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
     assert (
-        '<pre style="margin-top: 0.816em; margin-left: 2.041em; line-height: 1.102; font-size: 0.70em"'
+        '<pre style="margin-top: 0.316em; margin-left: 2.041em; line-height: 1.102; font-size: 0.70em"'
         ' data-block="2" data-orig="0.2286 0.3429">'
     ) in html
     assert '<code>src/\n├── cart/\n│   &lt;item&gt;&amp;</code></pre>' in html
     assert '<div class="running" data-block="0" data-orig="0.0000 0.0229">章 &amp; 節</div>' in html
     assert (
-        '<div class="running" style="margin-top: 1.429em; margin-left: 1.786em"'
+        '<div class="running" style="margin-top: 0.991em; margin-left: 1.786em"'
         ' data-block="3" data-orig="0.4286 0.4514">142</div>'
     ) in html
+
+
+def test_code_padding_is_subtracted_from_both_adjacent_gaps() -> None:
+    data = {"blocks": [
+        block("paragraph", "l0"),
+        block("code", "l1"),
+        block("paragraph", "l2"),
+    ]}
+    for code_top, next_top, code_margin, next_margin in (
+        (100, 160, "margin-top: 0.622em; ", ' style="margin-top: 0.436em"'),
+        (80, 120, "", ""),
+    ):
+        layout = {"lines": [
+            line(0, "文" * 10, (100, 20, 450, 60)),
+            line(1, "code", (100, code_top, 450, code_top + 20)),
+            line(2, "文" * 10, (100, next_top, 450, next_top + 40)),
+        ]}
+        html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+        assert f'<pre style="{code_margin}line-height: 2.143; font-size: 0.70em" data-block="1"' in html
+        assert f'<p{next_margin} data-block="2"' in html
 
 
 def test_code_review_ignores_whitespace_and_box_drawing() -> None:
@@ -1191,6 +1213,7 @@ if __name__ == "__main__":
     test_transcribed_block_validation()
     test_render_haiku()
     test_haiku_transcriptions_and_code_style()
+    test_code_padding_is_subtracted_from_both_adjacent_gaps()
     test_code_review_ignores_whitespace_and_box_drawing()
     test_missing_code_transcription_uses_ocr_and_is_reported()
     test_missing_running_transcription_requires_ocr_lines()

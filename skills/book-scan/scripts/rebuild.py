@@ -48,6 +48,8 @@ RUNNING_KINDS = ("running_head", "page_number")
 TRANSCRIBED_KINDS = ("code", *RUNNING_KINDS)
 SMALL_TEXT_SCALE = 0.8
 DEFAULT_LINE_HEIGHT = 1.5
+CODE_PADDING_EM = 0.5
+FIT_SCALE_STEP = 0.99
 KINDS = [
     "heading", "paragraph", "list_item", "code", "equation", "table",
     "figure", "caption", "footnote", "page_number", "running_head", "other",
@@ -118,16 +120,16 @@ Promise.all([document.fonts.ready, ...Array.from(document.images, img => img.dec
 </script>
 """
 
-KATEX_SCRIPT = """\
+KATEX_SCRIPT = f"""\
 <script>
-(() => {
+(() => {{
   const style = document.createElement("link");
   style.rel = "stylesheet";
   style.href = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css";
   const script = document.createElement("script");
   script.src = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js";
   const timeout = setTimeout(ready, 10000);
-  function ready() {
+  function ready() {{
     if (window.__pageReady) return;
     clearTimeout(timeout);
     const page = document.querySelector(".page");
@@ -140,38 +142,38 @@ KATEX_SCRIPT = """\
     const originalSize = parseFloat(pageStyle.fontSize);
     const lineHeight = page.style.lineHeight ? parseFloat(pageStyle.lineHeight) : null;
     let scale = 1;
-    while (scale > 0.6 && overflows()) {
-      scale = Math.max(0.6, scale * 0.96);
+    while (scale > 0.6 && overflows()) {{
+      scale = Math.max(0.6, scale * {FIT_SCALE_STEP});
       page.style.fontSize = (originalSize * scale) + "px";
       if (lineHeight !== null) page.style.lineHeight = (lineHeight * scale) + "px";
-    }
+    }}
     if (overflows()) document.body.dataset.overflow = "1";
     document.body.dataset.fitScale = String(scale);
     fitOcrText();
     window.__pageReady = true;
-  }
-  function load(asset) {
-    return new Promise((resolve, reject) => {
+  }}
+  function load(asset) {{
+    return new Promise((resolve, reject) => {{
       asset.onload = resolve;
       asset.onerror = reject;
       document.head.append(asset);
-    });
-  }
-  Promise.all([load(style), load(script)]).then(() => {
+    }});
+  }}
+  Promise.all([load(style), load(script)]).then(() => {{
     if (window.__pageReady) return;
-    for (const el of document.querySelectorAll(".math")) {
+    for (const el of document.querySelectorAll(".math")) {{
       const rendered = document.createElement("div");
-      window.katex.render(el.dataset.latex, rendered, {displayMode: true, throwOnError: false});
-      if (!rendered.querySelector(".katex-error")) {
+      window.katex.render(el.dataset.latex, rendered, {{displayMode: true, throwOnError: false}});
+      if (!rendered.querySelector(".katex-error")) {{
         el.replaceChildren(...rendered.childNodes);
-      }
-    }
-  }).catch(() => {}).then(() => {
+      }}
+    }}
+  }}).catch(() => {{}}).then(() => {{
     // 画像とフォントの寸法が決まってから、はみ出しを測る。
-    const images = Array.from(document.images, img => img.decode().catch(() => {}));
+    const images = Array.from(document.images, img => img.decode().catch(() => {{}}));
     return Promise.all([document.fonts.ready, ...images]);
-  }).then(ready, ready);
-})();
+  }}).then(ready, ready);
+}})();
 </script>
 """
 
@@ -192,7 +194,7 @@ FLOW_CSS = f"""\
 .running {{ color: #666; }}
 .running-row {{ position: relative; flex: none; }}
 .running-row > .running {{ position: absolute; top: 0; white-space: nowrap; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 0.5em; font-family: monospace; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: {CODE_PADDING_EM}em; font-family: monospace; }}
 table {{ border-collapse: collapse; }}
 td {{ border: 1px solid #888; padding: 0.1em 0.3em; }}
 .ocr-figure {{ position: relative; max-width: 100%; container-type: inline-size; }}
@@ -838,6 +840,7 @@ def render_haiku(
         row_height_em = math.ceil(1000 * line_height_mm / page_font_mm) / 1000
     for group, indices in indices_by_group.items():
         previous_bottom = None
+        previous_code_padding = 0.0
         for row in _running_rows(indices, blocks, bounds):
             index = row[0]
             kind = blocks[index]["kind"]
@@ -858,12 +861,15 @@ def render_haiku(
                     styles.append(f"font-size: {font_scale:.2f}em")
                     line_height = _own_line_height(line_boxes, pitch, block_font_px, minimum=1.15)
                     styles.append(f"line-height: {line_height:.3f}")
+            code_padding = CODE_PADDING_EM * block_font_px if kind == "code" else 0.0
             if top is not None:
                 if previous_bottom is not None:
-                    gap = max(0, min(4 * pitch, top - previous_bottom - line_gap))
+                    gap = min(4 * pitch, top - previous_bottom - line_gap)
+                    gap = max(0, gap - previous_code_padding - code_padding)
                     if gap:
                         styles.insert(1 if grouped else 0, f"margin-top: {gap / block_font_px:.3f}em")
                 previous_bottom = bottom
+            previous_code_padding = code_padding
             if not grouped:
                 markup = render_block(index, styles)
             else:
