@@ -19,6 +19,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime
 from html import escape
 from html.parser import HTMLParser
@@ -34,12 +35,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
+FIGURE_JPEG_QUALITY = 90
 HAIKU_USD_PER_MTOK_IN = 0.10
 HAIKU_USD_PER_MTOK_OUT = 0.50
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 ALNUM_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
 ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+HEADING_NUMBER_RE = re.compile(r"^([0-9０-９]+(?:[.．][0-9０-９]+)*[.．]?)(?=[^\s\d.．\-－−])")
+BODY_KINDS = ("paragraph", "list_item")
+TRANSCRIBED_KINDS = ("code", "running_head", "page_number")
 KINDS = [
     "heading", "paragraph", "list_item", "code", "equation", "table",
     "figure", "caption", "footnote", "page_number", "running_head", "other",
@@ -47,6 +52,7 @@ KINDS = [
 BLOCK_PROPERTIES = {
     "kind": {"type": "string", "enum": KINDS},
     "line_ids": {"type": "array", "items": {"type": "string"}},
+    "text": {"type": "string"},
     "heading_level": {"type": "integer"},
     "latex": {"type": "string"},
     "table_rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
@@ -77,6 +83,9 @@ heading_level は見出しなら 1〜4、それ以外は 0 にしてください
 表はセルの文字を table_rows の二次元配列に入れ、それ以外は空配列にしてください。
 写真、図版、グラフは figure にし、図の中の文字も含めた矩形を box に入れてください。
 box は送った画像の画素座標 [x0,y0,x1,y1] です。figure と table には必ず入れ、ほかの領域で分からない場合は空配列にしてください。
+コードは画像に印刷されているとおりに text に書き起こしてください。字下げの空白、木構造の罫線（├ └ │ ─ など）、記号を省かず、行は改行（\\n）で区切ってください。対応する OCR 行は line_ids で参照してください。
+柱（ページ上部の章名や節名）とページ番号は、OCR の行がなくても画像から読み、それぞれ 1 つの領域にして text に文字を、box に矩形を入れてください。対応する OCR 行がなければ line_ids は空配列にしてください。
+code、running_head、page_number 以外の text は空文字にしてください。
 """
 
 OCR_SCRIPT = """\
@@ -124,11 +133,14 @@ KATEX_SCRIPT = """\
       page.scrollHeight > page.clientHeight + 1 ||
       page.scrollWidth > page.clientWidth + 1 ||
       blocks.some(block => block.scrollWidth > block.clientWidth + 1);
-    const originalSize = parseFloat(getComputedStyle(page).fontSize);
+    const pageStyle = getComputedStyle(page);
+    const originalSize = parseFloat(pageStyle.fontSize);
+    const lineHeight = page.style.lineHeight ? parseFloat(pageStyle.lineHeight) : null;
     let scale = 1;
     while (scale > 0.6 && overflows()) {
       scale = Math.max(0.6, scale * 0.96);
       page.style.fontSize = (originalSize * scale) + "px";
+      if (lineHeight !== null) page.style.lineHeight = (lineHeight * scale) + "px";
     }
     if (overflows()) document.body.dataset.overflow = "1";
     document.body.dataset.fitScale = String(scale);
@@ -166,13 +178,14 @@ body { margin: 0; }
 .page { position: relative; box-sizing: border-box; overflow: hidden; }
 """
 FLOW_CSS = """\
-.page { line-height: 1.5; }
-.page p, .page h1, .page h2, .page h3, .page h4, .page pre, .page figure { margin: 0 0 0.5em; }
-.li { padding-left: 1em; }
+.page { display: flex; flex-direction: column; line-height: 1.5; }
+.page > *, .footnotes > * { flex: none; margin: 0; }
+.page > table { align-self: flex-start; }
+.page > .footnotes { margin-top: auto; border-top: 0.2mm solid #888; }
 .caption, .footnote, .running { font-size: 0.8em; }
 .running { color: #666; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-table { border-collapse: collapse; margin-bottom: 0.5em; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 0.5em; font-family: monospace; }
+table { border-collapse: collapse; }
 td { border: 1px solid #888; padding: 0.1em 0.3em; }
 .ocr-figure { position: relative; max-width: 100%; container-type: inline-size; }
 .ocr-figure img { width: 100%; height: auto; display: block; }
@@ -264,6 +277,9 @@ def valid_blocks(data: object) -> bool:
             return False
         kind = block["kind"]
         if kind not in KINDS or not _array_of(block["line_ids"], str):
+            return False
+        text = block["text"]
+        if not isinstance(text, str) or (kind not in TRANSCRIBED_KINDS and text):
             return False
         level = block["heading_level"]
         if type(level) is not int or level not in (range(1, 5) if kind == "heading" else (0,)):
@@ -404,12 +420,14 @@ def save_figures(
             if x1 - x0 < 20 or y1 - y0 < 20:
                 notes.append(f"{page_id}: 領域 {index + 1} の図は幅または高さが 20px 未満")
                 continue
-            ok, png = cv2.imencode(".png", image[y0:y1, x0:x1])
+            ok, jpeg = cv2.imencode(
+                ".jpg", image[y0:y1, x0:x1], [cv2.IMWRITE_JPEG_QUALITY, FIGURE_JPEG_QUALITY],
+            )
             if not ok:
-                raise ValueError("図を PNG に符号化できませんでした")
-            data = png.tobytes()
+                raise ValueError("図を JPEG に符号化できませんでした")
+            data = jpeg.tobytes()
             digest = hashlib.sha256(data).hexdigest()[:12]
-            name = f"{page_id}-fig{len(figures) + 1}-{digest}.png"
+            name = f"{page_id}-fig{len(figures) + 1}-{digest}.jpg"
             path = directory / name
             if not path.is_file():
                 directory.mkdir(parents=True, exist_ok=True)
@@ -431,7 +449,7 @@ def remove_files(paths: list[Path]) -> None:
 
 
 def remove_stale_figures(directory: Path, page_id: str, keep: set[str]) -> None:
-    pattern = re.compile(rf"{re.escape(page_id)}-fig\d+(-[0-9a-f]{{12}})?\.png")
+    pattern = re.compile(rf"{re.escape(page_id)}-fig\d+(?:-[0-9a-f]{{12}})?\.(?:png|jpg)")
     try:
         names = [entry.name for entry in directory.iterdir()]
     except OSError:
@@ -451,37 +469,41 @@ def _join_lines(texts: list[str]) -> str:
     return "".join(parts)
 
 
-def _block_html(block: dict, texts: list[str]) -> str:
+def _block_html(block: dict, texts: list[str], styles: list[str]) -> str:
     kind = block["kind"]
-    joined = escape(_join_lines(texts))
+    text = _join_lines(texts)
+    if kind == "heading":
+        text = HEADING_NUMBER_RE.sub(r"\1　", text)
+    joined = escape(text)
+    style = f' style="{"; ".join(styles)}"' if styles else ""
     if kind == "heading":
         level = block["heading_level"]
-        return f"<h{level}>{joined}</h{level}>"
+        return f"<h{level}{style}>{joined}</h{level}>"
     if kind == "code":
-        code = escape("\n".join(texts))
-        return f"<pre><code>{code}</code></pre>"
+        code = escape(block["text"] or "\n".join(texts))
+        return f"<pre{style}><code>{code}</code></pre>"
     if kind == "equation":
         if not block["latex"].strip():
             equation_text = "<br>".join(escape(text) for text in texts)
-            return f"<p>{equation_text}</p>"
+            return f"<p{style}>{equation_text}</p>"
         latex = escape(block["latex"])
-        return f'<div class="math" data-latex="{latex}"><span class="ocr">{joined}</span></div>'
+        return f'<div class="math"{style} data-latex="{latex}"><span class="ocr">{joined}</span></div>'
     if kind == "table":
         if not any(cell.strip() for row in block["table_rows"] for cell in row):
             table_text = "<br>".join(escape(text) for text in texts)
-            return f'<p class="table-text">{table_text}</p>'
+            return f'<p class="table-text"{style}>{table_text}</p>'
         rows = []
         for row in block["table_rows"]:
             cells = "".join(f"<td>{escape(cell)}</td>" for cell in row)
             rows.append(f"<tr>{cells}</tr>")
-        return "<table>" + "".join(rows) + "</table>"
+        return f"<table{style}>" + "".join(rows) + "</table>"
     if kind == "figure":
-        return f"<p>{joined}</p>" if joined else ""
+        return f"<p{style}>{joined}</p>" if joined else ""
     if kind in ("running_head", "page_number"):
-        return f'<div class="running">{joined}</div>'
+        return f'<div class="running"{style}>{escape(block["text"]) or joined}</div>'
     css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
     attribute = f' class="{css_class}"' if css_class else ""
-    return f"<p{attribute}>{joined}</p>"
+    return f"<p{attribute}{style}>{joined}</p>"
 
 
 def _ocr_span(
@@ -512,6 +534,7 @@ def _ocr_span(
 
 def _figure_html(
     figure: tuple[str, float], lines: list[dict], crop: tuple[int, int, int, int],
+    styles: list[str],
 ) -> str:
     name, width = figure
     x0, y0, x1, y1 = crop
@@ -526,8 +549,9 @@ def _figure_html(
             box = (left - x0, top - y0, right - x0, bottom - y0)
             overlays.append(_ocr_span(line, box, crop_size=(x1 - x0, y1 - y0)))
     image = f'<img src="../figures/{escape(name)}">'
+    style = "; ".join([f"width: {width:.2f}mm", *styles])
     return (
-        f'<figure class="ocr-figure" style="width: {width:.2f}mm">'
+        f'<figure class="ocr-figure" style="{style}">'
         f'{image}{"".join(overlays)}</figure>{"".join(hidden)}'
     )
 
@@ -589,6 +613,57 @@ def _page_style(boxes: list[tuple[int, int, int, int]], font_size: float, width:
     return f" padding: {padding_mm}; font-size: {font_size:.2f}mm;"
 
 
+def _median_line_height(boxes: list[list[int]]) -> float:
+    heights = [y1 - y0 for _, y0, _, y1 in boxes if y1 > y0]
+    return median(heights) if heights else 0
+
+
+def _line_pitch(body_blocks: list[list[dict]], font_px: float) -> float | None:
+    pitches = []
+    for lines in body_blocks:
+        for previous, current in zip(lines, lines[1:]):
+            _, y0, _, y1 = previous["box"]
+            pitch = current["box"][1] - y0
+            if y1 > y0 and 0.8 * (y1 - y0) <= pitch <= 3 * (y1 - y0):
+                pitches.append(pitch)
+    if not pitches:
+        return None
+    return max(1.2 * font_px, min(2.2 * font_px, median(pitches)))
+
+
+def _block_text_styles(
+    kind: str, boxes: list[list[int]], body_left: float, body_height: float, font_px: float,
+) -> list[str]:
+    if not boxes or kind == "figure":
+        return []
+    styles = []
+    lefts = [box[0] for box in boxes]
+    offset = min(lefts) - body_left
+    if offset >= 0.7 * font_px:
+        styles.append(f"margin-left: {offset / PX_PER_MM:.2f}mm")
+    if len(lefts) > 1:
+        indent = lefts[0] - median(lefts[1:])
+        if kind == "paragraph" and indent >= 0.5 * font_px:
+            styles.append("text-indent: 1em")
+        if kind == "list_item" and indent < 0:
+            hanging = -indent / PX_PER_MM
+            styles.extend([f"padding-left: {hanging:.2f}mm", f"text-indent: -{hanging:.2f}mm"])
+    if kind == "heading" and body_height:
+        ratio = _median_line_height(boxes) / body_height
+        if ratio >= 1.15:
+            styles.append(f"font-size: {min(ratio, 2):.2f}em")
+    return styles
+
+
+def _code_styles(boxes: list[list[int]], body_height: float, body_pitch: float) -> list[str]:
+    pitches = [current[1] - previous[1] for previous, current in zip(boxes, boxes[1:])
+               if current[1] > previous[1]]
+    pitch = median(pitches) if pitches else body_pitch
+    height = _median_line_height(boxes)
+    ratio = min(1.2, max(0.7, height / body_height)) if height and body_height else 1.0
+    return [f"line-height: {pitch / PX_PER_MM:.2f}mm", f"font-size: {ratio:.2f}em"]
+
+
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
@@ -597,9 +672,9 @@ def render_haiku(
     lines = {line["id"]: line for line in layout["lines"]}
     placed = set()
     unknown = set()
-    content = []
-    body_lines = []
-    for index, block in enumerate(data["blocks"]):
+    blocks = data["blocks"]
+    lines_by_block = []
+    for block in blocks:
         block_lines = []
         for line_id in block["line_ids"]:
             if line_id not in lines:
@@ -608,28 +683,94 @@ def render_haiku(
             if line_id in placed:
                 continue
             placed.add(line_id)
-            line = lines[line_id]
-            block_lines.append(line)
-            if block["kind"] in ("paragraph", "list_item"):
-                body_lines.append(line)
-        if index in figures:
-            crop = source_box(block["box"], scale, width, height)
-            content.append(_figure_html(figures[index], block_lines, crop))
+            block_lines.append(lines[line_id])
+        lines_by_block.append(block_lines)
+    body_blocks = [
+        block_lines for block, block_lines in zip(blocks, lines_by_block)
+        if block["kind"] in BODY_KINDS
+    ]
+    body_lines = [line for block_lines in body_blocks for line in block_lines]
+    body_boxes = [line["box"] for line in body_lines]
+    font_size = estimate_font_size_mm(body_lines)
+    font_px = font_size * PX_PER_MM
+    body_height = _median_line_height(body_boxes)
+    # Use the lower quartile so that indented lines do not pull the left edge to the right.
+    body_lefts = sorted(box[0] for box in body_boxes)
+    body_left = body_lefts[(len(body_lefts) - 1) // 4] if body_lefts else None
+    measured_pitch = _line_pitch(body_blocks, font_px)
+    pitch = measured_pitch if measured_pitch is not None else 1.5 * font_px
+    line_gap = pitch - (body_height or font_px)
+
+    content, footnotes = [], []
+    previous_bottom = {False: None, True: None}
+    for index, (block, block_lines) in enumerate(zip(blocks, lines_by_block)):
+        kind = block["kind"]
+        crop = source_box(block["box"], scale, width, height) if len(block["box"]) == 4 else None
+        line_boxes = [line["box"] for line in block_lines]
+        styles = []
+        if body_left is not None:
+            styles = _block_text_styles(kind, line_boxes, body_left, body_height, font_px)
+        if kind == "code":
+            styles.extend(_code_styles(line_boxes, body_height, pitch))
+        is_footnote = kind == "footnote"
+        if kind in ("figure", "table") and crop is not None:
+            top, bottom = crop[1], crop[3]
+        elif line_boxes:
+            top, bottom = line_boxes[0][1], line_boxes[-1][3]
+        elif crop is not None:
+            top, bottom = crop[1], crop[3]
         else:
-            content.append(_block_html(block, [line["text"] for line in block_lines]))
+            top = bottom = None
+        if top is not None:
+            previous = previous_bottom[is_footnote]
+            if previous is not None:
+                gap = max(0, min(4 * pitch, top - previous - line_gap))
+                if gap:
+                    styles.insert(0, f"margin-top: {gap / PX_PER_MM:.2f}mm")
+            previous_bottom[is_footnote] = bottom
+        if index in figures:
+            assert crop is not None
+            markup = _figure_html(figures[index], block_lines, crop, styles)
+        else:
+            markup = _block_html(block, [line["text"] for line in block_lines], styles)
+        (footnotes if is_footnote else content).append(markup)
     unplaced = [line["text"] for line_id, line in lines.items() if line_id not in placed]
     if unplaced:
         content.append(f'<p class="unplaced">{escape(_join_lines(unplaced))}</p>')
         notes.append(f"{page_id}: 未配置の OCR 行が {len(unplaced)} 件")
     if unknown:
         notes.append(f"{page_id}: 存在しない line_id が {len(unknown)} 件")
+    if footnotes:
+        content.append('<div class="footnotes">\n' + "\n".join(footnotes) + "\n</div>")
     boxes = [tuple(line["box"]) for line in layout["lines"]]
     boxes.extend(
         source_box(block["box"], scale, width, height)
-        for block in data["blocks"] if len(block["box"]) == 4
+        for block in blocks if len(block["box"]) == 4
     )
-    style = _page_style(boxes, estimate_font_size_mm(body_lines), width, height)
+    style = _page_style(boxes, font_size, width, height)
+    if measured_pitch is not None:
+        style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"
     return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
+
+
+def _normalize_code(text: str) -> str:
+    return re.sub(r"[\s\u2500-\u257f]", "", unicodedata.normalize("NFKC", text))
+
+
+def _code_review(page_id: str, layout: dict, blocks: list[dict]) -> list[dict]:
+    lines = {line["id"]: line["text"] for line in layout["lines"]}
+    review = []
+    for index, block in enumerate(blocks, start=1):
+        if block["kind"] != "code" or not block["text"]:
+            continue
+        ocr = _normalize_code("\n".join(lines[line_id] for line_id in block["line_ids"] if line_id in lines))
+        haiku = _normalize_code(block["text"])
+        if ocr != haiku:
+            review.append({
+                "page": page_id, "block": index, "reason": "code_text_differs",
+                "ocr_chars": len(ocr), "haiku_chars": len(haiku),
+            })
+    return review
 
 
 def render_fallback(
@@ -800,6 +941,7 @@ def run(args: argparse.Namespace) -> int:
     if pages:
         html_dir.mkdir(parents=True, exist_ok=True)
     rebuilt, reused, fallback, failed = [], [], [], []
+    review = []
     figures, input_tokens, output_tokens = 0, 0, 0
     for page_id in pages:
         html_path = html_dir / f"{page_id}.html"
@@ -889,6 +1031,7 @@ def run(args: argparse.Namespace) -> int:
             fallback.append({"page": page_id, "reason": fallback_reason})
         else:
             rebuilt.append(page_id)
+            review.extend(_code_review(page_id, layout, data["blocks"]))
             if used_saved:
                 reused.append(page_id)
             figures += len(crops)
@@ -901,6 +1044,7 @@ def run(args: argparse.Namespace) -> int:
         "fallback_written": fallback_written,
         "skipped": skipped,
         "failed": failed,
+        "review": review,
         "figures": figures,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
