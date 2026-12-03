@@ -102,17 +102,12 @@ def blur_score(image: np.ndarray) -> float:
     return float(np.clip(max(bvv, bvh), 0.0, 1.0))
 
 
-def measure_book(paper: np.ndarray, close_px: int) -> tuple[float, float, int]:
-    """最大成分の穴を埋めて面積率と矩形充填率を求め、画面端への接触数を返す。"""
-    kernel = np.ones((close_px, close_px), dtype=np.uint8)
-    closed = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, kernel)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
-    if count == 1:
-        return 0.0, 0.0, 0
-
-    largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
-    x, y, width, height, _ = map(int, stats[largest])
-    component = (labels[y:y + height, x:x + width] == largest).astype(np.uint8)
+def _measure_component(
+    labels: np.ndarray, stats_row: np.ndarray, label: int, frame_shape: tuple[int, int]
+) -> tuple[float, float, int]:
+    """1 成分の穴を埋めた面積(画素数)、矩形充填率、画面端に接する辺の数を返す。"""
+    x, y, width, height, _ = map(int, stats_row)
+    component = (labels[y:y + height, x:x + width] == label).astype(np.uint8)
     contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     contour = max(contours, key=cv2.contourArea)
     filled = np.zeros_like(component)
@@ -120,9 +115,46 @@ def measure_book(paper: np.ndarray, close_px: int) -> tuple[float, float, int]:
     area = cv2.countNonZero(filled)
     _, (rect_width, rect_height), _ = cv2.minAreaRect(contour)
     rect_area = rect_width * rect_height
-    frame_height, frame_width = paper.shape
+    frame_height, frame_width = frame_shape
     sides = sum((x <= 1, y <= 1, frame_width - x - width <= 1, frame_height - y - height <= 1))
-    return area / paper.size, area / rect_area if rect_area else 0.0, sides
+    return float(area), area / rect_area if rect_area else 0.0, sides
+
+
+def measure_book(
+    paper: np.ndarray,
+    close_px: int,
+    area_min: float = 0.0,
+    fill_min: float = 0.0,
+    sides_max: int = 4,
+) -> tuple[float, float, int]:
+    """成分の穴を埋めて面積率と矩形充填率を求め、画面端への接触数を返す。
+
+    面積の大きい順に見て、本の条件を満たす最初の成分の値を返す。
+    満たす成分がなければ最大の成分の値を返す。
+    """
+    kernel = np.ones((close_px, close_px), dtype=np.uint8)
+    closed = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+    if count == 1:
+        return 0.0, 0.0, 0
+
+    order = 1 + np.argsort(-stats[1:, cv2.CC_STAT_AREA], kind="stable")
+    first: tuple[float, float, int] | None = None
+    for label in order:
+        label = int(label)
+        row = stats[label]
+        if first is not None and (
+            int(row[cv2.CC_STAT_WIDTH]) * int(row[cv2.CC_STAT_HEIGHT]) < area_min * paper.size
+        ):
+            break
+        area, fill, sides = _measure_component(labels, row, label, paper.shape)
+        measured = (area / paper.size, fill, sides)
+        if first is None:
+            first = measured
+        if measured[0] >= area_min and fill >= fill_min and sides <= sides_max:
+            return measured
+    assert first is not None
+    return first
 
 
 @dataclass
@@ -226,7 +258,13 @@ class Detector:
             hsv, (0, 0, config.paper_v_min + 1), (180, config.paper_s_max - 1, 255)
         )
         paper_count = cv2.countNonZero(paper)
-        book_area, book_fill, book_sides = measure_book(paper, config.book_close_px)
+        book_area, book_fill, book_sides = measure_book(
+            paper,
+            config.book_close_px,
+            area_min=config.book_area_min,
+            fill_min=config.book_fill_min,
+            sides_max=config.book_sides_max,
+        )
         features = {
             "brightness": cv2.mean(gray)[0],
             "paper_frac": paper_count / gray.size,

@@ -120,6 +120,34 @@ def test_measure_book() -> None:
     assert sides == 2
 
 
+def test_book_beside_bright_floor_band() -> None:
+    config = detect.Config(dark_max=20)
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    frame[30:210, 140:260] = 240
+    frame[230:, :] = 240
+    paper = frame[:, :, 0]
+    area, fill, sides = detect.measure_book(paper, config.book_close_px)
+    assert sides == 3
+    area, fill, sides = detect.measure_book(
+        paper,
+        config.book_close_px,
+        area_min=config.book_area_min,
+        fill_min=config.book_fill_min,
+        sides_max=config.book_sides_max,
+    )
+    assert np.isclose(area, 120 * 180 / (300 * 400))
+    assert fill >= 0.9
+    assert sides == 0
+
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert any(d.capture for d in decisions)
+
+    floor_only = np.zeros_like(frame)
+    floor_only[230:, :] = 240
+    decisions = hold(detect.Detector(config), floor_only, 0)
+    assert all(d.state == "no_book" and not d.capture and d.warnings == ["edge"] for d in decisions)
+
+
 def test_book_with_dark_figure() -> None:
     frame = np.zeros((120, 160, 3), dtype=np.uint8)
     frame[22:98, 42:118] = 255
@@ -389,6 +417,7 @@ if __name__ == "__main__":
     test_bright_floor()
     test_book_at_frame_edge()
     test_measure_book()
+    test_book_beside_bright_floor_band()
     test_book_with_dark_figure()
     test_dark_and_no_book()
     test_hand()
