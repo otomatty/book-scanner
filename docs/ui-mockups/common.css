@@ -410,7 +410,7 @@ button.approve:not(:disabled):hover, .approve.button:hover { background: #1b5145
 .queue-item[aria-current="true"] { background: #e1eee7; border-color: #2d7463; }
 .verdict { display: inline-block; padding: .08rem .32rem; border-radius: 4px; color: #495651; background: #e1e7e2; font-size: .72rem; white-space: nowrap; }
 .verdict[data-verdict="o"] { background: #dfefe4; color: #175448; }
-.verdict[data-verdict="r"] { background: #f9e5da; color: #803921; }
+.verdict[data-verdict="recheck"] { background: #e3ecf5; color: #274f73; }
 .verdict[data-verdict="p"] { background: #f4edce; color: #614c19; }
 .verdict[data-verdict="s"] { background: #f4edce; color: #614c19; }
 .summary-button { font-size: .71rem; padding: .1rem .35rem; margin-top: .15rem; }

@@ -391,14 +391,15 @@
     page: ["ページ番号を確認", "ページ番号の位置を元ページと照合してください。"]
   };
   const issue = (type, x, y, w, h, label) => ({
-    label: label || issueTypes[type][0], detail: issueTypes[type][1], x, y, w, h
+    type, label: label || issueTypes[type][0], detail: issueTypes[type][1], x, y, w, h
   });
   const symbols = ["①", "②", "③", "④", "⑤"];
   const reviewPages = [
     { page: 18, issues: [] },
-    { page: 19, issues: [issue("image", 8, 12, 84, 81)] },
+    { page: 19, issues: [issue("image")] },
     { page: 20, issues: [issue("low", 8, 40, 84, 6, "OCR の信頼度が低い行 5")] },
     { page: 21, issues: [] },
+    { page: 22, issues: [] },
     { page: 23, issues: [issue("rewrite", 8, 20, 84, 9, "本文を書き換え 2 か所"), issue("rewrite", 8, 68, 84, 9), issue("blur")] },
     { page: 24, issues: [issue("skip", 76, 91, 18, 7)] },
     { page: 25, issues: [issue("figure", 14, 44, 72, 17)] },
@@ -406,7 +407,8 @@
     { page: 27, issues: [issue("caption", 30, 60, 40, 5)] },
     { page: 28, issues: [issue("code", 9, 75, 82, 12)] },
     { page: 29, issues: [issue("page", 76, 91, 18, 7)] },
-    { page: 30, issues: [] }
+    { page: 30, issues: [] },
+    { page: 31, issues: [] }
   ].map((entry) => {
     const number = Math.floor(entry.page / 2) + 1;
     const side = entry.page % 2 ? "right" : "left";
@@ -416,18 +418,39 @@
     return { ...entry, issues, number, side, name: spreadName(number) + (side === "right" ? "R" : "L") };
   });
   const flagged = reviewPages.filter((entry) => entry.issues.length);
-  const results = { o: "OK", r: "撮り直し済み", s: "あとで", p: "撮り直し待ち" };
+  const results = { o: "OK", s: "あとで", p: "撮り直し待ち" };
 
   function runReview() {
     const overlay = screen === "review-b";
     const verdicts = new Map();
     const saved = params.get("results") || "";
-    flagged.forEach((entry, index) => {
+    const savedPages = saved.length === reviewPages.length ? reviewPages : flagged;
+    savedPages.forEach((entry, index) => {
       if (Object.prototype.hasOwnProperty.call(results, saved[index])) verdicts.set(entry.page, saved[index]);
     });
+    const retakes = new Map();
+    for (const item of params.get("retaken")?.split(",") || []) {
+      const [number, count] = item.split(":").map(Number);
+      if (Number.isSafeInteger(count) && count > 0 && reviewPages.some((entry) => entry.number === number)) {
+        retakes.set(number, count);
+      }
+    }
+    const needsReview = (entry) => entry.issues.length > 0 || retakes.has(entry.number) || verdicts.has(entry.page);
+    const queuePages = () => reviewPages.filter(needsReview);
+    const isRecheck = (entry) => retakes.has(entry.number) && !verdicts.has(entry.page);
+    const imageSeed = (entry) => entry.page + 100 * (retakes.get(entry.number) || 0);
+    const pageIssues = (entry) => retakes.has(entry.number)
+      ? entry.issues.filter((item) => item.type !== "blur")
+      : entry.issues;
     let showAll = params.get("scope") === "all";
     let current = reviewPages.find((entry) => entry.page === Number(params.get("page"))) || flagged[0];
-    if (!showAll && !current.issues.length) current = flagged[0];
+    const cancelled = params.get("cancelled") === "1";
+    if (params.get("done") === "1") {
+      retakes.set(current.number, (retakes.get(current.number) || 0) + 1);
+      for (const entry of reviewPages) {
+        if (entry.number === current.number) verdicts.delete(entry.page);
+      }
+    } else if (!showAll && !cancelled && !needsReview(current)) current = flagged[0];
     let format = "html";
     let mode = "split";
     if (overlay) mode = "slider";
@@ -490,14 +513,15 @@
 
     const retakeDialog = get("#retake-dialog");
     const summaryDialog = get("#summary-dialog");
-    const visiblePages = () => showAll ? reviewPages : flagged;
+    const visiblePages = () => showAll ? reviewPages : queuePages();
 
     function retakeUrl(entry) {
       const query = new URLSearchParams({
         from: screen, page: entry.page, spread: entry.number,
-        results: flagged.map((item) => verdicts.get(item.page) || "-").join(""),
+        results: reviewPages.map((item) => verdicts.get(item.page) || "-").join(""),
+        retaken: [...retakes].map(([number, count]) => `${number}:${count}`).join(","),
         scope: showAll ? "all" : "flagged",
-        reason: entry.issues.some((item) => item.label.startsWith("ぼけ")) ? "blur" : "review"
+        reason: pageIssues(entry).some((item) => item.type === "blur") ? "blur" : "review"
       });
       return `scan-retake.html?${query}`;
     }
@@ -509,10 +533,9 @@
 
     function paperLayers(entry, kind) {
       const original = kind === "original";
-      const photo = dummyPage({ seed: entry.page, side: entry.side, figure: true, heading: true,
-        variant: original ? "photo" : "rebuild" });
-      const rebuild = entry.issues.some((item) => item.label.startsWith("再現できず"))
-        ? `<img src="${dummyPage({ seed: entry.page, side: entry.side, variant: "photo" })}" alt="画像によるダミーの再現">`
+      const photo = dummyPage({ seed: imageSeed(entry), side: entry.side, variant: "photo" });
+      const rebuild = pageIssues(entry).some((item) => item.type === "image")
+        ? `<img src="${photo}" alt="画像によるダミーの再現">`
         : `<div class="rebuild-page">
             <div class="paper-running">ダミーのページ</div>
             <div class="paper-heading">ダミーの見出し</div>
@@ -528,7 +551,7 @@
     }
 
     function markers(entry) {
-      return entry.issues.map((item, index) => item.marker ?
+      return pageIssues(entry).map((item, index) => item.marker ?
         `<button class="issue-marker" type="button" data-issue="${index}"
           aria-label="${item.marker} ${item.label}" aria-pressed="false"
           style="--x:${item.x}%;--y:${item.y}%;--w:${item.w}%;--h:${item.h}%"><span>${item.marker}</span></button>` : "").join("");
@@ -550,6 +573,7 @@
 
     function renderComparison() {
       const compare = get("#compare");
+      spaceHeld = false;
       compare.className = `compare compare-${mode}`;
       if (mode === "split") {
         compare.innerHTML = `<article class="compare-pane"><header><h2>元ページ（補正済み）</h2></header>${paper(current, "original")}</article>
@@ -575,7 +599,7 @@
       if (!overlay) return;
       const button = get('[data-action="unzoom"]');
       button.hidden = !zoomed;
-      const selectedIssue = current.issues[selected];
+      const selectedIssue = pageIssues(current)[selected];
       app.querySelectorAll(".paper-zoom").forEach((layer) => {
         layer.classList.toggle("zoomed", zoomed);
         if (zoomed && selectedIssue) {
@@ -589,13 +613,15 @@
     }
 
     function renderQueue() {
-      get("#queue-count").textContent = `${verdicts.size} / ${flagged.length} 判定済み`;
-      get('[data-action="summary"]').hidden = verdicts.size < flagged.length;
-      get("#queue-items").innerHTML = flagged.map((entry) => {
+      const queue = queuePages();
+      get("#queue-count").textContent = `${verdicts.size} / ${queue.length} 判定済み`;
+      get('[data-action="summary"]').hidden = verdicts.size < queue.length;
+      get("#queue-items").innerHTML = queue.map((entry) => {
         const verdict = verdicts.get(entry.page);
+        const recheck = isRecheck(entry);
         return `<button type="button" class="queue-item" data-page="${entry.page}" aria-current="${entry === current ? "true" : "false"}">
-          <img src="${dummyPage({ seed: entry.page, side: entry.side })}" alt="">
-          <span><strong>${entry.name}</strong><span class="verdict" data-verdict="${verdict || ""}">${results[verdict] || "未判定"}</span></span>
+          <img src="${dummyPage({ seed: imageSeed(entry), side: entry.side })}" alt="">
+          <span><strong>${entry.name}</strong><span class="verdict" data-verdict="${verdict || (recheck ? "recheck" : "")}">${results[verdict] || (recheck ? "再確認" : "未判定")}</span></span>
         </button>`;
       }).join("");
       get("#queue-items").querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -605,26 +631,29 @@
       const pages = visiblePages();
       const index = pages.indexOf(current);
       const verdict = verdicts.get(current.page);
+      const reviewable = needsReview(current);
+      const recheck = isRecheck(current);
       const progress = get("#review-progress");
       progress.max = pages.length;
       progress.value = index + 1;
       get("#progress-text").textContent = `確認 ${index + 1} / ${pages.length}`;
       get("#page-name").textContent = `${current.name}（p.${current.page}）`;
-      get("#current-verdict").textContent = results[verdict] || (current.issues.length ? "未判定" : "指摘なし");
-      get("#current-verdict").dataset.verdict = verdict || "";
+      get("#current-verdict").textContent = results[verdict] || (recheck ? "撮り直し済み・再確認" : (reviewable ? "未判定" : "指摘なし"));
+      get("#current-verdict").dataset.verdict = verdict || (recheck ? "recheck" : "");
       setPressed("flagged", !showAll);
       setPressed("all", showAll);
       get('[data-action="prev"]').disabled = index === 0;
       get('[data-action="next"]').disabled = index === pages.length - 1;
-      get('[data-action="later"]').disabled = !current.issues.length;
-      get('[data-action="ok"]').disabled = !current.issues.length;
-      const reasons = current.issues.filter((item, _, items) =>
+      get('[data-action="later"]').disabled = !reviewable;
+      get('[data-action="ok"]').disabled = !reviewable;
+      const issues = pageIssues(current);
+      const reasons = issues.filter((item, _, items) =>
         item.label !== "本文を書き換え" || !items.some((other) => other.label.startsWith("本文を書き換え ")));
       get("#reasons").innerHTML = reasons.length
         ? reasons.map((item) => `<span class="reason">${item.label}</span>`).join("")
         : '<span class="reason reason-none">確認が必要な箇所はありません</span>';
-      get("#issue-count").textContent = `${current.issues.length} 件`;
-      get("#issue-list").innerHTML = current.issues.map((item, itemIndex) =>
+      get("#issue-count").textContent = `${issues.length} 件`;
+      get("#issue-list").innerHTML = issues.map((item, itemIndex) =>
         `<button type="button" class="issue-item" data-issue="${itemIndex}" aria-pressed="false">
           <span class="issue-symbol">${item.marker || "ページ全体"}</span><span>${item.detail}</span>
         </button>`).join("");
@@ -636,7 +665,6 @@
       current = entry;
       selected = -1;
       zoomed = false;
-      spaceHeld = false;
       renderReview();
     }
 
@@ -647,11 +675,13 @@
     }
 
     function showSummary() {
-      const counts = { o: 0, r: 0, s: 0, p: 0 };
+      const queue = queuePages();
+      const counts = { o: 0, s: 0, p: 0 };
       verdicts.forEach((value) => { counts[value] += 1; });
       const pendingText = counts.p ? `、撮り直し待ち ${counts.p}` : "";
-      get("#summary-text").textContent = `要確認 ${flagged.length} 枚: OK ${counts.o}、撮り直し済み ${counts.r}、あとで ${counts.s}${pendingText}`;
-      const entry = flagged.find((item) => verdicts.get(item.page) === "p");
+      const retakenText = retakes.size ? `（撮り直した見開き ${retakes.size}）` : "";
+      get("#summary-text").textContent = `要確認 ${queue.length} 枚: OK ${counts.o}、あとで ${counts.s}${pendingText}${retakenText}`;
+      const entry = queue.find((item) => verdicts.get(item.page) === "p");
       const link = get("#summary-retake");
       link.hidden = !entry;
       if (entry) {
@@ -662,14 +692,10 @@
     }
 
     function judge(verdict) {
-      const index = flagged.indexOf(current);
-      if (index >= 0) verdicts.set(current.page, verdict);
-      const record = flagged.concat(flagged).slice(index + 1, index + 1 + flagged.length);
-      if (index < 0) {
-        record.splice(0, record.length, ...flagged.filter((item) => item.page > current.page),
-          ...flagged.filter((item) => item.page < current.page));
-      }
-      const next = record.find((entry) => !verdicts.has(entry.page));
+      if (verdict === "p" || needsReview(current)) verdicts.set(current.page, verdict);
+      const unjudged = queuePages().filter((entry) => !verdicts.has(entry.page));
+      const mate = retakes.has(current.number) && unjudged.find((entry) => entry.number === current.number);
+      const next = mate || unjudged.find((entry) => entry.page > current.page) || unjudged[0];
       if (next) openPage(next);
       else {
         renderReview();
@@ -686,8 +712,11 @@
 
     function changeScope(all) {
       showAll = all;
-      if (all || current.issues.length) openPage(current);
-      else openPage(flagged.find((entry) => entry.page > current.page) || flagged[0]);
+      if (all || needsReview(current)) openPage(current);
+      else {
+        const queue = queuePages();
+        openPage(queue.find((entry) => entry.page > current.page) || queue[0]);
+      }
     }
 
     function updateSplit(value) {
@@ -718,7 +747,6 @@
 
     function changeMode(next) {
       mode = next;
-      spaceHeld = false;
       renderComparison();
     }
 
@@ -736,11 +764,11 @@
       if (!button) return;
       if (button.dataset.issue !== undefined) {
         selected = Number(button.dataset.issue);
-        zoomed = overlay && Boolean(current.issues[selected].marker);
+        zoomed = overlay && Boolean(pageIssues(current)[selected].marker);
         updateMarkers();
         get(`.issue-item[data-issue="${selected}"]`).scrollIntoView({ block: "nearest" });
       } else if (button.dataset.page) {
-        openPage(flagged.find((entry) => entry.page === Number(button.dataset.page)));
+        openPage(queuePages().find((entry) => entry.page === Number(button.dataset.page)));
         get(`.queue-item[data-page="${current.page}"]`).focus({ preventScroll: true });
       } else actions[button.dataset.action]?.();
     });
@@ -788,8 +816,7 @@
       if (event.code === "Space" && spaceHeld) peek(false);
     });
 
-    if (params.get("done") === "1") judge("r");
-    else if (params.get("cancelled") === "1") judge(verdicts.get(current.page) === "r" ? "r" : "p");
+    if (cancelled && params.get("done") !== "1") judge("p");
     else renderReview();
   }
 
