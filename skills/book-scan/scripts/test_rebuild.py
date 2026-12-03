@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import sys
 import tempfile
 from html import escape
@@ -170,13 +171,17 @@ def test_figure_box() -> None:
     notes = []
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp) / "figures"
-        figures = rebuild.save_figures("0001L", [
+        blocks = [
             block("figure", box=[1, 1, 7, 10]),
             block("figure", box=[-5, 10, 90, 120]),
-        ], image, 0.5, directory, notes)
+        ]
+        figures, created = rebuild.save_figures("0001L", blocks, image, 0.5, directory, notes)
         assert list(figures) == [1]
         name, width = figures[1]
-        assert name == "0001L-fig1.png"
+        assert re.fullmatch(r"0001L-fig1-[0-9a-f]{12}\.png", name)
+        assert created == [directory / name]
+        again, created_again = rebuild.save_figures("0001L", blocks, image, 0.5, directory, [])
+        assert again == figures and created_again == []
         assert width == 190 / rebuild.PX_PER_MM
         crop = cv2.imdecode(np.fromfile(directory / name, np.uint8), cv2.IMREAD_COLOR)
         assert np.array_equal(crop, image[20:200, :150])
@@ -577,10 +582,8 @@ def test_reuse_without_key() -> None:
         assert '<meta name="rebuild" content="haiku">' in html
         assert '<p class="li">テスト</p>' in html
         assert "padding: 0.85mm" in html
-        crop = cv2.imdecode(
-            np.fromfile(book / "figures" / "0001L-fig1.png", dtype=np.uint8),
-            cv2.IMREAD_COLOR,
-        )
+        (figure_path,) = (book / "figures").glob("0001L-fig1-*.png")
+        crop = cv2.imdecode(np.fromfile(figure_path, dtype=np.uint8), cv2.IMREAD_COLOR)
         source = cv2.imdecode(np.fromfile(book / "pages" / "0001L.png", np.uint8), cv2.IMREAD_COLOR)
         assert np.array_equal(crop, source[10:80, 10:70])
 
@@ -684,6 +687,105 @@ def test_reuse_rejects_changed_inputs() -> None:
         assert "変更後の OCR</span>" in (html_dir / "0001L.html").read_text(encoding="utf-8")
 
 
+def test_save_figures_failure_removes_new_files() -> None:
+    image = np.zeros((200, 150, 3), dtype=np.uint8)
+    image[:100] = 50
+    blocks = [block("figure", box=[0, 0, 60, 40]), block("figure", box=[0, 50, 60, 90])]
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "figures"
+        directory.mkdir()
+        old = directory / "0001L-fig1.png"
+        old.write_bytes(b"old")
+        real_imencode = cv2.imencode
+        calls = []
+
+        def failing_imencode(ext, img, *rest):
+            calls.append(1)
+            if len(calls) == 2:
+                return False, None
+            return real_imencode(ext, img, *rest)
+
+        with patch.object(rebuild.cv2, "imencode", failing_imencode):
+            try:
+                rebuild.save_figures("0001L", blocks, image, 1.0, directory, [])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError")
+        assert len(calls) == 2
+        assert [path.name for path in directory.iterdir()] == ["0001L-fig1.png"]
+        assert old.read_bytes() == b"old"
+
+
+def _reuse_book(tmp: str, box: list[int]) -> tuple[Path, Path]:
+    book = _make_book(tmp)
+    html_dir = book / "html"
+    html_dir.mkdir()
+    saved = html_dir / "0001L.haiku.json"
+    saved.write_text(json.dumps({"blocks": [block("figure", box=box), block("list_item", "l0")]}), encoding="utf-8")
+    _write_saved_meta(
+        saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+        response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+    )
+    return book, html_dir / "0001L.html"
+
+
+def _run_reuse(book: Path, *, expected_status: int = 0) -> dict:
+    with (
+        patch.object(rebuild, "load_dotenv", return_value=None),
+        patch.object(rebuild.os, "environ", {}),
+        patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+    ):
+        return _run(book, "--force", "--reuse", "--max-edge", "234", expected_status=expected_status)
+
+
+def test_rebuild_replaces_stale_figures() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book, html_path = _reuse_book(tmp, [5, 5, 35, 40])
+        figures = book / "figures"
+        figures.mkdir()
+        (figures / "0001L-fig1.png").write_bytes(b"legacy")
+        (figures / "0001-fig1.png").write_bytes(b"other page")
+        (figures / "0001LR-fig1-0123456789ab.png").write_bytes(b"other page")
+        assert _run_reuse(book)["rebuilt"] == ["0001L"]
+        (first,) = [p.name for p in figures.glob("0001L-fig*.png")]
+        assert f'../figures/{first}"' in html_path.read_text(encoding="utf-8")
+        assert (figures / "0001-fig1.png").exists()
+        assert (figures / "0001LR-fig1-0123456789ab.png").exists()
+
+        saved = html_path.with_suffix(".haiku.json")
+        saved.write_text(json.dumps({"blocks": [block("figure", box=[10, 10, 50, 60])]}), encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        old_html = html_path.read_text(encoding="utf-8")
+        assert _run_reuse(book)["rebuilt"] == ["0001L"]
+        (second,) = [p.name for p in figures.glob("0001L-fig*.png")]
+        assert second != first
+        new_html = html_path.read_text(encoding="utf-8")
+        assert f'../figures/{second}"' in new_html and first not in new_html
+
+        # HTML の書き込みに失敗したら、古い HTML と古い図を残し、新しい図を残さない。
+        saved.write_text(json.dumps({"blocks": [block("figure", box=[20, 20, 60, 90])]}), encoding="utf-8")
+        _write_saved_meta(
+            saved.with_suffix(".meta.json"), **_saved_input_hashes(book),
+            response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+        )
+        real_write_text = rebuild._write_text
+
+        def failing_write_text(path: Path, content: str) -> None:
+            if path == html_path:
+                raise OSError("disk full")
+            real_write_text(path, content)
+
+        with patch.object(rebuild, "_write_text", failing_write_text):
+            summary = _run_reuse(book, expected_status=1)
+        assert [item["page"] for item in summary["failed"]] == ["0001L"]
+        assert html_path.read_text(encoding="utf-8") == new_html
+        assert [p.name for p in figures.glob("0001L-fig*.png")] == [second]
+
+
 if __name__ == "__main__":
     test_render_haiku()
     test_empty_table_preserves_ocr_lines()
@@ -692,6 +794,7 @@ if __name__ == "__main__":
     test_figure_preserves_ocr_lines()
     test_estimate_font_size_mm()
     test_figure_box()
+    test_save_figures_failure_removes_new_files()
     test_image_and_prompt()
     test_render_fallback()
     test_haiku_response()
@@ -705,4 +808,5 @@ if __name__ == "__main__":
     test_reuse_rejects_missing_or_invalid_meta()
     test_reuse_rejects_changed_response()
     test_reuse_rejects_changed_inputs()
+    test_rebuild_replaces_stale_figures()
     print("OK")

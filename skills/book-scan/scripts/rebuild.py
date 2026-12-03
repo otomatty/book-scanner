@@ -390,25 +390,53 @@ def source_box(box: list[int], scale: float, width: int, height: int) -> tuple[i
 
 def save_figures(
     page_id: str, blocks: list[dict], image: np.ndarray, scale: float, directory: Path, notes: list[str],
-) -> dict[int, tuple[str, float]]:
+) -> tuple[dict[int, tuple[str, float]], list[Path]]:
+    """図を保存する。戻り値は (図, この呼び出しで新しく作ったファイル)。途中で失敗したら新しいファイルを消す。"""
     height, width = image.shape[:2]
-    figures = {}
-    for index, block in enumerate(blocks):
-        if block["kind"] != "figure":
-            continue
-        box = block["box"]
-        x0, y0, x1, y1 = source_box(box, scale, width, height)
-        if x1 - x0 < 20 or y1 - y0 < 20:
-            notes.append(f"{page_id}: 領域 {index + 1} の図は幅または高さが 20px 未満")
-            continue
-        name = f"{page_id}-fig{len(figures) + 1}.png"
-        ok, png = cv2.imencode(".png", image[y0:y1, x0:x1])
-        if not ok:
-            raise ValueError("図を PNG に符号化できませんでした")
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / name).write_bytes(png.tobytes())
-        figures[index] = (name, (box[2] - box[0]) / scale / PX_PER_MM)
-    return figures
+    figures: dict[int, tuple[str, float]] = {}
+    created: list[Path] = []
+    try:
+        for index, block in enumerate(blocks):
+            if block["kind"] != "figure":
+                continue
+            box = block["box"]
+            x0, y0, x1, y1 = source_box(box, scale, width, height)
+            if x1 - x0 < 20 or y1 - y0 < 20:
+                notes.append(f"{page_id}: 領域 {index + 1} の図は幅または高さが 20px 未満")
+                continue
+            ok, png = cv2.imencode(".png", image[y0:y1, x0:x1])
+            if not ok:
+                raise ValueError("図を PNG に符号化できませんでした")
+            data = png.tobytes()
+            digest = hashlib.sha256(data).hexdigest()[:12]
+            name = f"{page_id}-fig{len(figures) + 1}-{digest}.png"
+            path = directory / name
+            if not path.is_file():
+                directory.mkdir(parents=True, exist_ok=True)
+                _write_bytes(path, data)
+                created.append(path)
+            figures[index] = (name, (box[2] - box[0]) / scale / PX_PER_MM)
+    except BaseException:
+        remove_files(created)
+        raise
+    return figures, created
+
+
+def remove_files(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remove_stale_figures(directory: Path, page_id: str, keep: set[str]) -> None:
+    pattern = re.compile(rf"{re.escape(page_id)}-fig\d+(-[0-9a-f]{{12}})?\.png")
+    try:
+        names = [entry.name for entry in directory.iterdir()]
+    except OSError:
+        return
+    remove_files([directory / name for name in names if pattern.fullmatch(name) and name not in keep])
 
 
 def _join_lines(texts: list[str]) -> str:
@@ -660,10 +688,14 @@ def _read_page(book: Path, page_id: str) -> tuple[dict, np.ndarray, str]:
 
 
 def _write_text(path: Path, content: str) -> None:
+    _write_bytes(path, content.encode("utf-8"))
+
+
+def _write_bytes(path: Path, content: bytes) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
         temp_path = Path(handle.name)
     try:
-        temp_path.write_bytes(content.encode("utf-8"))
+        temp_path.write_bytes(content)
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)
@@ -802,6 +834,7 @@ def run(args: argparse.Namespace) -> int:
                     continue
                 rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
                 notes.append(f"{page_id}: {rebuild_reason}ため作り直します")
+        created_figures: list[Path] = []
         try:
             scale = 1.0
             data = None
@@ -836,7 +869,9 @@ def run(args: argparse.Namespace) -> int:
             if data is None:
                 html = fallback_html
             else:
-                crops = save_figures(page_id, data["blocks"], image, scale, book / "figures", notes)
+                crops, created_figures = save_figures(
+                    page_id, data["blocks"], image, scale, book / "figures", notes,
+                )
                 html = render_haiku(
                     page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
                 )
@@ -844,7 +879,10 @@ def run(args: argparse.Namespace) -> int:
             _write_text(html_path, html)
             if data is None:
                 fallback_path.unlink(missing_ok=True)
+            keep = set() if data is None else {name for name, _ in crops.values()}
+            remove_stale_figures(book / "figures", page_id, keep)
         except (ValueError, OSError, cv2.error) as exc:
+            remove_files(created_figures)
             failed.append({"page": page_id, "reason": safe_message(exc)})
             continue
         if data is None:
