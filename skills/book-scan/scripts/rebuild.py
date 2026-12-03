@@ -680,13 +680,19 @@ def _block_text_styles(
     return styles
 
 
-def _code_styles(
-    boxes: list[list[int]], body_pitch: float, block_font_px: float, font_scale: float,
-) -> list[str]:
+def _own_line_height(
+    boxes: list[list[int]], body_pitch: float, block_font_px: float, minimum: float,
+) -> float:
     pitches = [current[1] - previous[1] for previous, current in zip(boxes, boxes[1:])
                if current[1] > previous[1]]
     pitch = median(pitches) if pitches else body_pitch
-    line_height = max(1.0, min(2.2, pitch / block_font_px))
+    return max(minimum, min(2.2, pitch / block_font_px))
+
+
+def _code_styles(
+    boxes: list[list[int]], body_pitch: float, block_font_px: float, font_scale: float,
+) -> list[str]:
+    line_height = _own_line_height(boxes, body_pitch, block_font_px, minimum=1.0)
     return [f"line-height: {line_height:.3f}", f"font-size: {font_scale:.2f}em"]
 
 
@@ -790,6 +796,8 @@ def render_haiku(
             styles.extend(_code_styles(line_boxes, pitch, block_font_px, font_scale))
         elif kind == "heading" and font_scale != 1:
             styles.append(f"font-size: {font_scale:.2f}em")
+            line_height = _own_line_height(line_boxes, pitch, block_font_px, minimum=1.15)
+            styles.append(f"line-height: {line_height:.3f}")
         if top is not None:
             previous = previous_bottom[group]
             if previous is not None:

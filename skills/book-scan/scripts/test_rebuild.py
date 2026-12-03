@@ -221,7 +221,10 @@ def test_haiku_spacing_uses_block_font_scale() -> None:
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
     assert f'<p style="margin-top: 1.500em">{text}</p>' in html
-    assert '<h2 style="margin-top: 1.000em; margin-left: 1.000em; font-size: 1.50em">見出し</h2>' in html
+    assert (
+        '<h2 style="margin-top: 1.000em; margin-left: 1.000em; font-size: 1.50em; line-height: 1.150">見出し</h2>'
+        in html
+    )
     assert '.caption, .footnote, .running { font-size: 0.8em; }' in html
     assert '<p class="footnote" style="margin-top: 1.875em; margin-left: 1.875em">脚注2</p>' in html
 
@@ -267,10 +270,10 @@ def test_haiku_headings_and_footnotes() -> None:
         block("footnote", "l7"),
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
-    assert '<h2 style="font-size: 1.50em">6.1.3.1　複雑な</h2>' in html
+    assert '<h2 style="font-size: 1.50em; line-height: 1.150">6.1.3.1　複雑な</h2>' in html
     assert "図7-5デザイン</h2>" in html
     assert "第1章はじめに</h2>" in html
-    assert 'font-size: 2.00em">７．２　設定</h2>' in html
+    assert 'font-size: 2.00em; line-height: 1.150">７．２　設定</h2>' in html
     assert "display: flex; flex-direction: column;" in html
     assert ".footnotes { margin-top: auto; border-top: 0.2mm solid #888; }" in html
     body, footnotes = html.split('<div class="footnotes">', 1)
@@ -280,6 +283,26 @@ def test_haiku_headings_and_footnotes() -> None:
     footnotes = footnotes.split("</div>", 1)[0]
     assert '<p class="footnote">脚注 &lt;1&gt;</p>' in footnotes
     assert re.search(r'<p class="footnote"[^>]*>脚注 &amp; 2</p>', footnotes)
+
+
+def test_large_headings_use_their_own_line_height() -> None:
+    text = "文" * 10
+    layout = {"lines": [
+        line(0, text, (100, 20, 450, 55)),
+        line(1, text, (100, 62, 450, 97)),
+        line(2, "折り返した", (100, 110, 450, 180)),
+        line(3, "見出し", (100, 201, 450, 271)),
+        line(4, "一行の見出し", (100, 280, 450, 350)),
+    ]}
+    data = {"blocks": [
+        block("paragraph", "l0", "l1"),
+        block("heading", "l2", "l3", heading_level=2),
+        block("heading", "l4", heading_level=2),
+    ]}
+    html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+    assert 'font-size: 2.99mm; line-height: 3.59mm;' in html
+    assert 'font-size: 2.00em; line-height: 1.300">折り返した見出し</h2>' in html
+    assert 'font-size: 2.00em; line-height: 1.150">一行の見出し</h2>' in html
 
 
 def test_bottom_running_blocks() -> None:
@@ -1068,6 +1091,7 @@ if __name__ == "__main__":
     test_haiku_spacing_uses_block_font_scale()
     test_haiku_spacing_uses_scaled_figure_and_table_boxes()
     test_haiku_headings_and_footnotes()
+    test_large_headings_use_their_own_line_height()
     test_bottom_running_blocks()
     test_empty_table_preserves_ocr_lines()
     test_empty_latex_preserves_ocr_lines()
