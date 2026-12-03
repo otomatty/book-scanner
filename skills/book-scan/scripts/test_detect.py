@@ -52,6 +52,116 @@ def test_first_capture() -> None:
     assert detect.downscale(frame, 2).shape == (230, 307, 3)
 
 
+def test_blur_score() -> None:
+    image = np.full((900, 1200, 3), 255, dtype=np.uint8)
+    for y in range(180, 720, 24):
+        for x in range(240, 960, 32):
+            image[y:y + 4, x:x + 16] = 0
+
+    blurred = cv2.GaussianBlur(image, (0, 0), 3)
+    blur_max = detect.Config().blur_max
+    assert 0.0 <= detect.blur_score(image) < blur_max
+    assert blur_max < detect.blur_score(blurred) <= 1.0
+    assert 0.0 <= detect.blur_score(np.full_like(image, 255)) <= 1.0
+
+
+def test_small_book() -> None:
+    # 黒い合成背景では平均輝度が低いため、暗さのしきい値だけ下げる。
+    config = detect.Config(dark_max=20)
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[40:80, 56:104] = 240
+    for y in (48, 56, 64, 72):
+        frame[y:y + 2, 62:98] = 0
+
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert [i for i, d in enumerate(decisions) if d.capture] == [5]
+    features = decisions[5].features
+    assert features["paper_frac"] < features["book_area"] == 0.1
+    assert features["book_fill"] >= config.book_fill_min
+    assert features["book_sides"] == 0
+
+
+def test_bright_floor() -> None:
+    config = detect.Config()
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    wave = 80 + 22 * np.sin(np.linspace(0, 4 * np.pi, frame.shape[1]))
+    frame[np.arange(frame.shape[0])[:, None] >= wave] = 240
+
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert all(d.state == "no_book" and not d.capture and not d.warnings for d in decisions)
+    features = decisions[0].features
+    assert features["book_area"] >= config.book_area_min
+    assert features["book_fill"] < config.book_fill_min
+    assert features["book_sides"] == 3
+
+
+def test_book_at_frame_edge() -> None:
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[60:, :60] = 240
+
+    decisions = hold(detect.Detector(detect.Config()), frame, 0)
+    assert all(d.state == "no_book" and not d.capture and d.warnings == ["edge"] for d in decisions)
+    assert decisions[0].features["book_sides"] == 2
+
+
+def test_measure_book() -> None:
+    paper = np.zeros((37, 50), dtype=np.uint8)
+    assert detect.measure_book(paper, 1) == (0.0, 0.0, 0)
+    paper[12:36, 1] = 255
+    assert detect.measure_book(paper, 1) == (24 / paper.size, 0.0, 2)
+
+    paper[12:36, 1:31] = 255
+    paper[20:28, 10:20] = 0
+    paper[3:8, 38:43] = 255
+    area, fill, sides = detect.measure_book(paper, 1)
+    expected_area = 24 * 30
+    assert area == expected_area / paper.size
+    assert np.isclose(fill, expected_area / (23 * 29))
+    assert sides == 2
+
+
+def test_book_beside_bright_floor_band() -> None:
+    config = detect.Config(dark_max=20)
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    frame[30:210, 140:260] = 240
+    frame[230:, :] = 240
+    paper = frame[:, :, 0]
+    area, fill, sides = detect.measure_book(paper, config.book_close_px)
+    assert sides == 3
+    area, fill, sides = detect.measure_book(
+        paper,
+        config.book_close_px,
+        area_min=config.book_area_min,
+        fill_min=config.book_fill_min,
+        sides_max=config.book_sides_max,
+    )
+    assert np.isclose(area, 120 * 180 / (300 * 400))
+    assert fill >= 0.9
+    assert sides == 0
+
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert any(d.capture for d in decisions)
+
+    floor_only = np.zeros_like(frame)
+    floor_only[230:, :] = 240
+    decisions = hold(detect.Detector(config), floor_only, 0)
+    assert all(d.state == "no_book" and not d.capture and d.warnings == ["edge"] for d in decisions)
+
+
+def test_book_with_dark_figure() -> None:
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[22:98, 42:118] = 255
+    frame[41:79, 61:99] = 0
+
+    config = detect.Config()
+    book_area, book_fill, book_sides = detect.measure_book(frame[:, :, 0], config.book_close_px)
+    assert book_area == 76 ** 2 / (120 * 160)
+    assert book_fill >= 0.9
+    assert book_sides == 0
+    decisions = hold(detect.Detector(config), frame, 0)
+    assert [i for i, decision in enumerate(decisions) if decision.capture] == [5]
+
+
 def test_dark_and_no_book() -> None:
     detector = detect.Detector(detect.Config())
     dark = np.zeros_like(page())
@@ -185,9 +295,12 @@ def test_load_config() -> None:
         assert detect.load_config(path) == detect.Config()
         path.write_text(json.dumps({
             "dark_max": 30, "still_s": 1, "same_page_max": 0.35,
+            "paper_frac_min": 0.25,
             "same_page_min_inliers": 95, "orb_features": 900, "dedupe_window": 1,
         }), encoding="utf-8")
-        assert detect.load_config(path) == detect.Config(
+        config = detect.load_config(path)
+        assert not hasattr(config, "paper_frac_min")
+        assert config == detect.Config(
             dark_max=30, still_s=1.0, same_page_min_inliers=95, orb_features=900, dedupe_window=1
         )
         for invalid in ('{"dark_max": 40.0}', '{"dark_max": true}', '{"still_s": "0.6"}'):
@@ -226,6 +339,9 @@ def test_replay() -> None:
         assert summary["only_recorded"] == [7]
         assert summary["states"] == {"settling": 5, "captured": 3}
         assert summary["features"]["page_match"] is None
+        for name in ("paper_frac", "book_area", "book_fill", "book_sides"):
+            stats = summary["features"][name]
+            assert stats["min"] == stats["median"] == stats["max"]
 
         (rec / "config.json").write_text('{"still_s": 0.75}', encoding="utf-8")
         summary = detect.replay(rec)
@@ -296,6 +412,13 @@ def test_replay_retake() -> None:
 
 if __name__ == "__main__":
     test_first_capture()
+    test_blur_score()
+    test_small_book()
+    test_bright_floor()
+    test_book_at_frame_edge()
+    test_measure_book()
+    test_book_beside_bright_floor_band()
+    test_book_with_dark_figure()
     test_dark_and_no_book()
     test_hand()
     test_page_after_dark_or_no_book()

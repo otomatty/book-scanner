@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["pypdf"]
 # ///
 import io
 import json
@@ -8,8 +8,12 @@ import sys
 import tempfile
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
+from statistics import mean
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
+
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -255,6 +259,97 @@ def test_read_page_size_mm() -> None:
         assert export.read_page_size_mm(f'<meta name="page-size-mm" content="{value}">') is None
 
 
+def test_normalize_page_sizes() -> None:
+    writer = PdfWriter()
+    pages = []
+    for page_id, width, height in (("0001", 400, 600), ("0002L", 410, 590), ("0002R", 420, 640)):
+        page = writer.add_blank_page(width, height)
+        stream = DecodedStreamObject()
+        stream.set_data(b"10 10 5 5 re f\n")
+        page[NameObject("/Contents")] = stream
+        pages.append((page_id, page))
+
+    first = pages[0][1]
+    first.mediabox = RectangleObject((2, 3, 402, 603))
+    first.cropbox = RectangleObject((3, 4, 401, 602))
+    first.trimbox = RectangleObject((4, 5, 400, 601))
+
+    scale = min(410 / 420, 600 / 640)
+    summary = export.normalize_page_sizes(pages)
+    assert summary == {
+        "page_size_mm": [144.6, 211.7],
+        "scaled_pages": [{"page_id": "0002R", "scale": round(scale, 3)}],
+    }
+    for (_, page), expected_matrix in zip(pages, (
+        [1, 0, 0, 1, 3, -3],
+        [1, 0, 0, 1, 0, 5],
+        [scale, 0, 0, scale, (410 - 420 * scale) / 2, 0],
+    ), strict=True):
+        assert tuple(page.mediabox) == (0, 0, 410, 600)
+        operations = page.get_contents().operations
+        assert [operands for operands, operator in operations if operator == b"cm"] == [expected_matrix]
+        assert ([10, 10, 5, 5], b"re") in operations
+    assert tuple(first.cropbox) == (0, 0, 410, 600)
+    assert tuple(first.trimbox) == (0, 0, 410, 600)
+
+    writer = PdfWriter()
+    pages = [("0001", writer.add_blank_page(400, 600)), ("0002", writer.add_blank_page(401, 600))]
+    assert export.normalize_page_sizes(pages)["scaled_pages"] == []
+    assert all(tuple(page.mediabox) == (0, 0, 400.5, 600) for _, page in pages)
+
+
+def test_export_page_sizes_in_chromium() -> None:
+    try:
+        import playwright.sync_api  # noqa: F401
+    except ImportError:
+        print("SKIP: Playwright がないため Chromium の PDF 寸法テストを実行できません")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        for name in ("html", "pages", "layout"):
+            (book / name).mkdir(parents=True)
+        page_ids = ("0001", "0002")
+        for page_id, width in zip(page_ids, (100, 120), strict=True):
+            meta = _write_page_inputs(book, page_id)
+            (book / "html" / f"{page_id}.html").write_text(
+                f'<!doctype html><meta charset="utf-8">{meta}'
+                f'<meta name="page-size-mm" content="{width} 160">'
+                f'<p>Page text {page_id}</p><script>window.__pageReady = true;</script>',
+                encoding="utf-8",
+            )
+
+        args = ["--books-dir", tmp, "--book", book.name]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = export.main([*args, "--keep-page-size", "--output", "original.pdf"])
+        original_summary = json.loads(output.getvalue())
+        if original_summary.get("error") == export.INSTALL_NOTE:
+            print("SKIP: Chromium を起動できないため、PDF 寸法テストを実行できません")
+            return
+        assert result == 0, original_summary
+        assert original_summary["page_size_mm"] is None
+        assert original_summary["scaled_pages"] == []
+        original_pages = PdfReader(book / "pdf" / "original.pdf").pages
+        sizes = [(float(page.mediabox.width), float(page.mediabox.height)) for page in original_pages]
+        assert len(sizes) == 2 and sizes[0] != sizes[1]
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = export.main(args)
+        summary = json.loads(output.getvalue())
+        assert result == 0, summary
+        width, height = map(mean, zip(*sizes, strict=True))
+        assert summary["page_size_mm"] == [round(size * 25.4 / 72, 1) for size in (width, height)]
+        assert summary["scaled_pages"] == [{"page_id": "0002", "scale": round(width / sizes[1][0], 3)}]
+        normalized = PdfReader(book / "pdf" / "book.pdf").pages
+        assert tuple(normalized[0].mediabox) == tuple(normalized[1].mediabox)
+        for page_id, page in zip(page_ids, normalized, strict=True):
+            assert abs(float(page.mediabox.width) - width) < 0.0001
+            assert abs(float(page.mediabox.height) - height) < 0.0001
+            assert f"Page text {page_id}" in page.extract_text()
+
+
 if __name__ == "__main__":
     test_page_sort_key()
     test_select_pages()
@@ -266,4 +361,6 @@ if __name__ == "__main__":
     test_invalid_inputs_preserve_existing_pdf()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()
+    test_normalize_page_sizes()
+    test_export_page_sizes_in_chromium()
     print("OK")

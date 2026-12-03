@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -26,11 +27,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import capture  # noqa: E402
 import cv2  # noqa: E402
+import detect  # noqa: E402
 import numpy as np  # noqa: E402
 
 try:
@@ -140,12 +143,17 @@ class Scanner:
             recent = [t for t in self.recent if elapsed - t <= 2.0]
             span = recent[-1] - recent[0] if recent else 0.0
             fps = (len(recent) - 1) / span if span > 0 else 0.0
+            recent_shots = self.shots[-12:][::-1]
+            warnings = list(self.warnings)
+            if recent_shots and recent_shots[0]["blurry"] and "blur" not in warnings:
+                warnings.append("blur")
             return {
                 "phase": self.phase,
                 "state": self.state,
-                "warnings": self.warnings,
+                "warnings": warnings,
                 "count": len(self.shots),
-                "shots": [shot["file"] for shot in reversed(self.shots[-12:])],
+                "shots": [shot["file"] for shot in recent_shots],
+                "blurry": [shot["file"] for shot in recent_shots if shot["blurry"]],
                 "fps": round(fps, 2),
                 "features": self.features,
                 "elapsed_s": round(elapsed, 3),
@@ -157,6 +165,7 @@ class Scanner:
             return {
                 "book": self.book_dir.name,
                 "shots": list(self.shots),
+                "blurry": [shot["file"] for shot in self.shots if shot["blurry"]],
                 "count": len(self.shots),
                 "retaken": list(self.retaken),
                 "notes": list(self.notes),
@@ -206,7 +215,7 @@ class Scanner:
         try:
             self.detector = detector
             self.next_index = capture.next_index(self.raw_dir)
-            jobs = [(self.save_queue, self._save_shots)]
+            jobs = [(self.save_queue, lambda items: self._save_shots(items, config))]
             if self.record:
                 jobs.append((self.record_queue, lambda items: self._save_recording(items, config)))
             for queue, write in jobs:
@@ -307,11 +316,14 @@ class Scanner:
         except Exception as exc:
             self._fail(exc)
 
-    def _save_shots(self, items) -> None:
+    def _save_shots(self, items, config) -> None:
         for shot in items:
             with self.changed:
                 if self.pending.get(shot.index) is not shot:
                     continue
+            blur = round(detect.blur_score(shot.frame), 3)
+            shot.info["blur"] = blur
+            shot.info["blurry"] = blur > config.blur_max
             self.raw_dir.mkdir(parents=True, exist_ok=True)
             fd, name = tempfile.mkstemp(suffix=".tmp", dir=self.raw_dir)
             os.close(fd)
@@ -497,7 +509,7 @@ PAGE_HTML = """<!doctype html>
   #state[data-state="captured"] { color: #97f0bb; }
   #state[data-state="same_page"] { color: #96d5ff; }
   #fps { color: #b7c0ca; }
-  #warnings, #error { color: #ffcb91; }
+  #warnings, #error, figcaption.blurry { color: #ffcb91; }
   #thumbs { display: flex; gap: .75rem; overflow-x: auto; padding-bottom: .5rem; }
   figure { margin: 0; flex: 0 0 8rem; }
   figure img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain;
@@ -535,7 +547,10 @@ const states = {
   no_book: "本なし", dark: "暗い", moving: "めくり中", hand: "手が写っている",
   settling: "静止待ち", captured: "撮影済み", same_page: "同じページ"
 };
-const warningLabels = {dark: "照明が暗い", hand: "手が写っています", blur: "画像がぶれています"};
+const warningLabels = {
+  dark: "照明が暗い", hand: "手が写っています", blur: "直前のページがぼけています。撮り直してください",
+  edge: "本が画面の端にかかっています"
+};
 const el = id => document.getElementById(id);
 const view = el("view"), placeholder = el("placeholder");
 let preview = el("preview"), previewPending = false;
@@ -588,8 +603,8 @@ function finish() {
   if (preview.hidden) placeholder.textContent = "停止しました";
 }
 
-function updateThumbnails(names) {
-  const key = names.join(",");
+function updateThumbnails(names, blurryNames) {
+  const key = JSON.stringify([names, blurryNames]);
   if (key === previousShots) return;
   previousShots = key;
   thumbs.replaceChildren(...names.map(name => {
@@ -599,6 +614,10 @@ function updateThumbnails(names) {
     image.src = "/thumb/" + name + "?v=" + Date.now();
     image.alt = name;
     caption.textContent = name;
+    if (blurryNames.includes(name)) {
+      caption.classList.add("blurry");
+      caption.textContent += " ぼけ";
+    }
     figure.append(image, caption);
     return figure;
   }));
@@ -615,7 +634,7 @@ async function poll() {
     pollFailures = 0;
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
-    updateThumbnails(status.shots);
+    updateThumbnails(status.shots, status.blurry);
     if (status.phase === "stopping") {
       finish();
       return;
@@ -714,8 +733,6 @@ def run(args: argparse.Namespace) -> int:
 def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
     def read():
         try:
-            import detect
-
             config = detect.load_config(args.config)
             detector = detect.Detector(config)
         except Exception as exc:
@@ -777,5 +794,21 @@ def main(argv: list[str] | None = None) -> int:
         return capture.emit_error(error_message(exc))
 
 
+def _terminate(exit_code: int) -> NoReturn:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if sys.platform == "win32":
+        # Windows の os._exit は DLL の終了処理を通り、MSMF のカメラで止まることがある。
+        # TerminateProcess で DLL の終了処理を通さずに終える。
+        kernel32 = ctypes.windll.kernel32
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.restype = ctypes.c_void_p
+        terminate_process = kernel32.TerminateProcess
+        terminate_process.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        terminate_process.restype = ctypes.c_int
+        terminate_process(get_current_process(), exit_code)
+    os._exit(exit_code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _terminate(main())
