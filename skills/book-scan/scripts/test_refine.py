@@ -15,7 +15,7 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -160,6 +160,8 @@ def test_measure_only_and_reuse() -> None:
         saved = {
             "base_sha256": hashlib.sha256(BASE.encode("utf-8")).hexdigest(),
             "css": saved_css, "rounds": [], "status": "improved",
+            "before": refine.measure_metrics(measured),
+            "after": refine.measure_metrics({**measured, "fit_scale": 1.0}),
         }
 
         def unexpected():
@@ -193,10 +195,11 @@ def test_measure_only_and_reuse() -> None:
             assert not (book / "usage.jsonl").exists()
 
 
-def test_read_saved_requires_reusable_status() -> None:
+def test_read_saved_requires_reusable_status_and_metrics() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "0001L.refine.json"
-        saved = {"base_sha256": "fixture", "css": ""}
+        metrics = {"bottom_delta": 0.0, "position_delta": 0.0, "fit_scale": 1.0, "overflow": False}
+        saved = {"base_sha256": "fixture", "css": "", "before": metrics, "after": metrics}
         for status in ("ok", "improved", "unchanged"):
             entry = {**saved, "status": status}
             path.write_text(json.dumps(entry), encoding="utf-8")
@@ -204,6 +207,61 @@ def test_read_saved_requires_reusable_status() -> None:
         for entry in (saved, {**saved, "status": "failed"}, {**saved, "status": "unknown"}):
             path.write_text(json.dumps(entry), encoding="utf-8")
             assert refine.read_saved(path, "fixture") is None
+        for key in ("before", "after"):
+            entry = {**saved, "status": "ok"}
+            del entry[key]
+            path.write_text(json.dumps(entry), encoding="utf-8")
+            assert refine.read_saved(path, "fixture") is None
+
+
+def test_passing_page_keeps_metrics_on_reuse() -> None:
+    measured = {"fit_scale": 1.0, "overflow": False, "blocks": [
+        {"orig": [0.1, 0.7], "rendered": [0.1, 0.71], "exclude_bottom": False},
+    ]}
+    metrics = refine.measure_metrics(measured)
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "fixture"
+        path = book / "html" / "0001L.html"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(BASE.encode("utf-8"))
+        sidecar = path.with_suffix(".refine.json")
+        args = refine.parse_args(["--books-dir", tmp, "--book", "fixture"])
+        playwright_api = SimpleNamespace(Error=RuntimeError, sync_playwright=MagicMock())
+
+        with (
+            patch.dict(sys.modules, {"playwright.sync_api": playwright_api}),
+            patch.object(refine, "open_and_measure", return_value=measured) as measure,
+            patch.object(refine.rebuild, "load_dotenv") as load_dotenv,
+        ):
+            with redirect_stdout(io.StringIO()) as output:
+                assert refine.run(args) == 0
+            first = json.loads(output.getvalue())
+            assert first["ok"] == ["0001L"] and first["reused"] == []
+            saved = json.loads(sidecar.read_text(encoding="utf-8"))
+            assert saved["before"] == saved["after"] == metrics
+
+            with redirect_stdout(io.StringIO()) as output:
+                assert refine.run(args) == 0
+            second = json.loads(output.getvalue())
+            assert second["ok"] == [] and second["reused"] == ["0001L"]
+            expected = {
+                "median_abs_bottom_delta": abs(metrics["bottom_delta"]),
+                "within_3_percent": 1, "scaled": 0, "overflow": 0,
+            }
+            assert second["metrics"] == first["metrics"] == {"before": expected, "after": expected}
+            measure.assert_called_once()
+
+            del saved["before"]
+            sidecar.write_text(json.dumps(saved), encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as output:
+                assert refine.run(args) == 0
+            remeasured = json.loads(output.getvalue())
+            assert remeasured["ok"] == ["0001L"] and remeasured["reused"] == []
+            assert remeasured["metrics"] == first["metrics"]
+            repaired = json.loads(sidecar.read_text(encoding="utf-8"))
+            assert repaired["before"] == repaired["after"] == metrics
+            assert measure.call_count == 2
+            load_dotenv.assert_not_called()
 
 
 def test_missing_bounds_fails_without_writing_or_reusing() -> None:
@@ -217,9 +275,11 @@ def test_missing_bounds_fails_without_writing_or_reusing() -> None:
         for path, original in zip(paths, originals, strict=True):
             path.write_bytes(original)
         cached = paths[0].with_suffix(".refine.json")
+        metrics = {"bottom_delta": 0.0, "position_delta": 0.0, "fit_scale": 1.0, "overflow": False}
         saved_bytes = json.dumps({
             "base_sha256": hashlib.sha256(originals[0]).hexdigest(),
             "status": "ok", "css": "", "rounds": [],
+            "before": metrics, "after": metrics,
         }).encode("utf-8")
         cached.write_bytes(saved_bytes)
         expected = {
@@ -356,7 +416,8 @@ if __name__ == "__main__":
     test_measure_metrics()
     test_passes_and_score()
     test_measure_only_and_reuse()
-    test_read_saved_requires_reusable_status()
+    test_read_saved_requires_reusable_status_and_metrics()
+    test_passing_page_keeps_metrics_on_reuse()
     test_missing_bounds_fails_without_writing_or_reusing()
     test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()

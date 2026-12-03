@@ -301,6 +301,8 @@ def read_saved(path: Path, base_sha256: str) -> dict | None:
         return None
     if (isinstance(saved, dict) and saved.get("base_sha256") == base_sha256
             and isinstance(saved.get("css"), str)
+            and isinstance(saved.get("before"), dict)
+            and isinstance(saved.get("after"), dict)
             and saved.get("status") in ("ok", "improved", "unchanged")):
         return saved
     return None
@@ -388,14 +390,13 @@ def refine_page(
         result.update(status="failed", reason=rebuild.safe_message(exc), css=css)
 
     status = result["status"]
-    if status != "ok":
-        result.update(before=before, after=after)
+    result.update(before=before, after=after)
     if args.max_rounds and (status != "failed" or css):
         refined = insert_refine(base, result["css"])
         rebuild._write_text(sidecar, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         if original != refined:
             rebuild._write_text(path, refined)
-    return status, {**result, "before": before, "after": after}
+    return status, result
 
 
 def run(args: argparse.Namespace) -> int:
