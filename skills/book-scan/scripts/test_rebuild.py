@@ -134,6 +134,34 @@ def test_code_review_ignores_whitespace_and_box_drawing() -> None:
     assert rebuild._code_review("0001L", layout, blocks) == []
 
 
+def test_missing_code_transcription_uses_ocr_and_is_reported() -> None:
+    layout = {"lines": [line(0, "if x < 2:"), line(1, "    print(x)")]}
+    for transcription in ("", " \n\t\u3000"):
+        blocks = [block("code", "l0", "l1", text=transcription)]
+        data = {"blocks": blocks}
+        assert rebuild.valid_blocks(data)
+        html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+        assert "<code>if x &lt; 2:\n    print(x)</code>" in html
+        assert rebuild._code_review("0001L", layout, blocks) == [{
+            "page": "0001L", "block": 1, "reason": "code_text_missing",
+            "ocr_chars": 14, "haiku_chars": 0,
+        }]
+
+
+def test_missing_running_transcription_requires_ocr_lines() -> None:
+    layout = {"lines": [line(0, "柱")]}
+    data = {"blocks": [
+        block("running_head", "l0", text=" \t"),
+        block("page_number", box=[20, 720, 40, 750]),
+        block("running_head", text="\u3000"),
+    ]}
+    assert rebuild.valid_blocks(data)
+    html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+    assert '<div class="running">柱</div>' in html
+    assert html.count('class="running"') == 1
+    assert '<div class="bottom-running">' not in html
+
+
 def test_haiku_body_left_uses_page_padding_origin() -> None:
     text = "文" * 10
     for head_left, left_padding, paragraph_style in (
@@ -1033,6 +1061,8 @@ if __name__ == "__main__":
     test_render_haiku()
     test_haiku_transcriptions_and_code_style()
     test_code_review_ignores_whitespace_and_box_drawing()
+    test_missing_code_transcription_uses_ocr_and_is_reported()
+    test_missing_running_transcription_requires_ocr_lines()
     test_haiku_body_left_uses_page_padding_origin()
     test_haiku_spacing_and_indents()
     test_haiku_spacing_uses_block_font_scale()

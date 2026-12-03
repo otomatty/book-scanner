@@ -485,7 +485,8 @@ def _block_html(block: dict, texts: list[str], styles: list[str]) -> str:
         level = block["heading_level"]
         return f"<h{level}{style}>{joined}</h{level}>"
     if kind == "code":
-        code = escape(block["text"] or "\n".join(texts))
+        transcription = block["text"]
+        code = escape(transcription if transcription.strip() else "\n".join(texts))
         return f"<pre{style}><code>{code}</code></pre>"
     if kind == "equation":
         if not block["latex"].strip():
@@ -505,7 +506,9 @@ def _block_html(block: dict, texts: list[str], styles: list[str]) -> str:
     if kind == "figure":
         return f"<p{style}>{joined}</p>" if joined else ""
     if kind in RUNNING_KINDS:
-        return f'<div class="running"{style}>{escape(block["text"]) or joined}</div>'
+        transcription = block["text"]
+        text = escape(transcription) if transcription.strip() else joined
+        return f'<div class="running"{style}>{text}</div>'
     css_class = {"list_item": "li", "caption": "caption", "footnote": "footnote"}.get(kind)
     attribute = f' class="{css_class}"' if css_class else ""
     return f"<p{attribute}{style}>{joined}</p>"
@@ -724,9 +727,14 @@ def render_haiku(
     pitch = measured_pitch if measured_pitch is not None else 1.5 * font_px
     line_gap = pitch - (body_height or font_px)
 
+    omitted_running = {
+        index for index, (block, block_lines) in enumerate(zip(blocks, lines_by_block))
+        if block["kind"] in RUNNING_KINDS and not block_lines and not block["text"].strip()
+    }
     crops = [
-        source_box(block["box"], scale, width, height) if len(block["box"]) == 4 else None
-        for block in blocks
+        source_box(block["box"], scale, width, height)
+        if index not in omitted_running and len(block["box"]) == 4 else None
+        for index, block in enumerate(blocks)
     ]
     boxes = [tuple(line["box"]) for line in layout["lines"]]
     boxes.extend(crop for crop in crops if crop is not None)
@@ -761,6 +769,8 @@ def render_haiku(
     destinations = {"content": content, "footnotes": footnotes, "bottom_running": bottom_running}
     previous_bottom = dict.fromkeys(destinations)
     for index, block in enumerate(blocks):
+        if index in omitted_running:
+            continue
         kind = block["kind"]
         block_lines, line_boxes = lines_by_block[index], boxes_by_block[index]
         crop = crops[index]
@@ -817,13 +827,16 @@ def _code_review(page_id: str, layout: dict, blocks: list[dict]) -> list[dict]:
     lines = {line["id"]: line["text"] for line in layout["lines"]}
     review = []
     for index, block in enumerate(blocks, start=1):
-        if block["kind"] != "code" or not block["text"]:
+        if block["kind"] != "code":
             continue
+        transcription = block["text"]
+        missing = not transcription.strip()
         ocr = _normalize_code("\n".join(lines[line_id] for line_id in block["line_ids"] if line_id in lines))
-        haiku = _normalize_code(block["text"])
-        if ocr != haiku:
+        haiku = "" if missing else _normalize_code(transcription)
+        if missing or ocr != haiku:
             review.append({
-                "page": page_id, "block": index, "reason": "code_text_differs",
+                "page": page_id, "block": index,
+                "reason": "code_text_missing" if missing else "code_text_differs",
                 "ocr_chars": len(ocr), "haiku_chars": len(haiku),
             })
     return review
