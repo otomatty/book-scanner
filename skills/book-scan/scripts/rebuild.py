@@ -45,6 +45,7 @@ ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 HEADING_NUMBER_RE = re.compile(r"^([0-9０-９]+(?:[.．][0-9０-９]+)*[.．]?)(?=[^\s\d.．\-－−])")
 BODY_KINDS = ("paragraph", "list_item")
 TRANSCRIBED_KINDS = ("code", "running_head", "page_number")
+SMALL_TEXT_SCALE = 0.8
 KINDS = [
     "heading", "paragraph", "list_item", "code", "equation", "table",
     "figure", "caption", "footnote", "page_number", "running_head", "other",
@@ -177,18 +178,21 @@ body { margin: 0; }
 @page { margin: 0; }
 .page { position: relative; box-sizing: border-box; overflow: hidden; }
 """
-FLOW_CSS = """\
-.page { display: flex; flex-direction: column; line-height: 1.5; }
-.page > *, .footnotes > * { flex: none; margin: 0; }
-.page > table { align-self: flex-start; }
-.page > .footnotes { margin-top: auto; border-top: 0.2mm solid #888; }
-.caption, .footnote, .running { font-size: 0.8em; }
-.running { color: #666; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 0.5em; font-family: monospace; }
-table { border-collapse: collapse; }
-td { border: 1px solid #888; padding: 0.1em 0.3em; }
-.ocr-figure { position: relative; max-width: 100%; container-type: inline-size; }
-.ocr-figure img { width: 100%; height: auto; display: block; }
+FLOW_CSS = f"""\
+.page {{ display: flex; flex-direction: column; line-height: 1.5; }}
+.page > *, .footnotes > *, .bottom-running > * {{ flex: none; margin: 0; }}
+.page > table {{ align-self: flex-start; }}
+.page > .footnotes {{ margin-top: auto; border-top: 0.2mm solid #888; }}
+.page > .bottom-running {{ margin-top: auto; }}
+.page > .footnotes + .bottom-running {{ margin-top: 0; }}
+.page > :is(h1, h2, h3, h4, h5, h6) {{ font-size: inherit; }}
+.caption, .footnote, .running {{ font-size: {SMALL_TEXT_SCALE}em; }}
+.running {{ color: #666; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 0.5em; font-family: monospace; }}
+table {{ border-collapse: collapse; }}
+td {{ border: 1px solid #888; padding: 0.1em 0.3em; }}
+.ocr-figure {{ position: relative; max-width: 100%; container-type: inline-size; }}
+.ocr-figure img {{ width: 100%; height: auto; display: block; }}
 """
 FALLBACK_CSS = """\
 .page img { display: block; }
@@ -631,8 +635,20 @@ def _line_pitch(body_blocks: list[list[dict]], font_px: float) -> float | None:
     return max(1.2 * font_px, min(2.2 * font_px, median(pitches)))
 
 
+def _block_font_scale(kind: str, boxes: list[list[int]], body_height: float) -> float:
+    if kind in ("caption", "footnote", "running_head", "page_number"):
+        return SMALL_TEXT_SCALE
+    if kind in ("heading", "code") and body_height:
+        ratio = _median_line_height(boxes) / body_height
+        if kind == "heading" and ratio >= 1.15:
+            return float(f"{min(ratio, 2):.2f}")
+        if kind == "code" and ratio:
+            return float(f"{min(1.2, max(0.7, ratio)):.2f}")
+    return 1.0
+
+
 def _block_text_styles(
-    kind: str, boxes: list[list[int]], body_left: float, body_height: float, font_px: float,
+    kind: str, boxes: list[list[int]], body_left: float, font_px: float, block_font_px: float,
 ) -> list[str]:
     if not boxes or kind == "figure":
         return []
@@ -640,28 +656,25 @@ def _block_text_styles(
     lefts = [box[0] for box in boxes]
     offset = min(lefts) - body_left
     if offset >= 0.7 * font_px:
-        styles.append(f"margin-left: {offset / PX_PER_MM:.2f}mm")
+        styles.append(f"margin-left: {offset / block_font_px:.3f}em")
     if len(lefts) > 1:
         indent = lefts[0] - median(lefts[1:])
         if kind == "paragraph" and indent >= 0.5 * font_px:
             styles.append("text-indent: 1em")
         if kind == "list_item" and indent < 0:
-            hanging = -indent / PX_PER_MM
-            styles.extend([f"padding-left: {hanging:.2f}mm", f"text-indent: -{hanging:.2f}mm"])
-    if kind == "heading" and body_height:
-        ratio = _median_line_height(boxes) / body_height
-        if ratio >= 1.15:
-            styles.append(f"font-size: {min(ratio, 2):.2f}em")
+            hanging = -indent / block_font_px
+            styles.extend([f"padding-left: {hanging:.3f}em", f"text-indent: -{hanging:.3f}em"])
     return styles
 
 
-def _code_styles(boxes: list[list[int]], body_height: float, body_pitch: float) -> list[str]:
+def _code_styles(
+    boxes: list[list[int]], body_pitch: float, block_font_px: float, font_scale: float,
+) -> list[str]:
     pitches = [current[1] - previous[1] for previous, current in zip(boxes, boxes[1:])
                if current[1] > previous[1]]
     pitch = median(pitches) if pitches else body_pitch
-    height = _median_line_height(boxes)
-    ratio = min(1.2, max(0.7, height / body_height)) if height and body_height else 1.0
-    return [f"line-height: {pitch / PX_PER_MM:.2f}mm", f"font-size: {ratio:.2f}em"]
+    line_height = max(1.0, min(2.2, pitch / block_font_px))
+    return [f"line-height: {line_height:.3f}", f"font-size: {font_scale:.2f}em"]
 
 
 def render_haiku(
@@ -701,39 +714,71 @@ def render_haiku(
     pitch = measured_pitch if measured_pitch is not None else 1.5 * font_px
     line_gap = pitch - (body_height or font_px)
 
-    content, footnotes = [], []
-    previous_bottom = {False: None, True: None}
-    for index, (block, block_lines) in enumerate(zip(blocks, lines_by_block)):
+    crops = [
+        source_box(block["box"], scale, width, height) if len(block["box"]) == 4 else None
+        for block in blocks
+    ]
+    boxes_by_block = [[line["box"] for line in block_lines] for block_lines in lines_by_block]
+    bounds = []
+    footnote_tops, content_bottoms = [], []
+    running_kinds = ("page_number", "running_head")
+    for block, line_boxes, crop in zip(blocks, boxes_by_block, crops):
         kind = block["kind"]
-        crop = source_box(block["box"], scale, width, height) if len(block["box"]) == 4 else None
-        line_boxes = [line["box"] for line in block_lines]
-        styles = []
-        if body_left is not None:
-            styles = _block_text_styles(kind, line_boxes, body_left, body_height, font_px)
-        if kind == "code":
-            styles.extend(_code_styles(line_boxes, body_height, pitch))
-        is_footnote = kind == "footnote"
         if kind in ("figure", "table") and crop is not None:
             top, bottom = crop[1], crop[3]
         elif line_boxes:
-            top, bottom = line_boxes[0][1], line_boxes[-1][3]
+            top = min(box[1] for box in line_boxes)
+            bottom = max(box[3] for box in line_boxes)
         elif crop is not None:
             top, bottom = crop[1], crop[3]
         else:
             top = bottom = None
+        bounds.append((top, bottom))
+        if kind == "footnote" and top is not None:
+            footnote_tops.append(top)
+        if kind != "footnote" and kind not in running_kinds and bottom is not None:
+            content_bottoms.append(bottom)
+
+    if any(block["kind"] == "footnote" for block in blocks):
+        footer_threshold = min(footnote_tops, default=height)
+    else:
+        footer_threshold = max(height / 2, max(content_bottoms, default=0))
+
+    content, footnotes, bottom_running = [], [], []
+    destinations = {"content": content, "footnotes": footnotes, "bottom_running": bottom_running}
+    previous_bottom = dict.fromkeys(destinations)
+    for index, block in enumerate(blocks):
+        kind = block["kind"]
+        block_lines, line_boxes = lines_by_block[index], boxes_by_block[index]
+        crop = crops[index]
+        top, bottom = bounds[index]
+        group = "content"
+        if kind == "footnote":
+            group = "footnotes"
+        elif kind in running_kinds and top is not None and top > footer_threshold:
+            group = "bottom_running"
+        font_scale = _block_font_scale(kind, line_boxes, body_height)
+        block_font_px = font_px * font_scale
+        styles = []
+        if body_left is not None:
+            styles = _block_text_styles(kind, line_boxes, body_left, font_px, block_font_px)
+        if kind == "code":
+            styles.extend(_code_styles(line_boxes, pitch, block_font_px, font_scale))
+        elif kind == "heading" and font_scale != 1:
+            styles.append(f"font-size: {font_scale:.2f}em")
         if top is not None:
-            previous = previous_bottom[is_footnote]
+            previous = previous_bottom[group]
             if previous is not None:
                 gap = max(0, min(4 * pitch, top - previous - line_gap))
                 if gap:
-                    styles.insert(0, f"margin-top: {gap / PX_PER_MM:.2f}mm")
-            previous_bottom[is_footnote] = bottom
+                    styles.insert(0, f"margin-top: {gap / block_font_px:.3f}em")
+            previous_bottom[group] = bottom
         if index in figures:
             assert crop is not None
             markup = _figure_html(figures[index], block_lines, crop, styles)
         else:
             markup = _block_html(block, [line["text"] for line in block_lines], styles)
-        (footnotes if is_footnote else content).append(markup)
+        destinations[group].append(markup)
     unplaced = [line["text"] for line_id, line in lines.items() if line_id not in placed]
     if unplaced:
         content.append(f'<p class="unplaced">{escape(_join_lines(unplaced))}</p>')
@@ -742,11 +787,10 @@ def render_haiku(
         notes.append(f"{page_id}: 存在しない line_id が {len(unknown)} 件")
     if footnotes:
         content.append('<div class="footnotes">\n' + "\n".join(footnotes) + "\n</div>")
+    if bottom_running:
+        content.append('<div class="bottom-running">\n' + "\n".join(bottom_running) + "\n</div>")
     boxes = [tuple(line["box"]) for line in layout["lines"]]
-    boxes.extend(
-        source_box(block["box"], scale, width, height)
-        for block in blocks if len(block["box"]) == 4
-    )
+    boxes.extend(crop for crop in crops if crop is not None)
     style = _page_style(boxes, font_size, width, height)
     if measured_pitch is not None:
         style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"

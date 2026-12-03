@@ -82,7 +82,7 @@ def test_render_haiku() -> None:
     assert "<h2>見出し &lt;1&gt;</h2>" in html
     assert "<p>最初の段落です。</p>" in html
     assert "<p>one two</p>" in html
-    assert '<pre style="line-height: 3.59mm; font-size: 0.86em"><code>if x &lt; 2:\n    print(x)</code></pre>' in html
+    assert '<pre style="line-height: 1.744; font-size: 0.86em"><code>if x &lt; 2:\n    print(x)</code></pre>' in html
     assert 'data-latex="x &lt; &quot;y&quot;"><span class="ocr">x &lt; &quot;y&quot;</span>' in html
     assert "<table><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>" in html
     assert (
@@ -122,10 +122,10 @@ def test_haiku_transcriptions_and_code_style() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 700, {}, [], scale=0.5)
     assert "background: #eee; padding: 0.5em; font-family: monospace;" in html
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
-    assert '<pre style="margin-top: 1.71mm; line-height: 2.31mm; font-size: 0.70em">' in html
+    assert '<pre style="margin-top: 0.816em; line-height: 1.102; font-size: 0.70em">' in html
     assert '<code>src/\n├── cart/\n│   &lt;item&gt;&amp;</code></pre>' in html
     assert '<div class="running">章 &amp; 節</div>' in html
-    assert '<div class="running" style="margin-top: 3.42mm">142</div>' in html
+    assert '<div class="running" style="margin-top: 1.429em">142</div>' in html
 
 
 def test_code_review_ignores_whitespace_and_box_drawing() -> None:
@@ -148,14 +148,37 @@ def test_haiku_spacing_and_indents() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 700, {}, [])
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
     assert f'<p style="text-indent: 1em">{text * 3}</p>' in html
-    assert f'<p style="margin-top: 5.13mm; margin-left: 5.98mm">{text * 2}</p>' in html
-    assert f'<p class="li" style="padding-left: 2.99mm; text-indent: -2.99mm">{text * 2}</p>' in html
+    assert f'<p style="margin-top: 1.714em; margin-left: 2.000em">{text * 2}</p>' in html
+    assert f'<p class="li" style="padding-left: 1.000em; text-indent: -1.000em">{text * 2}</p>' in html
 
     for pitch, expected in ((40, "3.59mm"), (100, "6.58mm")):
         layout = {"lines": [line(i, text, (100, y, 450, y + 40)) for i, y in enumerate((20, 20 + pitch))]}
         data = {"blocks": [block("paragraph", "l0", "l1")]}
         html = rebuild.render_haiku("0001L", layout, data, 700, 700, {}, [])
         assert f'font-size: 2.99mm; line-height: {expected};' in html
+
+
+def test_haiku_spacing_uses_block_font_scale() -> None:
+    text = "文" * 10
+    layout = {"lines": [
+        line(0, text, (100, 20, 500, 60)),
+        line(1, text, (100, 140, 500, 180)),
+        line(2, "見出し", (160, 260, 500, 320)),
+        line(3, "脚注1", (100, 500, 500, 540)),
+        line(4, "脚注2", (160, 620, 500, 660)),
+    ]}
+    data = {"blocks": [
+        block("paragraph", "l0"),
+        block("paragraph", "l1"),
+        block("heading", "l2", heading_level=2),
+        block("footnote", "l3"),
+        block("footnote", "l4"),
+    ]}
+    html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
+    assert f'<p style="margin-top: 1.500em">{text}</p>' in html
+    assert '<h2 style="margin-top: 1.000em; margin-left: 1.000em; font-size: 1.50em">見出し</h2>' in html
+    assert '.caption, .footnote, .running { font-size: 0.8em; }' in html
+    assert '<p class="footnote" style="margin-top: 1.875em; margin-left: 1.875em">脚注2</p>' in html
 
 
 def test_haiku_spacing_uses_scaled_figure_and_table_boxes() -> None:
@@ -174,9 +197,9 @@ def test_haiku_spacing_uses_scaled_figure_and_table_boxes() -> None:
         block("paragraph", "l4"),
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {1: ("figure.jpg", 29.91)}, [], scale=0.5)
-    assert '<figure class="ocr-figure" style="width: 29.91mm; margin-top: 5.13mm">' in html
+    assert '<figure class="ocr-figure" style="width: 29.91mm; margin-top: 1.714em">' in html
     assert "<table>" in html
-    assert f'<p style="margin-top: 20.51mm">{text}</p>' in html
+    assert f'<p style="margin-top: 6.857em">{text}</p>' in html
 
 
 def test_haiku_headings_and_footnotes() -> None:
@@ -212,6 +235,36 @@ def test_haiku_headings_and_footnotes() -> None:
     footnotes = footnotes.split("</div>", 1)[0]
     assert '<p class="footnote">脚注 &lt;1&gt;</p>' in footnotes
     assert re.search(r'<p class="footnote"[^>]*>脚注 &amp; 2</p>', footnotes)
+
+
+def test_bottom_running_blocks() -> None:
+    layout = {"lines": [
+        line(0, "本文", (100, 450, 450, 490)),
+        line(1, "脚注", (100, 640, 450, 670)),
+        line(2, "下の柱", (100, 710, 450, 730)),
+    ]}
+    blocks = [
+        block("page_number", box=[50, 5, 60, 9], text="上の番号"),
+        block("page_number", box=[50, 215, 60, 225], text="本文より上の番号"),
+        block("page_number", box=[50, 340, 60, 350], text="下の番号"),
+        block("running_head", "l2"),
+        block("running_head", text="座標のない柱"),
+        block("paragraph", "l0"),
+    ]
+    for footnotes in ([block("footnote", "l1")], []):
+        html = rebuild.render_haiku("0001L", layout, {"blocks": blocks + footnotes}, 700, 800, {}, [], scale=0.5)
+        body, footer = html.split('<div class="bottom-running">', 1)
+        assert body.index(">上の番号</div>") < body.index(">本文より上の番号</div>") < body.index(">本文</p>")
+        assert ">座標のない柱</div>" in body
+        assert ">下の番号</div>" not in body
+        assert ">下の柱</div>" not in body
+        assert ">下の番号</div>" in footer
+        assert ">下の柱</div>" in footer
+        if footnotes:
+            assert '<div class="footnotes">\n<p class="footnote">脚注</p>\n</div>' in body
+        else:
+            assert '<div class="footnotes">' not in body
+            assert '.page > .bottom-running { margin-top: auto; }' in html
 
 
 def test_empty_table_preserves_ocr_lines() -> None:
@@ -964,8 +1017,10 @@ if __name__ == "__main__":
     test_haiku_transcriptions_and_code_style()
     test_code_review_ignores_whitespace_and_box_drawing()
     test_haiku_spacing_and_indents()
+    test_haiku_spacing_uses_block_font_scale()
     test_haiku_spacing_uses_scaled_figure_and_table_boxes()
     test_haiku_headings_and_footnotes()
+    test_bottom_running_blocks()
     test_empty_table_preserves_ocr_lines()
     test_empty_latex_preserves_ocr_lines()
     test_figure_sets_top_padding()
