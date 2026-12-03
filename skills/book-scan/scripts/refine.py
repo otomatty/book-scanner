@@ -64,6 +64,7 @@ SCHEMA = {
 SYSTEM_PROMPT = """\
 1 枚目の画像は元のページ、2 枚目は再現ページです。
 ブロック一覧の index は識別番号、tag と class は要素の種類です。orig と rendered は上端、下端の順で、ページの高さに対する割合です。orig が null なら元の座標は不明です。
+orig_x と rendered_x は左端の位置で、ページの幅に対する割合です。
 font_size はページの文字の大きさに対する倍率、margin_top と margin_left はブロックの文字の大きさを基準にした em、line_height はブロックの文字の大きさに対する倍率です。
 再現ページの文字の大きさ、行間、ブロック間の間隔、左の位置を元のページに近づけてください。特にページからはみ出さないようにしてください。文字は変えないでください。
 下端の差は再現 − 元のページです。fit_scale が 1 未満のときはページ全体の文字を縮小しています。
@@ -72,7 +73,7 @@ font_size はページの文字の大きさに対する倍率、margin_top と m
 直す必要がなければ done を true にし、blocks は空にしてください。
 """
 REFINE_STYLE_RE = re.compile(
-    r"<style\s+data-refine(?:\s*=\s*(?:\"\"|''))?\s*>.*?</style\s*>\r?\n?",
+    r"<style\s+data-refine(?:\s*=\s*(?:\"\"|''))?\s*>(.*?)</style\s*>\r?\n?",
     re.IGNORECASE | re.DOTALL,
 )
 HEAD_END_RE = re.compile(r"</head\s*>", re.IGNORECASE)
@@ -97,6 +98,8 @@ MEASURE_JS = r"""
       class: element.className,
       orig: element.dataset.orig ? element.dataset.orig.split(/\s+/).map(Number) : null,
       rendered: [relativeY(box.top), relativeY(box.bottom)],
+      orig_x: element.dataset.origX ? Number(element.dataset.origX) : null,
+      rendered_x: (box.left - rect.left) / rect.width,
       font_size: font / pageFont,
       margin_top: parseFloat(style.marginTop) / font,
       margin_left: parseFloat(style.marginLeft) / font,
@@ -146,9 +149,9 @@ def validate_response(data: object, indices: set[int]) -> tuple[bool, Changes]:
                 raise ValueError(invalid)
             if lower == 0 or value > 0:
                 values[name] = float(min(upper, max(lower, value)))
-        if block["index"] in indices:
-            changes[block["index"]] = values
-    return data["done"], {index: values for index, values in changes.items() if values}
+        if block["index"] in indices and values:
+            changes.setdefault(block["index"], {}).update(values)
+    return data["done"], changes
 
 
 def merge_changes(previous: Changes, updates: Changes) -> Changes:
@@ -187,14 +190,21 @@ def insert_refine(html: str, css: str) -> str:
 
 
 def measure_metrics(measured: dict) -> dict:
-    comparable = [block for block in measured["blocks"] if block["orig"] is not None]
-    body = [block for block in comparable if not block["exclude_bottom"]]
+    blocks = measured["blocks"]
+    comparable = [block for block in blocks if block["orig"] is not None]
+    body = [block for block in blocks if not block["exclude_bottom"]]
+    original_body = [block for block in body if block["orig"] is not None]
+    if body and not original_body:
+        raise ValueError(MISSING_BOUNDS)
     rendered_bottom = max((block["rendered"][1] for block in body), default=0.0)
-    original_bottom = max((block["orig"][1] for block in body), default=0.0)
+    original_bottom = max((block["orig"][1] for block in original_body), default=0.0)
     positions = [abs(block["rendered"][0] - block["orig"][0]) for block in comparable]
+    x_positions = [abs(block["rendered_x"] - block["orig_x"]) for block in blocks
+                   if block.get("orig_x") is not None]
     return {
         "bottom_delta": rendered_bottom - original_bottom,
         "position_delta": median(positions) if positions else 0.0,
+        "x_delta": median(x_positions) if x_positions else 0.0,
         "fit_scale": measured["fit_scale"],
         "overflow": measured["overflow"],
     }
@@ -210,7 +220,7 @@ def passes(metrics: dict) -> bool:
 
 
 def score(metrics: dict) -> float:
-    return (abs(metrics["bottom_delta"]) + metrics["position_delta"]
+    return (abs(metrics["bottom_delta"]) + metrics["position_delta"] + metrics["x_delta"]
             + (1 - metrics["fit_scale"]) + int(metrics["overflow"]))
 
 
@@ -294,23 +304,42 @@ def request_haiku(
     return result
 
 
-def read_saved(path: Path, base_sha256: str) -> dict | None:
+def read_saved(path: Path, base_sha256: str, *, reusable_only: bool = True) -> dict | None:
     try:
         saved = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if (isinstance(saved, dict) and saved.get("base_sha256") == base_sha256
-            and isinstance(saved.get("css"), str)
-            and isinstance(saved.get("before"), dict)
-            and isinstance(saved.get("after"), dict)
-            and saved.get("status") in ("ok", "improved", "unchanged")):
-        return saved
-    return None
+    if not isinstance(saved, dict) or saved.get("base_sha256") != base_sha256:
+        return None
+    if reusable_only and (not isinstance(saved.get("css"), str)
+                          or not isinstance(saved.get("before"), dict)
+                          or not isinstance(saved.get("after"), dict)
+                          or saved.get("status") not in ("ok", "improved", "unchanged")):
+        return None
+    return saved
+
+
+def published_changes(original: str, saved: dict | None) -> Changes:
+    styles = REFINE_STYLE_RE.findall(original)
+    if len(styles) != 1 or saved is None or not isinstance(saved.get("changes"), dict):
+        return {}
+    changes: Changes = {}
+    for index, values in saved["changes"].items():
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)", index) or not isinstance(values, dict):
+            return {}
+        for name, value in values.items():
+            if name not in LIMITS or type(value) not in (int, float):
+                return {}
+            lower, upper, _ = LIMITS[name]
+            if not lower <= value <= upper:
+                return {}
+        changes[int(index)] = values
+    return changes if render_css(changes) == styles[0].strip() else {}
 
 
 def refine_page(
     path: Path, book: Path, args: argparse.Namespace, get_page: Callable, get_client: Callable,
-    notes: list[str],
+    notes: list[str], *, run_id: str | None = None,
 ) -> tuple[str, dict]:
     original = path.read_bytes().decode("utf-8")
     meta = RefineMetaParser()
@@ -336,29 +365,35 @@ def refine_page(
     result = {"base_sha256": base_sha256, "css": "", "rounds": rounds}
     before = after = None
     css = ""
+    changes: Changes = {}
     try:
         page = get_page()
         measured = open_and_measure(page, path.parent, base)
-        if not any(block["orig"] is not None for block in measured["blocks"]):
-            notes.append(f"{path.stem}: 元の座標を持つブロックがありません")
-            raise ValueError(MISSING_BOUNDS)
         before = after = measure_metrics(measured)
-        changes: Changes = {}
         status = "ok" if passes(before) else "unchanged"
         if status != "ok" and args.max_rounds:
+            changes = published_changes(original, read_saved(sidecar, base_sha256, reusable_only=False))
+            css = render_css(changes)
+            if css:
+                measured = open_and_measure(page, path.parent, insert_refine(base, css))
+                after = measure_metrics(measured)
+                status = "improved"
             client = get_client()
             png = (book / "pages" / f"{path.stem}.png").read_bytes()
             source = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
             if source is None:
                 raise ValueError("元のページ画像を読めませんでした")
             original_jpeg, *_ = rebuild.prepare_image(source, args.max_edge)
+            if run_id is None:
+                run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
             for round_number in range(1, args.max_rounds + 1):
                 png = page.locator(".page").screenshot()
                 screenshot = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
                 screenshot_jpeg, *_ = rebuild.prepare_image(screenshot, args.max_edge)
-                image_path = book / "refine" / f"{path.stem}-r{round_number}.jpg"
+                image_path = book / "refine" / f"{path.stem}-{run_id}-r{round_number}.jpg"
                 image_path.parent.mkdir(exist_ok=True)
-                rebuild._write_bytes(image_path, screenshot_jpeg)
+                with image_path.open("xb") as image:
+                    image.write(screenshot_jpeg)
                 record = {
                     "round": round_number, "image": image_path.relative_to(book).as_posix(),
                     "response": None, "css": css, "score_before": score(after), "score_after": None,
@@ -385,14 +420,17 @@ def refine_page(
                 status = "improved"
                 if passes(after):
                     break
-        result.update(status=status, css=css)
+        result.update(status=status)
     except Exception as exc:
-        result.update(status="failed", reason=rebuild.safe_message(exc), css=css)
+        if isinstance(exc, ValueError) and str(exc) == MISSING_BOUNDS:
+            notes.append(f"{path.stem}: 元の座標を持つ本文ブロックがありません")
+        result.update(status="failed", reason=rebuild.safe_message(exc))
 
     status = result["status"]
-    result.update(before=before, after=after)
-    if args.max_rounds and (status != "failed" or css):
-        refined = insert_refine(base, result["css"])
+    result.update(before=before, after=after, css=css,
+                  changes={str(index): values for index, values in changes.items()})
+    if args.max_rounds and (status != "failed" or any(record["accepted"] for record in rounds)):
+        refined = insert_refine(base, css)
         rebuild._write_text(sidecar, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         if original != refined:
             rebuild._write_text(path, refined)
@@ -401,6 +439,7 @@ def refine_page(
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     book = rebuild.resolve_books_dir(args.books_dir) / args.book
     html_dir = book / "html"
     if not html_dir.is_dir():
@@ -455,7 +494,7 @@ def run(args: argparse.Namespace) -> int:
 
         for path in paths:
             try:
-                status, result = refine_page(path, book, args, get_page, get_client, notes)
+                status, result = refine_page(path, book, args, get_page, get_client, notes, run_id=run_id)
             except Exception as exc:
                 status, result = "failed", {"reason": rebuild.safe_message(exc)}
             if status == "failed":
@@ -491,7 +530,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--model", default="claude-haiku-5-5", help="Haiku のモデル")
     parser.add_argument("--effort", default="medium", help="Haiku の effort")
     parser.add_argument("--max-edge", type=int, default=1600, help="送信画像の長辺の上限（px）")
-    parser.add_argument("--force", action="store_true", help="保存済みの補正を使わずにやり直す")
+    parser.add_argument("--force", action="store_true", help="保存済みの結果を再利用せずに測り直す")
     return parser.parse_args(argv)
 
 

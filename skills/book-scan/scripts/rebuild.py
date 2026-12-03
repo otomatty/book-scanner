@@ -801,6 +801,8 @@ def render_haiku(
     content, footnotes, bottom_running = [], [], []
     destinations = {"content": content, "footnotes": footnotes, "bottom_running": bottom_running}
     indices_by_group = {group: [] for group in destinations}
+    previous_index = None
+    previous_group = "content"
     for index, block in enumerate(blocks):
         if index in omitted_running:
             continue
@@ -809,9 +811,14 @@ def render_haiku(
         group = "content"
         if kind == "footnote":
             group = "footnotes"
-        elif kind in RUNNING_KINDS and top is not None and top > footer_threshold:
-            group = "bottom_running"
+        elif kind in RUNNING_KINDS:
+            if (previous_index is not None and blocks[previous_index]["kind"] in RUNNING_KINDS
+                    and _same_running_row(bounds[previous_index], bounds[index])):
+                group = previous_group
+            elif top is not None and top > footer_threshold:
+                group = "bottom_running"
         indices_by_group[group].append(index)
+        previous_index, previous_group = index, group
 
     def position_boxes(index: int) -> list[list[int]]:
         line_boxes, crop = boxes_by_block[index], crops[index]
@@ -821,12 +828,18 @@ def render_haiku(
 
     def render_block(index: int, styles: list[str]) -> str:
         top, bottom = bounds[index]
+        crop = crops[index]
         attributes = f' data-block="{index}"'
         if top is not None:
             attributes += f' data-orig="{top / height:.4f} {bottom / height:.4f}"'
+            boxes = position_boxes(index)
+            if crop is not None and (blocks[index]["kind"] in ("figure", "table") or not boxes):
+                left = crop[0]
+            else:
+                left = min(box[0] for box in boxes)
+            attributes += f' data-orig-x="{left / width:.4f}"'
         block_lines = lines_by_block[index]
         if index in figures:
-            crop = crops[index]
             assert crop is not None
             return _figure_html(figures[index], block_lines, crop, styles, attributes)
         return _block_html(blocks[index], [line["text"] for line in block_lines], styles, attributes)
@@ -869,7 +882,7 @@ def render_haiku(
                     if gap:
                         styles.insert(1 if grouped else 0, f"margin-top: {gap / block_font_px:.3f}em")
                 previous_bottom = bottom
-            previous_code_padding = code_padding
+                previous_code_padding = code_padding
             if not grouped:
                 markup = render_block(index, styles)
             else:

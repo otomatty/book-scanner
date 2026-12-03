@@ -31,13 +31,14 @@ def test_validate_response() -> None:
         block(0, font_size=4, line_height=2),
         block(1, font_size=0.1, margin_top=9, margin_left=30, line_height=0.75),
         block(0, margin_top=-2, margin_left=3, line_height=5),
-        block(2, line_height=1.5),
+        block(2, margin_top=1),
         block(2),
         block(99, font_size=1.5),
     ]}
     assert refine.validate_response(data, {0, 1, 2}) == (False, {
-        0: {"margin_top": 0.0, "margin_left": 3.0, "line_height": 2.5},
+        0: {"font_size": 2.5, "margin_top": 0.0, "margin_left": 3.0, "line_height": 2.5},
         1: {"font_size": 0.5, "margin_top": 6.0, "margin_left": 20.0, "line_height": 1.0},
+        2: {"margin_top": 1.0},
     })
     assert refine.validate_response({"done": True, "blocks": []}, set()) == (True, {})
     assert refine.validate_response(
@@ -115,30 +116,51 @@ def test_style_round_trip() -> None:
 
 def test_measure_metrics() -> None:
     measured = {"fit_scale": 0.96, "overflow": True, "blocks": [
-        {"orig": [0.1, 0.7], "rendered": [0.12, 0.55], "exclude_bottom": False},
-        {"orig": [0.4, 0.6], "rendered": [0.5, 0.75], "exclude_bottom": False},
+        {"orig": [0.1, 0.7], "rendered": [0.12, 0.55], "orig_x": 0.1, "rendered_x": 0.3, "exclude_bottom": False},
+        {"orig": [0.4, 0.6], "rendered": [0.5, 0.75], "orig_x": 0.3, "rendered_x": 0.2, "exclude_bottom": False},
         {"orig": [0.8, 0.84], "rendered": [0.85, 0.87], "exclude_bottom": True},
         {"orig": [0.95, 0.99], "rendered": [0.9, 0.91], "exclude_bottom": True},
         {"orig": None, "rendered": [0.9, 1.1], "exclude_bottom": False},
     ]}
     metrics = refine.measure_metrics(measured)
-    assert math.isclose(metrics["bottom_delta"], 0.05)
+    assert math.isclose(metrics["bottom_delta"], 0.4)
     assert math.isclose(metrics["position_delta"], 0.05)
+    assert math.isclose(metrics["x_delta"], 0.15)
     assert metrics["fit_scale"] == 0.96 and metrics["overflow"]
     assert refine.measure_metrics({**measured, "blocks": []}) == {
-        "bottom_delta": 0, "position_delta": 0, "fit_scale": 0.96, "overflow": True,
+        "bottom_delta": 0, "position_delta": 0, "x_delta": 0, "fit_scale": 0.96, "overflow": True,
     }
+    running = measured["blocks"][2]
+    assert refine.measure_metrics({**measured, "blocks": [running]})["bottom_delta"] == 0
+
+
+def test_missing_body_bounds_fails_even_with_running_bounds() -> None:
+    measured = {"fit_scale": 1.0, "overflow": False, "blocks": [
+        {"orig": [0.1, 0.15], "rendered": [0.1, 0.15], "exclude_bottom": True},
+        {"orig": None, "rendered": [0.2, 0.9], "exclude_bottom": False},
+    ]}
+    args = refine.parse_args(["--book", "fixture"])
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        path = book / "0001L.html"
+        path.write_bytes(BASE.encode("utf-8"))
+        with patch.object(refine, "open_and_measure", return_value=measured):
+            client = MagicMock()
+            status, result = refine.refine_page(path, book, args, object, client, [])
+        assert status == "failed" and result["reason"] == refine.MISSING_BOUNDS
+        assert not path.with_suffix(".refine.json").exists()
+        client.assert_not_called()
 
 
 def test_passes_and_score() -> None:
-    metrics = {"bottom_delta": -0.03, "position_delta": 0.15, "fit_scale": 0.999, "overflow": False}
+    metrics = {"bottom_delta": -0.03, "position_delta": 0.15, "x_delta": 0.02, "fit_scale": 0.999, "overflow": False}
     assert refine.passes(metrics)
     assert refine.passes({**metrics, "bottom_delta": 0.03, "fit_scale": 1})
     assert not refine.passes({**metrics, "bottom_delta": 0.031})
     assert not refine.passes({**metrics, "fit_scale": 0.998})
     assert not refine.passes({**metrics, "overflow": True})
-    assert math.isclose(refine.score(metrics), 0.181)
-    assert math.isclose(refine.score({**metrics, "fit_scale": 0.9, "overflow": True}), 1.28)
+    assert math.isclose(refine.score(metrics), 0.201)
+    assert math.isclose(refine.score({**metrics, "fit_scale": 0.9, "overflow": True}), 1.30)
 
 
 def test_measure_only_and_reuse() -> None:
@@ -324,6 +346,7 @@ def test_failure_before_acceptance_preserves_published_files() -> None:
         published_json = json.dumps({
             "base_sha256": hashlib.sha256(BASE.encode("utf-8")).hexdigest(),
             "status": "improved", "css": css, "rounds": [],
+            "changes": {"0": {"margin_top": 1}},
         }).encode("utf-8")
         sidecar.write_bytes(published_json)
         with (
@@ -371,7 +394,9 @@ def test_round_failure_preserves_accepted_css() -> None:
             ]),
         ):
             client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: replies.pop(0)))
-            status, result = refine.refine_page(path, book, args, lambda: page, lambda: client, [])
+            status, result = refine.refine_page(
+                path, book, args, lambda: page, lambda: client, [], run_id="20261203-101500",
+            )
         assert status == "failed" and result["reason"] == "max_tokens"
         assert result["before"] == refine.measure_metrics(initial)
         assert result["after"] == refine.measure_metrics(improved)
@@ -381,6 +406,8 @@ def test_round_failure_preserves_accepted_css() -> None:
         sidecar = path.with_suffix(".refine.json")
         assert json.loads(sidecar.read_text(encoding="utf-8")) == result
         first, second = result["rounds"]
+        assert first["image"] == "refine/0001L-20261203-101500-r1.jpg"
+        assert second["image"] == "refine/0001L-20261203-101500-r2.jpg"
         assert first["accepted"] and first["score_after"] < first["score_before"]
         assert not second["accepted"] and second["score_after"] is None
         assert (book / second["image"]).read_bytes() == b"round2"
@@ -395,17 +422,108 @@ def test_round_failure_preserves_accepted_css() -> None:
             usage={"input_tokens": 80, "output_tokens": 10}, stop_reason="end_turn",
         )
         with (
-            patch.object(refine, "open_and_measure", return_value=initial) as measure,
+            patch.object(refine, "open_and_measure", side_effect=[initial, improved]) as measure,
             patch.object(refine.cv2, "imdecode", return_value=object()),
             patch.object(refine.rebuild, "prepare_image", side_effect=[
-                (b"original", 1, 1, 1), (b"round1", 1, 1, 1),
+                (b"original", 1, 1, 1), (b"retry", 1, 1, 1),
             ]),
             patch.object(client.messages, "create", return_value=reply) as request,
         ):
-            status, retried = refine.refine_page(path, book, retry_args, lambda: page, lambda: client, [])
+            status, retried = refine.refine_page(
+                path, book, retry_args, lambda: page, lambda: client, [], run_id="20261203-101501",
+            )
             request.assert_called_once()
-            measure.assert_called_once_with(page, path.parent, BASE)
-        assert status == "unchanged" and len(retried["rounds"]) == 1
+            assert [call.args[2] for call in measure.call_args_list] == [
+                BASE, refine.insert_refine(BASE, accepted_css),
+            ]
+            content = request.call_args.kwargs["messages"][0]["content"]
+            assert json.loads(content[-1]["text"])["bottom_delta"] == refine.measure_metrics(improved)["bottom_delta"]
+        assert status == "improved" and len(retried["rounds"]) == 1
+        assert retried["css"] == accepted_css and retried["changes"] == {"0": {"margin_top": 1}}
+        assert (book / first["image"]).read_bytes() == b"round1"
+        assert (book / retried["rounds"][0]["image"]).read_bytes() == b"retry"
+
+
+def test_retry_scores_horizontal_changes_against_published_css() -> None:
+    page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
+    original_block = {
+        "index": 0, "orig": [0.1, 0.8], "rendered": [0.1, 0.7],
+        "orig_x": 0.1, "rendered_x": 0.5, "exclude_bottom": False,
+    }
+    original = {"fit_scale": 1.0, "overflow": False, "blocks": [original_block]}
+    published = {**original, "blocks": [{**original_block, "rendered_x": 0.2}]}
+    published_changes = {"0": {"font_size": 1.2, "margin_left": 1}}
+    published_css = refine.render_css({0: published_changes["0"]})
+    published_html = refine.insert_refine(BASE, published_css)
+    for trial_x, accepted, flags, run_id in (
+        (0.3, False, [], "20261203-102000"),
+        (0.1, True, ["--force"], "20261203-102001"),
+    ):
+        args = refine.parse_args(["--book", "fixture", "--max-rounds", "1", *flags])
+        trial = {**original, "blocks": [{**original_block, "rendered_x": trial_x}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            (book / "pages").mkdir()
+            (book / "pages" / "0001L.png").write_bytes(b"png")
+            path = book / "0001L.html"
+            path.write_bytes(published_html.encode("utf-8"))
+            sidecar = path.with_suffix(".refine.json")
+            saved = {
+                "base_sha256": hashlib.sha256(BASE.encode("utf-8")).hexdigest(),
+                "status": "improved", "css": published_css, "changes": published_changes,
+            }
+            if flags:
+                saved.update(before=refine.measure_metrics(original), after=refine.measure_metrics(published))
+            sidecar.write_text(json.dumps(saved), encoding="utf-8")
+            reply = SimpleNamespace(
+                content=[{"type": "text", "text": json.dumps({
+                    "done": False, "blocks": [block(0, margin_left=2)],
+                })}],
+                usage={}, stop_reason="end_turn",
+            )
+            create = MagicMock(return_value=reply)
+            client = SimpleNamespace(messages=SimpleNamespace(create=create))
+            with (
+                patch.object(refine, "open_and_measure", side_effect=[original, published, trial]) as measure,
+                patch.object(refine.cv2, "imdecode", return_value=object()),
+                patch.object(refine.rebuild, "prepare_image", return_value=(b"jpeg", 1, 1, 1)),
+            ):
+                status, result = refine.refine_page(
+                    path, book, args, lambda: page, lambda: client, [], run_id=run_id,
+                )
+            candidate = {"font_size": 1.2, "margin_left": 2}
+            assert [call.args[2] for call in measure.call_args_list] == [
+                BASE, published_html, refine.insert_refine(BASE, refine.render_css({0: candidate})),
+            ]
+            payload = create.call_args.kwargs
+            sent = json.loads(payload["messages"][0]["content"][-1]["text"])
+            assert sent["blocks"][0]["orig_x"] == 0.1 and sent["blocks"][0]["rendered_x"] == 0.2
+            assert "ページの幅に対する割合" in payload["system"]
+            assert status == "improved" and result["rounds"][0]["accepted"] == accepted
+            assert result["before"] == refine.measure_metrics(original)
+            assert result["after"] == refine.measure_metrics(trial if accepted else published)
+            assert result["changes"] == ({"0": candidate} if accepted else published_changes)
+            assert json.loads(sidecar.read_text(encoding="utf-8")) == result
+            assert path.read_bytes().decode("utf-8") == refine.insert_refine(BASE, result["css"])
+
+
+def test_run_shares_its_start_timestamp_across_pages() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        html_dir = Path(tmp) / "fixture" / "html"
+        html_dir.mkdir(parents=True)
+        for page_id in ("0001L", "0001R"):
+            (html_dir / f"{page_id}.html").touch()
+        args = refine.parse_args(["--books-dir", tmp, "--book", "fixture"])
+        with (
+            patch.object(refine, "datetime") as clock,
+            patch.object(refine, "refine_page", return_value=("skipped", {})) as process,
+            redirect_stdout(io.StringIO()),
+        ):
+            clock.now.return_value.strftime.return_value = "20261203-102500"
+            assert refine.run(args) == 0
+        clock.now.assert_called_once_with()
+        clock.now.return_value.strftime.assert_called_once_with("%Y%m%d-%H%M%S")
+        assert [call.kwargs["run_id"] for call in process.call_args_list] == ["20261203-102500"] * 2
 
 
 if __name__ == "__main__":
@@ -414,6 +532,7 @@ if __name__ == "__main__":
     test_merge_css()
     test_style_round_trip()
     test_measure_metrics()
+    test_missing_body_bounds_fails_even_with_running_bounds()
     test_passes_and_score()
     test_measure_only_and_reuse()
     test_read_saved_requires_reusable_status_and_metrics()
@@ -421,3 +540,5 @@ if __name__ == "__main__":
     test_missing_bounds_fails_without_writing_or_reusing()
     test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()
+    test_retry_scores_horizontal_changes_against_published_css()
+    test_run_shares_its_start_timestamp_across_pages()
