@@ -68,6 +68,20 @@ def log_argv(argv: list[str]) -> list[str]:
     return filtered
 
 
+def printed_fallback_pages(path: Path) -> list[str]:
+    record = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(record, dict) or not isinstance(record.get("pages"), list):
+        raise ValueError("印刷の記録の形式が不正です")
+    fallback_pages = []
+    for row in record["pages"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("page"), str)
+                or not isinstance(row.get("source"), str)):
+            raise ValueError("印刷の記録のページの形式が不正です")
+        if row["source"] != "haiku":
+            fallback_pages.append(row["page"])
+    return fallback_pages
+
+
 def run(args: argparse.Namespace, argv: list[str]) -> int:
     started = time.perf_counter()
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -122,6 +136,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
             error = f"{step} で止まりました: {reason}"
             break
 
+    book_dir = cli.resolve_books_dir(args.books_dir) / args.book
     log = Path("logs/process.jsonl")
     details = {
         "steps": progress,
@@ -131,6 +146,15 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
     }
     if "rebuild" in summaries:
         details["fallback_pages"] = [item["page"] for item in summaries["rebuild"].get("fallback", [])]
+    if "export" in summaries and stopped_at != "export":
+        pages_record = summaries["export"].get("pages_record")
+        try:
+            if not isinstance(pages_record, str) or not pages_record:
+                raise ValueError("印刷の記録のパスが不正です")
+            details["fallback_pages"] = printed_fallback_pages(book_dir / pages_record)
+        except (OSError, ValueError):
+            record_name = pages_record if isinstance(pages_record, str) and pages_record else "pages_record"
+            warnings.append(f"{record_name} を読めないため fallback_pages は rebuild の結果だけです")
     if stopped_at is None:
         details.update(
             pdf=summaries["export"]["pdf"],
@@ -146,7 +170,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
     summary = json.loads(stdout.getvalue())
     summary["pages"] = summaries[stopped_at or "correct"].get("pages", [])
     record = {"time": timestamp, "argv": log_argv(argv), "summary": summary, "steps": summaries}
-    log_path = cli.resolve_books_dir(args.books_dir) / args.book / log
+    log_path = book_dir / log
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8", newline="\n") as stream:

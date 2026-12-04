@@ -43,7 +43,13 @@ class ProcessTest(unittest.TestCase):
             fallback=[{"page": "0001L", "reason": "画像を使用"}], cost_usd=0.012345, warnings=["画像を使用"],
         )
         self.results["refine"][1].update(cost_usd=0.006211, warnings=["測定のみ"])
-        self.results["export"][1].update(pdf="pdf/custom.pdf", pages=["0001L", "0002L"])
+        self.results["export"][1].update(
+            pdf="pdf/custom.pdf", pages_record="pdf/custom.pages.json", pages=["0001L", "0002L"],
+        )
+        self.pages_record = json.dumps({"pages": [
+            {"page": "0001L", "source": "haiku"},
+            {"page": "0002L", "source": "fallback"},
+        ]})
         self.results["issues"][1].update(
             output="review.json", pages=["0001L", "0002L"], review_pages=["0001L"], counts={"fallback": 1},
         )
@@ -54,6 +60,10 @@ class ProcessTest(unittest.TestCase):
             if step == "ocr":
                 print("OCR の詳細", file=sys.stderr)
             code, result = self.results[step]
+            if step == "export" and self.pages_record is not None:
+                path = self.book_dir / result["pages_record"]
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(self.pages_record, encoding="utf-8")
             print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
             return code
         return main
@@ -98,7 +108,7 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(summary["review"], "review.json")
         self.assertEqual(summary["review_pages"], ["0001L"])
         self.assertEqual(summary["counts"], {"fallback": 1})
-        self.assertEqual(summary["fallback_pages"], ["0001L"])
+        self.assertEqual(summary["fallback_pages"], ["0002L"])
         self.assertEqual(summary["cost_usd"], 0.0186)
         self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ"])
         self.assertEqual(summary["steps"], [
@@ -112,7 +122,7 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(record["summary"], summary)
         self.assertEqual(record["steps"], {step: result for step, (_, result) in self.results.items()})
 
-        self.results["export"][1]["pdf"] = "pdf/book.pdf"
+        self.results["export"][1].update(pdf="pdf/book.pdf", pages_record="pdf/book.pages.json")
         argv = self.base_args[:2] + [f"--books-dir={self.base_args[-1]}"]
         code, summary, _ = self.invoke(argv)
         self.assertEqual(code, 0)
@@ -124,6 +134,41 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(first, record)
         self.assertEqual(second["argv"], ["--book", "fixture"])
         self.assertEqual(second["summary"], summary)
+
+    def test_fallback_pages_follow_print_record_order(self):
+        self.results["rebuild"][1]["fallback"] = []
+        self.pages_record = json.dumps({"pages": [
+            {"page": "0003L", "source": "overflow_fallback"},
+            {"page": "0001L", "source": "haiku"},
+            {"page": "0002L", "source": "fallback"},
+        ]})
+        code, summary, _ = self.invoke(self.base_args)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["fallback_pages"], ["0003L", "0002L"])
+        self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ"])
+
+    def test_unreadable_print_record_uses_rebuild_fallback(self):
+        for record in (None, "{", '{"pages": {}}', '{"pages": [{"page": "0002L"}]}'):
+            with self.subTest(record=record):
+                self.pages_record = record
+                code, summary, _ = self.invoke(self.base_args)
+                self.assertEqual(code, 0)
+                self.assertEqual(summary["fallback_pages"], ["0001L"])
+                self.assertIn(
+                    "pdf/custom.pages.json を読めないため fallback_pages は rebuild の結果だけです",
+                    summary["warnings"],
+                )
+
+    def test_fallback_pages_when_export_or_issues_fails(self):
+        for step, fallback_pages in (("export", ["0001L"]), ("issues", ["0002L"])):
+            with self.subTest(step=step):
+                _, result = self.results[step]
+                with patch.dict(self.results, {step: (1, {**result, "ok": False})}):
+                    exit_code, summary, _ = self.invoke(self.base_args)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(summary["stopped_at"], step)
+                self.assertEqual(summary["fallback_pages"], fallback_pages)
+                self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ"])
 
     def test_stop_on_step_failure(self):
         failed = [{"page": "0002L", "reason": "認識できません"}]
@@ -143,6 +188,7 @@ class ProcessTest(unittest.TestCase):
             "step": "ocr", "ok": False, "elapsed_s": 0.25, "pages": 1, "skipped": 1, "failed": 1,
         })
         self.assertNotIn("pdf", summary)
+        self.assertNotIn("fallback_pages", summary)
         self.assertEqual(self.read_log()[0]["steps"]["ocr"], result)
 
     def test_log_failure_preserves_step_results_and_exit_code(self):
