@@ -392,6 +392,9 @@ def run(args: argparse.Namespace) -> int:
         if previous.get("min_confidence") != args.min_confidence:
             numbers = None
             notes.append("しきい値が前回と違うため全ページを調べ直しました")
+        elif previous.get("pdf_name") != args.pdf_name:
+            numbers = None
+            notes.append("印刷記録を読む PDF が前回と違うため全ページを調べ直しました")
         else:
             checked, rows = _previous_rows(previous, set(all_pages), notes)
     selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
@@ -442,7 +445,8 @@ def run(args: argparse.Namespace) -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "version": 1, "book": args.book, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "min_confidence": args.min_confidence, "pages_checked": sorted(checked | selected), "pages": pages,
+        "min_confidence": args.min_confidence, "pdf_name": args.pdf_name,
+        "pages_checked": sorted(checked | selected), "pages": pages,
     }
     rebuild._write_text(output, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     summary = {
