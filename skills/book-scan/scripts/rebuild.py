@@ -36,6 +36,11 @@ import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
 FIGURE_JPEG_QUALITY = 90
+FALLBACK_CLOSE_SIZE = (31, 31)
+FALLBACK_BLUR_SIGMA = 25
+FALLBACK_BLACK_LEVEL = 40
+FALLBACK_WHITE_LEVEL = 215
+FALLBACK_JPEG_QUALITY = 85
 HAIKU_USD_PER_MTOK_IN = 0.10
 HAIKU_USD_PER_MTOK_OUT = 0.50
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
@@ -572,7 +577,7 @@ def _figure_html(
 
 def _document(
     width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
-    *, rebuild_input: str | None = None,
+    *, rebuild_input: str | None = None, extra_meta: tuple[tuple[str, str], ...] = (),
 ) -> str:
     w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
     script = KATEX_SCRIPT if mode == "haiku" else FALLBACK_SCRIPT
@@ -580,13 +585,14 @@ def _document(
     input_meta = "" if rebuild_input is None else (
         f'<meta name="rebuild-input" content="{escape(rebuild_input)}">\n'
     )
+    metadata = "".join(f'<meta name="{escape(name)}" content="{escape(value)}">\n' for name, value in extra_meta)
     return f"""<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="page-size-mm" content="{w} {h}">
 <meta name="rebuild" content="{mode}">
-{input_meta}<style>
+{input_meta}{metadata}<style>
 {BASE_CSS}{css}{OCR_CSS}
 </style>
 </head>
@@ -934,12 +940,29 @@ def _code_review(page_id: str, layout: dict, blocks: list[dict]) -> list[dict]:
     return review
 
 
+def fallback_image(image: np.ndarray) -> bytes:
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, FALLBACK_CLOSE_SIZE)
+    background = cv2.morphologyEx(image, cv2.MORPH_CLOSE, kernel)
+    background = cv2.GaussianBlur(background, (0, 0), FALLBACK_BLUR_SIGMA)
+    normalized = image.astype(np.float32) / np.maximum(background, 1) * 255
+    np.clip(normalized, 0, 255, out=normalized)
+    levels = (normalized - FALLBACK_BLACK_LEVEL) / (FALLBACK_WHITE_LEVEL - FALLBACK_BLACK_LEVEL) * 255
+    corrected = np.clip(levels, 0, 255).astype(np.uint8)
+    ok, jpeg = cv2.imencode(".jpg", corrected, [cv2.IMWRITE_JPEG_QUALITY, FALLBACK_JPEG_QUALITY])
+    if not ok:
+        raise ValueError("画像ページの JPEG を作れませんでした")
+    return jpeg.tobytes()
+
+
 def render_fallback(
-    page_id: str, layout: dict, width: int, height: int, *, rebuild_input: str | None = None,
+    page_id: str, layout: dict, width: int, height: int, *, page_sha256: str, rebuild_input: str | None = None,
 ) -> str:
-    content = [f'<img src="../pages/{escape(page_id)}.png" style="width:100%;height:100%">']
+    content = [f'<img src="{escape(page_id)}.fallback.jpg" style="width:100%;height:100%">']
     content.extend(_ocr_span(line, tuple(line["box"])) for line in layout["lines"])
-    return _document(width, height, "fallback", content, FALLBACK_CSS, rebuild_input=rebuild_input)
+    return _document(
+        width, height, "fallback", content, FALLBACK_CSS, rebuild_input=rebuild_input,
+        extra_meta=(("fallback-image", page_input.fallback_image_input(page_sha256)),),
+    )
 
 
 def _page_ids(pages_dir: Path, numbers: list[int] | None, notes: list[str]) -> list[str]:
@@ -1052,6 +1075,7 @@ class RebuildMetaParser(HTMLParser):
         super().__init__()
         self.haiku = False
         self.rebuild_input: str | None = None
+        self.fallback_image: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta":
@@ -1060,23 +1084,49 @@ class RebuildMetaParser(HTMLParser):
                 self.haiku = True
             if meta.get("name") == "rebuild-input":
                 self.rebuild_input = meta.get("content")
+            if meta.get("name") == "fallback-image":
+                self.fallback_image = meta.get("content")
 
 
-def _read_rebuild_meta(html_path: Path) -> RebuildMetaParser:
+def _parse_rebuild_meta(html: str) -> RebuildMetaParser:
     parser = RebuildMetaParser()
-    parser.feed(html_path.read_text(encoding="utf-8-sig"))
+    parser.feed(html)
     parser.close()
     return parser
 
 
-def _refresh_fallback(html_path: Path, layout: dict, width: int, height: int, rebuild_input: str) -> bool:
-    fallback_path = html_path.with_suffix(".fallback.html")
-    try:
-        if _read_rebuild_meta(fallback_path).rebuild_input == rebuild_input:
-            return False
-    except (ValueError, OSError):
-        pass
-    _write_text(fallback_path, render_fallback(html_path.stem, layout, width, height, rebuild_input=rebuild_input))
+def _read_rebuild_meta(html_path: Path) -> RebuildMetaParser:
+    return _parse_rebuild_meta(html_path.read_text(encoding="utf-8-sig"))
+
+
+def _write_fallback(
+    path: Path, jpg_path: Path, page_id: str, layout: dict, image: np.ndarray,
+    page_sha256: str, rebuild_input: str,
+) -> None:
+    height, width = image.shape[:2]
+    html = render_fallback(
+        page_id, layout, width, height, page_sha256=page_sha256, rebuild_input=rebuild_input,
+    )
+    _write_bytes(jpg_path, fallback_image(image))
+    _write_text(path, html)
+
+
+def _refresh_fallback(
+    html_path: Path, meta: RebuildMetaParser, layout: dict, image: np.ndarray,
+    page_sha256: str, rebuild_input: str,
+) -> bool:
+    path = html_path.with_suffix(".fallback.html") if meta.haiku else html_path
+    jpg_path = html_path.with_suffix(".fallback.jpg")
+    if meta.haiku:
+        try:
+            meta = _read_rebuild_meta(path)
+        except (ValueError, OSError):
+            meta = RebuildMetaParser()
+    if (meta.rebuild_input == rebuild_input
+            and meta.fallback_image == page_input.fallback_image_input(page_sha256)
+            and jpg_path.is_file()):
+        return False
+    _write_fallback(path, jpg_path, html_path.stem, layout, image, page_sha256, rebuild_input)
     return True
 
 
@@ -1126,14 +1176,13 @@ def run(args: argparse.Namespace) -> int:
             else:
                 if meta.rebuild_input == rebuild_input:
                     skipped.append(page_id)
-                    if meta.haiku:
-                        try:
-                            if _refresh_fallback(html_path, layout, width, height, rebuild_input):
-                                fallback_written.append(page_id)
-                        except (ValueError, OSError) as exc:
-                            failure = f"差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
-                            failed.append({"page": page_id, "reason": failure})
-                            notes.append(f"{page_id}: {failure}")
+                    try:
+                        if _refresh_fallback(html_path, meta, layout, image, page_sha256, rebuild_input):
+                            fallback_written.append(page_id)
+                    except (ValueError, OSError, cv2.error) as exc:
+                        failure = f"差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
+                        failed.append({"page": page_id, "reason": failure})
+                        notes.append(f"{page_id}: {failure}")
                     continue
                 rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
                 notes.append(f"{page_id}: {rebuild_reason}ため作り直します")
@@ -1168,9 +1217,10 @@ def run(args: argparse.Namespace) -> int:
                 input_tokens += in_tok
                 output_tokens += out_tok
             fallback_path = html_path.with_suffix(".fallback.html")
-            fallback_html = render_fallback(page_id, layout, width, height, rebuild_input=rebuild_input)
+            jpg_path = html_path.with_suffix(".fallback.jpg")
             if data is None:
-                html = fallback_html
+                _write_fallback(html_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
+                fallback_path.unlink(missing_ok=True)
             else:
                 crops, created_figures = save_figures(
                     page_id, data["blocks"], image, scale, book / "figures", notes,
@@ -1178,10 +1228,8 @@ def run(args: argparse.Namespace) -> int:
                 html = render_haiku(
                     page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
                 )
-                _write_text(fallback_path, fallback_html)
-            _write_text(html_path, html)
-            if data is None:
-                fallback_path.unlink(missing_ok=True)
+                _write_fallback(fallback_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
+                _write_text(html_path, html)
             keep = set() if data is None else {name for name, _ in crops.values()}
             remove_stale_figures(book / "figures", page_id, keep)
         except (ValueError, OSError, cv2.error) as exc:

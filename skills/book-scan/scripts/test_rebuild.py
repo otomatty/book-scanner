@@ -595,6 +595,18 @@ def test_image_and_prompt() -> None:
     assert prompt.splitlines() == ["画像の幅: 75px、高さ: 100px", "l3\t[5,10,50,25]\t0.91\t本文"]
 
 
+def test_fallback_image() -> None:
+    image = np.full((128, 128, 3), 255, dtype=np.uint8)
+    image[20:30, 16:112] = 225
+    image[60:70, 16:112] = 20
+    jpeg = rebuild.fallback_image(image)
+    assert isinstance(jpeg, bytes) and jpeg.startswith(b"\xff\xd8")
+    decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape == image.shape
+    assert decoded[22:28, 32:96].min() >= 250
+    assert decoded[62:68, 32:96].max() <= 5
+
+
 def test_render_fallback() -> None:
     horizontal = line(0, "<1>")
     del horizontal["vertical"]
@@ -603,10 +615,12 @@ def test_render_fallback() -> None:
         {**line(1, "日本語 & OCR"), "vertical": "false"},
         {**line(2, "縦書き", (100, 100, 140, 900)), "vertical": True},
     ]
-    html = rebuild.render_fallback("0001R", {"lines": lines}, 2456, 3720)
+    digest = "a" * 64
+    html = rebuild.render_fallback("0001R", {"lines": lines}, 2456, 3720, page_sha256=digest)
     assert '<meta name="page-size-mm" content="209.9 317.9">' in html
     assert '<meta name="rebuild" content="fallback">' in html
-    assert '<img src="../pages/0001R.png" style="width:100%;height:100%">' in html
+    assert '<img src="0001R.fallback.jpg" style="width:100%;height:100%">' in html
+    assert f'<meta name="fallback-image" content="{page_input.FALLBACK_IMAGE_VERSION}:{digest}">' in html
     assert "position: absolute; color: transparent; white-space: nowrap" in html
     assert 'left:0.85mm;top:1.71mm;width:7.69mm;height:2.56mm;font-size:2.56mm' in html
     assert html.count('<span class="ocr-box" data-vertical="false"') == 2
@@ -723,8 +737,9 @@ def test_haiku_response() -> None:
             assert f'<meta name="rebuild-input" content="{rebuild_input}">' in html
             layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
             assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
-                "0001L", layout, 117, 234, rebuild_input=rebuild_input,
+                "0001L", layout, 117, 234, page_sha256=layout["source"]["sha256"], rebuild_input=rebuild_input,
             )
+            assert html_path.with_suffix(".fallback.jpg").read_bytes().startswith(b"\xff\xd8")
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
             assert json.loads(meta_path.read_text(encoding="utf-8")) == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
@@ -772,6 +787,8 @@ def test_no_haiku_cli() -> None:
         assert not (book / "usage.jsonl").exists()
         html = (book / "html" / "0001L.html").read_text(encoding="utf-8")
         assert '<meta name="page-size-mm" content="10.0 20.0">' in html
+        assert 'src="0001L.fallback.jpg"' in html
+        assert (book / "html" / "0001L.fallback.jpg").read_bytes().startswith(b"\xff\xd8")
         assert "テスト</span>" in html
 
 
@@ -785,7 +802,8 @@ def test_backfill_existing_haiku_page() -> None:
         haiku = '<meta name="rebuild" content="haiku">' + meta
         haiku_path = html_dir / "0001L.html"
         haiku_path.write_text(haiku, encoding="utf-8")
-        (html_dir / "0001R.html").write_text('<meta name="rebuild" content="fallback">' + meta, encoding="utf-8")
+        image_html = html_dir / "0001R.html"
+        image_html.write_text('<meta name="rebuild" content="fallback">' + meta, encoding="utf-8")
         (html_dir / "0002.html").write_text(haiku, encoding="utf-8")
         fallback_path = haiku_path.with_suffix(".fallback.html")
         blocked_fallback = html_dir / "0002.fallback.html"
@@ -803,21 +821,27 @@ def test_backfill_existing_haiku_page() -> None:
             summary = _run(book, expected_status=1)
             repeated = _run(book, expected_status=1)
             fallback_path.write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
+            image_html.with_suffix(".fallback.jpg").unlink()
             refreshed = _run(book, expected_status=1)
         assert summary["skipped"] == ["0001L", "0001R", "0002"]
-        assert summary["fallback_written"] == ["0001L"]
+        assert summary["fallback_written"] == ["0001L", "0001R"]
         assert [failure["page"] for failure in summary["failed"]] == ["0002"]
         assert "画像ページを書けませんでした" in summary["failed"][0]["reason"]
         assert any(note.startswith("0002:") and "画像ページを書けませんでした" in note for note in summary["notes"])
         assert repeated["fallback_written"] == []
         assert refreshed["skipped"] == summary["skipped"]
-        assert refreshed["fallback_written"] == ["0001L"]
+        assert refreshed["fallback_written"] == ["0001L", "0001R"]
         assert haiku_path.read_text(encoding="utf-8") == haiku
         assert (html_dir / "0002.html").read_text(encoding="utf-8") == haiku
         layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
         assert fallback_path.read_text(encoding="utf-8") == rebuild.render_fallback(
-            "0001L", layout, 117, 234, rebuild_input=rebuild_input,
+            "0001L", layout, 117, 234, page_sha256=layout["source"]["sha256"], rebuild_input=rebuild_input,
         )
+        assert image_html.read_text(encoding="utf-8") == rebuild.render_fallback(
+            "0001R", layout, 117, 234, page_sha256=layout["source"]["sha256"], rebuild_input=rebuild_input,
+        )
+        assert image_html.with_suffix(".fallback.jpg").read_bytes().startswith(b"\xff\xd8")
+        assert (book / "pages" / "0001R.png").read_bytes() == image
         assert not (html_dir / "0001R.fallback.html").exists()
         assert blocked_fallback.is_dir()
 
@@ -1255,6 +1279,7 @@ if __name__ == "__main__":
     test_figure_box()
     test_save_figures_failure_removes_new_files()
     test_image_and_prompt()
+    test_fallback_image()
     test_render_fallback()
     test_haiku_response()
     test_no_haiku_cli()

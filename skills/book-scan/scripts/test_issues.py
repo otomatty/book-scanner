@@ -202,6 +202,53 @@ def test_all_kinds() -> None:
         assert "今のページ画像" in rows["0007"]["items"][0]["reason"]
 
 
+def test_overflow_fallback_record() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        make_page(book, "0001L", [], [])
+        make_page(book, "0002R", [], mode="fallback")
+        pdf = book / "pdf"
+        pdf.mkdir()
+        record_path = pdf / "printed.copy.pages.json"
+        primary = book / "html" / "0001L.html"
+        sources = [
+            {"page": page, "source": "overflow_fallback", "html_sha256": hashlib.sha256(
+                (book / "html" / f"{page}.html").read_bytes(),
+            ).hexdigest()}
+            for page in ("0001L", "0002R")
+        ]
+        record = {
+            "version": 1, "pdf": "pdf/printed.copy.pdf",
+            "generated_at": "2026-12-04T12:00:00+09:00", "pages": sources,
+        }
+        write_json(record_path, record)
+        summary, _ = collect(book)
+        assert summary["counts"]["fallback"] == 1
+        args = ("--pdf-name", "printed.copy.pdf")
+        summary, report = collect(book, *args)
+        assert summary["counts"]["fallback"] == 2
+        assert summary["review_pages"] == ["0001L", "0002R"]
+        assert [row["items"] for row in report["pages"]] == [
+            [{"kind": "fallback", "box": None, "cause": "overflow"}],
+            [{"kind": "fallback", "box": None, "cause": "rebuild"}],
+        ]
+
+        original = primary.read_bytes()
+        primary.write_bytes(original + b"\r\n")
+        summary, report = collect(book, *args, "--pages", "1")
+        assert summary["counts"]["fallback"] == 1
+        assert [row["page"] for row in report["pages"]] == ["0002R"]
+        primary.write_bytes(original)
+        summary, _ = collect(book, *args, "--pages", "1")
+        assert summary["counts"]["fallback"] == 2
+
+        for invalid in ("{", json.dumps({**record, "pages": [*sources, {"page": "0003"}]})):
+            record_path.write_text(invalid, encoding="utf-8")
+            summary, _ = collect(book, *args)
+            assert summary["counts"]["fallback"] == 1
+            assert any("pdf/printed.copy.pages.json" in note for note in summary["notes"])
+
+
 def test_text_diff_severity() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "text-diffs"
@@ -468,6 +515,7 @@ def test_error_exit() -> None:
 
 if __name__ == "__main__":
     test_all_kinds()
+    test_overflow_fallback_record()
     test_text_diff_severity()
     test_diff_limit()
     test_empty_code()

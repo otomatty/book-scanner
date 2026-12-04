@@ -2,11 +2,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["pypdf"]
 # ///
+import hashlib
 import io
 import json
 import sys
 import tempfile
 from contextlib import ExitStack, nullcontext, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from statistics import mean
 from types import SimpleNamespace
@@ -132,6 +134,20 @@ def _write_page_inputs(book: Path, page_id: str) -> str:
     return f'<meta name="rebuild-input" content="{value}">'
 
 
+def _write_fallback_fixture(book: Path, page_id: str, input_meta: str, *, replacement: bool = False) -> Path:
+    image_sha256 = page_input.page_sha256(book / "pages" / f"{page_id}.png")
+    image_meta = page_input.fallback_image_input(image_sha256)
+    suffix = ".fallback.html" if replacement else ".html"
+    html = book / "html" / f"{page_id}{suffix}"
+    html.write_text(
+        f'<meta name="rebuild" content="fallback">{input_meta}'
+        f'<meta name="fallback-image" content="{image_meta}"><img src="{page_id}.fallback.jpg">',
+        encoding="utf-8",
+    )
+    (html.parent / f"{page_id}.fallback.jpg").touch()
+    return html
+
+
 def test_clipped_pages_preserve_existing_pdf() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "sample"
@@ -140,9 +156,9 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
             directory.mkdir(parents=True, exist_ok=True)
         for page_id in ("0001L", "0002", "0003R", "0004"):
             meta = _write_page_inputs(book, page_id)
-            (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+            (html / f"{page_id}.html").write_text('<meta name="rebuild" content="haiku">' + meta, encoding="utf-8")
             if page_id == "0002":
-                (html / "0002.fallback.html").write_text(meta, encoding="utf-8")
+                _write_fallback_fixture(book, page_id, meta, replacement=True)
         (html / "0003R.fallback.html").write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
         (html / "0004.fallback.html").write_text("legacy", encoding="utf-8")
         original = pdf / "book.pdf"
@@ -181,6 +197,92 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
         assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["notes"])
 
 
+def test_export_pages_record() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        for name in ("html", "pages", "layout"):
+            (book / name).mkdir(parents=True)
+        sources = {"0001L": "haiku", "0002R": "fallback", "0003L": "overflow_fallback"}
+        expected = []
+        for page_id, source in sources.items():
+            meta = _write_page_inputs(book, page_id)
+            primary = book / "html" / f"{page_id}.html"
+            if source == "fallback":
+                _write_fallback_fixture(book, page_id, meta)
+            else:
+                primary.write_bytes(('<meta name="rebuild" content="haiku">\r\n' + meta).encode("utf-8"))
+                if source == "overflow_fallback":
+                    _write_fallback_fixture(book, page_id, meta, replacement=True)
+            expected.append({
+                "page": page_id, "source": source, "html_sha256": hashlib.sha256(primary.read_bytes()).hexdigest(),
+            })
+
+        printed = PdfWriter()
+        printed.add_blank_page(width=400, height=600)
+        buffer = io.BytesIO()
+        printed.write(buffer)
+        page = Mock()
+        page.evaluate.side_effect = [False, True]
+        page.pdf.return_value = buffer.getvalue()
+        browser = Mock()
+        browser.new_page.return_value = page
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+        sync_api = SimpleNamespace(
+            Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=lambda: nullcontext(playwright),
+        )
+        output = io.StringIO()
+        args = ["--books-dir", tmp, "--book", book.name, "--output", "print.copy.pdf"]
+        with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), redirect_stdout(output):
+            assert export.main(args) == 0, output.getvalue()
+        summary = json.loads(output.getvalue())
+        assert summary["overflow"] == ["0003L"]
+        assert summary["pages_record"] == "pdf/print.copy.pages.json"
+        record_path = book / summary["pages_record"]
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        generated_at = datetime.fromisoformat(record["generated_at"])
+        assert generated_at.microsecond == 0 and generated_at.tzinfo is not None
+        assert record == {
+            "version": 1, "pdf": "pdf/print.copy.pdf", "generated_at": record["generated_at"], "pages": expected,
+        }
+        pdf = book / record["pdf"]
+        assert len(PdfReader(pdf).pages) == 3
+        original_pdf, original_record = pdf.read_bytes(), record_path.read_bytes()
+        assert page.goto.call_args_list == [
+            call((book / "html" / f"{name}.html").resolve().as_uri())
+            for name in ("0001L", "0002R", "0003L", "0003L.fallback")
+        ]
+
+        (book / "html" / "0003L.fallback.jpg").unlink()
+        page.evaluate.side_effect = [False, True]
+        output = io.StringIO()
+        with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), redirect_stdout(output):
+            assert export.main(args) == 1
+        assert json.loads(output.getvalue())["stale"] == ["0003L"]
+        assert pdf.read_bytes() == original_pdf and record_path.read_bytes() == original_record
+
+
+def test_fallback_with_missing_jpeg_or_outdated_meta_is_stale() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp) / "sample"
+        for name in ("html", "pages", "layout"):
+            (book / name).mkdir(parents=True)
+        meta = _write_page_inputs(book, "0001")
+        path = _write_fallback_fixture(book, "0001", meta)
+        jpg = path.with_suffix(".fallback.jpg")
+        jpg.unlink()
+        for html in (None, meta, meta + '<meta name="fallback-image" content="0:old">'):
+            if html is not None:
+                jpg.touch()
+                path.write_text('<meta name="rebuild" content="fallback">' + html, encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+            summary = json.loads(output.getvalue())
+            assert summary["stale"] == ["0001"]
+            assert "rebuild.py --book sample --pages 0001 --force" in summary["error"]
+            assert not (book / "pdf").exists()
+
+
 def test_invalid_inputs_preserve_existing_pdf() -> None:
     for problem in ("missing", "image_changed", "layout_invalid", "unrecorded"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,7 +292,7 @@ def test_invalid_inputs_preserve_existing_pdf() -> None:
                 directory.mkdir(parents=True, exist_ok=True)
             for page_id in ("0001", "0002"):
                 meta = _write_page_inputs(book, page_id)
-                (html / f"{page_id}.html").write_text(meta, encoding="utf-8")
+                (html / f"{page_id}.html").write_text('<meta name="rebuild" content="haiku">' + meta, encoding="utf-8")
             target = html / "0002.html"
             if problem == "missing":
                 target.unlink()
@@ -313,7 +415,7 @@ def test_export_page_sizes_in_chromium() -> None:
         for page_id, width in zip(page_ids, (100, 120), strict=True):
             meta = _write_page_inputs(book, page_id)
             (book / "html" / f"{page_id}.html").write_text(
-                f'<!doctype html><meta charset="utf-8">{meta}'
+                f'<!doctype html><meta charset="utf-8"><meta name="rebuild" content="haiku">{meta}'
                 f'<meta name="page-size-mm" content="{width} 160">'
                 f'<p>Page text {page_id}</p><script>window.__pageReady = true;</script>',
                 encoding="utf-8",
@@ -358,6 +460,8 @@ if __name__ == "__main__":
     test_rebuild_guidance()
     test_page_overflow_in_chromium()
     test_clipped_pages_preserve_existing_pdf()
+    test_export_pages_record()
+    test_fallback_with_missing_jpeg_or_outdated_meta_is_stale()
     test_invalid_inputs_preserve_existing_pdf()
     test_export_reports_missing_when_no_html()
     test_read_page_size_mm()

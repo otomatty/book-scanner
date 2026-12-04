@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -17,6 +18,7 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
@@ -104,9 +106,23 @@ def check_html_input(html_text: str, expected: str) -> Literal["ok", "stale", "u
     return "ok" if recorded == expected else "stale"
 
 
-def _check_file_input(path: Path, expected: str) -> Literal["ok", "stale", "unrecorded"]:
+def _check_fallback_input(
+    html: str, jpg_path: Path, expected: str, image_sha256: str,
+) -> Literal["ok", "stale", "unrecorded"]:
+    status = check_html_input(html, expected)
+    if status == "ok" and (
+        not jpg_path.is_file()
+        or _read_meta_content(html, "fallback-image") != page_input.fallback_image_input(image_sha256)
+    ):
+        return "stale"
+    return status
+
+
+def _check_fallback_file(
+    path: Path, jpg_path: Path, expected: str, image_sha256: str,
+) -> Literal["ok", "stale", "unrecorded"]:
     try:
-        return check_html_input(path.read_text(encoding="utf-8-sig"), expected)
+        return _check_fallback_input(path.read_text(encoding="utf-8-sig"), jpg_path, expected, image_sha256)
     except (OSError, ValueError):
         return "stale"
 
@@ -220,7 +236,7 @@ def run(args: argparse.Namespace) -> int:
     page_ids, skipped, missing = select_pages(list(html_files), image_ids)
     notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
     notes.extend(f"{page_id}: HTML がないため PDF に入っていません" for page_id in missing)
-    expected_inputs = {}
+    inputs, records = {}, {}
     stale, unrecorded, clipped = [], [], []
     for page_id in page_ids:
         try:
@@ -234,12 +250,26 @@ def run(args: argparse.Namespace) -> int:
             stale.append(page_id)
             notes.append(f"{page_id}: ページ画像または layout の入力を確認できませんでした")
             continue
-        expected_inputs[page_id] = expected
-        status = _check_file_input(html_files[page_id], expected)
+        path = html_files[page_id]
+        try:
+            html_bytes = path.read_bytes()
+            html = html_bytes.decode("utf-8-sig")
+            source = "haiku" if _read_meta_content(html, "rebuild") == "haiku" else "fallback"
+            if source == "haiku":
+                status = check_html_input(html, expected)
+            else:
+                status = _check_fallback_input(html, path.with_suffix(".fallback.jpg"), expected, image_sha256)
+        except (OSError, ValueError):
+            status = "stale"
         if status == "stale":
             stale.append(page_id)
         elif status == "unrecorded":
             unrecorded.append(page_id)
+        else:
+            inputs[page_id] = (expected, image_sha256)
+            records[page_id] = {
+                "page": page_id, "source": source, "html_sha256": hashlib.sha256(html_bytes).hexdigest(),
+            }
 
     def input_guidance() -> str:
         guidance = []
@@ -293,13 +323,13 @@ def run(args: argparse.Namespace) -> int:
             for page_id in page_ids:
                 path = html_files[page_id]
                 open_page(path)
-                overflowed = page.evaluate(PAGE_OVERFLOW_JS)
+                overflowed = records[page_id]["source"] == "haiku" and page.evaluate(PAGE_OVERFLOW_JS)
                 fallback = path.with_suffix(".fallback.html")
                 fallback_valid = False
                 if overflowed:
                     overflow.append(page_id)
                     if fallback.is_file():
-                        status = _check_file_input(fallback, expected_inputs[page_id])
+                        status = _check_fallback_file(fallback, path.with_suffix(".fallback.jpg"), *inputs[page_id])
                         fallback_valid = status == "ok"
                         if status == "stale":
                             stale.append(page_id)
@@ -308,6 +338,7 @@ def run(args: argparse.Namespace) -> int:
                 action = overflow_action(overflowed, fallback_valid)
                 if action == "fallback":
                     notes.append(f"{page_id}: 縮小しても収まらないため画像のページに差し替えた")
+                    records[page_id]["source"] = "overflow_fallback"
                     path = fallback
                     open_page(path)
                 elif action == "clipped":
@@ -355,6 +386,8 @@ def run(args: argparse.Namespace) -> int:
         page_size_summary = normalize_page_sizes(list(zip(page_ids, writer.pages, strict=True)))
 
     output = book / "pdf" / args.output
+    record_path = page_input.pages_record_path(output)
+    pdf_relative = output.relative_to(book).as_posix()
     output.parent.mkdir(exist_ok=True)
     text_chars = {}
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -367,15 +400,25 @@ def run(args: argparse.Namespace) -> int:
                 if count == 0:
                     notes.append(f"{page_id} の PDF から文字を抽出できませんでした")
         pdf_bytes = staged.stat().st_size
+        staged_record = Path(tmp) / record_path.name
+        record = {
+            "version": 1,
+            "pdf": pdf_relative,
+            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "pages": [records[page_id] for page_id in page_ids],
+        }
+        staged_record.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         staged.replace(output)
+        staged_record.replace(record_path)
     summary = {
         "pages": page_ids,
         "skipped": skipped,
         "missing": missing,
         "overflow": overflow,
         "failed": [],
-        "pdf": output.relative_to(book).as_posix(),
+        "pdf": pdf_relative,
         "pdf_bytes": pdf_bytes,
+        "pages_record": record_path.relative_to(book).as_posix(),
         **page_size_summary,
         "text_chars": text_chars,
         "notes": notes,

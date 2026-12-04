@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -166,20 +167,24 @@ def _page_number(blocks: list[dict]) -> int | None:
 
 
 def _page_issues(
-    book: Path, page: str, selected: bool, min_confidence: float,
+    book: Path, page: str, selected: bool, min_confidence: float, overflow_html_sha256: str | None,
 ) -> tuple[list[dict], list[dict], int | None]:
     html_dir = book / "html"
     items, info = [], []
     try:
-        meta = rebuild._read_rebuild_meta(html_dir / f"{page}.html")
+        html = (html_dir / f"{page}.html").read_bytes()
+        meta = rebuild._parse_rebuild_meta(html.decode("utf-8-sig"))
     except FileNotFoundError:
         meta = None
         items.append({"kind": "not_rebuilt", "box": None, "reason": "再現 HTML がありません"})
     except (ValueError, OSError) as exc:
         meta = None
         items.append({"kind": "not_rebuilt", "box": None, "reason": f"再現 HTML を読めません（{rebuild.safe_message(exc)}）"})
-    if meta is not None and not meta.haiku:
-        items.append({"kind": "fallback", "box": None})
+    if meta is not None:
+        if not meta.haiku:
+            items.append({"kind": "fallback", "box": None, "cause": "rebuild"})
+        elif overflow_html_sha256 is not None and hashlib.sha256(html).hexdigest() == overflow_html_sha256:
+            items.append({"kind": "fallback", "box": None, "cause": "overflow"})
 
     haiku = meta is not None and meta.haiku
     has_response = haiku or (html_dir / f"{page}.haiku.meta.json").is_file()
@@ -278,6 +283,37 @@ def _is_page_id(value: object) -> bool:
     return isinstance(value, str) and rebuild.PAGE_ID_RE.fullmatch(value) is not None
 
 
+def _read_overflow_pages(book: Path, pdf_name: str, notes: list[str]) -> dict[str, str]:
+    pdf = Path("pdf") / pdf_name
+    path = page_input.pages_record_path(pdf)
+    try:
+        data = json.loads((book / path).read_text(encoding="utf-8-sig"))
+        if (not isinstance(data, dict) or type(data.get("version")) is not int
+                or data["version"] != 1 or data.get("pdf") != pdf.as_posix()
+                or not isinstance(data.get("generated_at"), str)
+                or not isinstance(data.get("pages"), list)):
+            raise ValueError
+        datetime.fromisoformat(data["generated_at"])
+        seen, overflow = set(), {}
+        for row in data["pages"]:
+            if not isinstance(row, dict):
+                raise ValueError
+            page, source, digest = row.get("page"), row.get("source"), row.get("html_sha256")
+            if (not _is_page_id(page) or page in seen
+                    or source not in ("haiku", "fallback", "overflow_fallback")
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise ValueError
+            seen.add(page)
+            if source == "overflow_fallback":
+                overflow[page] = digest
+        return overflow
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        notes.append(f"{path.as_posix()} を読めないため無視しました")
+        return {}
+
+
 def _read_previous(path: Path, book_id: str, notes: list[str]) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -360,9 +396,12 @@ def run(args: argparse.Namespace) -> int:
             checked, rows = _previous_rows(previous, set(all_pages), notes)
     selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
     shots = _read_shots(book / "scan_log.jsonl", notes)
+    overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
     findings_by_page, page_numbers = {}, []
     for position, page in enumerate(all_pages):
-        items, info, number = _page_issues(book, page, page in selected, args.min_confidence)
+        items, info, number = _page_issues(
+            book, page, page in selected, args.min_confidence, overflow_pages.get(page) if page in selected else None,
+        )
         if number is not None:
             page_numbers.append((position, page, number))
         if page in selected:
@@ -430,11 +469,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
     parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければ ./books）")
     parser.add_argument("--pages", help="撮影番号（例: 1,3-5。省略すると全ページ）")
+    parser.add_argument("--pdf-name", default="book.pdf", help="印刷記録を読む PDF ファイル名（既定: book.pdf）")
     parser.add_argument("--min-confidence", default=0.7, type=float, help="OCR の信頼度のしきい値（既定: 0.7）")
     try:
         args = parser.parse_args(argv)
         if rebuild.BOOK_ID_RE.fullmatch(args.book) is None:
             return rebuild.emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
+        if args.pdf_name in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.pdf_name):
+            return rebuild.emit_error("pdf-name は pdf/ に保存したファイル名で指定してください")
         if not 0 <= args.min_confidence <= 1:
             return rebuild.emit_error("min-confidence には 0〜1 の数値を指定してください")
         return run(args)
