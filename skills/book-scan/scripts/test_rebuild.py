@@ -791,9 +791,17 @@ def test_no_haiku_cli() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         book = _make_book(tmp)
         (book / "pages" / "0001R.png").write_bytes((book / "pages" / "0001L.png").read_bytes())
-        with patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+        with (
+            patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
+            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(
+                rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client"),
+            ) as anthropic_client,
+        ):
             summary = _run(book, "--no-haiku", "--pages", "1", expected_status=1)
             assert _run(book, "--no-haiku", expected_status=1)["skipped"] == ["0001L"]
+        anthropic_client.assert_not_called()
+        assert load_dotenv.call_count == 2
         assert summary["pages"] == ["0001L", "0001R"]
         assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
         assert summary["failed"] == [{"page": "0001R", "reason": "layout がありません"}]
@@ -829,7 +837,7 @@ def test_backfill_existing_haiku_page() -> None:
             (book / "layout" / f"{page_id}.json").write_bytes(layout_bytes)
 
         with (
-            patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             summary = _run(book, expected_status=1)
@@ -847,6 +855,7 @@ def test_backfill_existing_haiku_page() -> None:
             )
             image_jpeg.write_bytes(current_jpeg + b"version 1")
             upgraded = _run(book, expected_status=1)
+        assert load_dotenv.call_count == 4
         assert summary["skipped"] == ["0001L", "0001R", "0002"]
         assert summary["fallback_written"] == ["0001L", "0001R"]
         assert [failure["page"] for failure in summary["failed"]] == ["0002"]
@@ -880,7 +889,7 @@ def test_rebuilds_existing_html_when_inputs_change() -> None:
         html_path.write_text('<meta name="rebuild" content="fallback">旧版', encoding="utf-8")
         page_path = book / "pages" / "0001L.png"
         layout_path = book / "layout" / "0001L.json"
-        with patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+        with patch.object(cli, "load_dotenv", return_value=None) as load_dotenv:
             legacy = _run(book, "--no-haiku")
             original_input = _rebuild_input(book)
             original_html = html_path.read_text(encoding="utf-8")
@@ -904,6 +913,7 @@ def test_rebuilds_existing_html_when_inputs_change() -> None:
             layout["lines"][0]["text"] = "更新後の OCR"
             layout_path.write_text(json.dumps(layout), encoding="utf-8")
             changed_layout = _run(book, "--no-haiku")
+        assert load_dotenv.call_count == 4
         updated_html = html_path.read_text(encoding="utf-8")
         assert changed_input not in updated_html
         assert "更新後の OCR</span>" in updated_html
@@ -919,13 +929,14 @@ def test_rebuilds_when_only_orientation_changes() -> None:
         book = _make_book(tmp)
         layout_path = book / "layout" / "0001L.json"
         html_path = book / "html" / "0001L.html"
-        with patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+        with patch.object(cli, "load_dotenv", return_value=None) as load_dotenv:
             _run(book, "--no-haiku")
             assert 'data-vertical="false"' in html_path.read_text(encoding="utf-8")
             layout = json.loads(layout_path.read_text(encoding="utf-8"))
             layout["lines"][0]["vertical"] = " TRUE "
             layout_path.write_text(json.dumps(layout), encoding="utf-8")
             summary = _run(book, "--no-haiku")
+        assert load_dotenv.call_count == 2
         assert summary["skipped"] == summary["failed"] == []
         assert summary["fallback"] == [{"page": "0001L", "reason": "--no-haiku"}]
         assert 'data-vertical="true"' in html_path.read_text(encoding="utf-8")
@@ -948,7 +959,7 @@ def test_rejects_unverified_layout_source() -> None:
             {"source": {**valid, "bytes": valid["bytes"] + 1}},
             {"source": {**valid, "sha256": "0" * 64}},
         )
-        with patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")):
+        with patch.object(cli, "load_dotenv", return_value=None) as load_dotenv:
             for bad_source in bad_sources:
                 layout_path.write_text(json.dumps({**layout, **bad_source}), encoding="utf-8")
                 summary = _run(book, "--no-haiku", expected_status=1)
@@ -966,6 +977,7 @@ def test_rejects_unverified_layout_source() -> None:
             assert any("入力を確認できない" in note for note in summary["warnings"])
             assert html_path.read_text(encoding="utf-8") == haiku
             assert not fallback_path.exists()
+        assert load_dotenv.call_count == len(bad_sources) + 1
 
 
 def test_missing_key() -> None:
@@ -977,7 +989,7 @@ def test_missing_key() -> None:
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             summary = _run(book)
-        assert load_dotenv.call_count == 1
+        assert load_dotenv.call_count == 2
         assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
         assert any("API キーがない" in note for note in summary["warnings"])
 
@@ -1009,7 +1021,7 @@ def test_reuse_without_key() -> None:
             response_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
         )
         with (
-            patch.object(cli, "load_dotenv", side_effect=AssertionError("unexpected .env read")),
+            patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
             patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
             patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
             patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
@@ -1020,6 +1032,7 @@ def test_reuse_without_key() -> None:
             layout["source"]["mtime_ns"] = 456
             layout_path.write_text(json.dumps(layout), encoding="utf-8")
             after_source_change = _run(book, "--force", "--reuse", "--max-edge", "234")
+        assert load_dotenv.call_count == 2
         assert summary["rebuilt"] == summary["reused"] == ["0001L"]
         assert after_source_change["rebuilt"] == after_source_change["reused"] == ["0001L"]
         assert summary["fallback"] == summary["failed"] == []

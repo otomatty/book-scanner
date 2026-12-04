@@ -3,11 +3,14 @@
 # dependencies = []
 # ///
 """book-scan の共通 CLI のテスト。"""
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
@@ -57,6 +60,51 @@ def test_load_dotenv() -> None:
         assert "無効" not in os.environ
 
 
+def test_run_cli_loads_dotenv_after_parsing() -> None:
+    with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+        repo = Path(directory)
+        books = repo / "env-books"
+        (repo / ".env").write_text(f'BOOK_SCAN_DIR="{books}"\n', encoding="utf-8")
+        os.environ.pop("BOOK_SCAN_DIR", None)
+
+        def parse_args(argv):
+            parser = cli.ArgumentParser("process")
+            parser.add_argument("--book", required=True)
+            return parser.parse_args(argv)
+
+        def run(args):
+            assert cli.resolve_books_dir(None) == books
+            return 0
+
+        with patch.object(cli, "REPO_ROOT", repo), redirect_stdout(io.StringIO()):
+            assert cli.run_cli("process", ["--help"], parse_args, run) == 0
+            assert cli.run_cli("process", [], parse_args, run) == 2
+            assert "BOOK_SCAN_DIR" not in os.environ
+            assert cli.run_cli("process", ["--book", "fixture"], parse_args, run) == 0
+        assert cli.resolve_books_dir(None) == books
+
+
+def test_emit_summary_preserves_shots_when_log_write_fails() -> None:
+    shots = [{"path": "raw/0001.jpg"}]
+    with tempfile.TemporaryDirectory() as directory:
+        log_path = Path(directory) / "missing" / "capture_log.jsonl"
+        for error, expected_code in ((None, 0), ("撮影に失敗しました", 1)):
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = cli.emit_summary(
+                    "capture", "fixture", time.perf_counter(),
+                    error=error, log_path=log_path, shots=shots, warnings=["既存の警告"],
+                )
+            assert code == expected_code
+            summary = json.loads(stdout.getvalue())
+            assert_summary(summary, "capture", "fixture", code)
+            assert summary["shots"] == shots
+            assert summary["warnings"] == [
+                "既存の警告",
+                "capture_log.jsonl に書けませんでした（FileNotFoundError）",
+            ]
+
+
 def test_parse_errors_and_help() -> None:
     script = Path(__file__).with_name("ocr.py").resolve()
     with tempfile.TemporaryDirectory() as cwd:
@@ -90,6 +138,8 @@ def test_safe_message() -> None:
 if __name__ == "__main__":
     test_resolve_books_dir()
     test_load_dotenv()
+    test_run_cli_loads_dotenv_after_parsing()
+    test_emit_summary_preserves_shots_when_log_write_fails()
     test_parse_errors_and_help()
     test_safe_message()
     print("OK")

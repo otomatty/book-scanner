@@ -95,15 +95,17 @@ def emit_summary(
     summary.update(details)
     if error is not None:
         summary["error"] = " ".join(error.splitlines())
-    output = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
     if log_path is not None:
         try:
+            line = json.dumps(summary, ensure_ascii=False, allow_nan=False)
             with log_path.open("a", encoding="utf-8", newline="\n") as log:
-                log.write(json.dumps(summary, ensure_ascii=False, allow_nan=False) + "\n")
-        except OSError:
-            if error is None:
-                raise
-    print(output, flush=True)
+                log.write(line + "\n")
+        except OSError as exc:
+            summary["warnings"] = [
+                *summary["warnings"],
+                f"{log_path.name} に書けませんでした（{safe_message(exc)}）",
+            ]
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
     return code if error is not None else 0
 
 
@@ -159,6 +161,7 @@ def run_cli(
         # scan.py も --help や引数エラーの後に通常の終了処理を通す。
         return int(exc.code or 0)
     try:
+        load_dotenv()
         return run(args)
     except Exception as exc:
         log_path = None
