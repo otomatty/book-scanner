@@ -36,8 +36,13 @@ import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
 FIGURE_JPEG_QUALITY = 90
-FALLBACK_CLOSE_SIZE = (31, 31)
-FALLBACK_BLUR_SIGMA = 25
+FALLBACK_TILE = 32
+FALLBACK_TILE_PERCENTILE = 90
+FALLBACK_PAPER_PERCENTILE = 75
+FALLBACK_PAPER_RATIO = 0.92
+FALLBACK_FILL_SIGMA = 3.0
+FALLBACK_MIN_WEIGHT = 1e-3
+FALLBACK_SMOOTH_SIGMA = 1.0
 FALLBACK_BLACK_LEVEL = 40
 FALLBACK_WHITE_LEVEL = 215
 FALLBACK_JPEG_QUALITY = 85
@@ -940,10 +945,35 @@ def _code_review(page_id: str, layout: dict, blocks: list[dict]) -> list[dict]:
     return review
 
 
+def _paper_background(image: np.ndarray) -> np.ndarray:
+    tile = FALLBACK_TILE
+    h, w = image.shape[:2]
+    gh, gw = -(-h // tile), -(-w // tile)
+    padded = cv2.copyMakeBorder(
+        image, 0, gh * tile - h, 0, gw * tile - w, cv2.BORDER_REPLICATE,
+    ).astype(np.float32)
+    tiles = padded.reshape(gh, tile, gw, tile, 3).transpose(0, 2, 1, 3, 4)
+    tiles = tiles.reshape(gh, gw, tile * tile, 3)
+    grid = np.percentile(tiles, FALLBACK_TILE_PERCENTILE, axis=2).astype(np.float32)
+    luminance = grid.mean(axis=2)
+    reference = np.percentile(luminance, FALLBACK_PAPER_PERCENTILE)
+    paper = (luminance >= FALLBACK_PAPER_RATIO * reference).astype(np.float32)
+    numerator = cv2.GaussianBlur(grid * paper[..., None], (0, 0), FALLBACK_FILL_SIGMA)
+    denominator = cv2.GaussianBlur(paper, (0, 0), FALLBACK_FILL_SIGMA)[..., None]
+    filled = np.where(
+        denominator > FALLBACK_MIN_WEIGHT,
+        numerator / np.maximum(denominator, FALLBACK_MIN_WEIGHT),
+        reference,
+    )
+    grid = np.where(paper[..., None] > 0, grid, filled)
+    grid = cv2.GaussianBlur(grid, (0, 0), FALLBACK_SMOOTH_SIGMA)
+    return cv2.resize(grid, (gw * tile, gh * tile), interpolation=cv2.INTER_CUBIC)[:h, :w]
+
+
 def fallback_image(image: np.ndarray) -> bytes:
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, FALLBACK_CLOSE_SIZE)
-    background = cv2.morphologyEx(image, cv2.MORPH_CLOSE, kernel)
-    background = cv2.GaussianBlur(background, (0, 0), FALLBACK_BLUR_SIGMA)
+    if image.ndim == 2:
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    background = _paper_background(image)
     normalized = image.astype(np.float32) / np.maximum(background, 1) * 255
     np.clip(normalized, 0, 255, out=normalized)
     levels = (normalized - FALLBACK_BLACK_LEVEL) / (FALLBACK_WHITE_LEVEL - FALLBACK_BLACK_LEVEL) * 255

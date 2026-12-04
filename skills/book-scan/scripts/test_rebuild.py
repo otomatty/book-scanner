@@ -607,6 +607,16 @@ def test_fallback_image() -> None:
     assert decoded[62:68, 32:96].max() <= 5
 
 
+def test_fallback_image_preserves_large_gray_region() -> None:
+    image = np.full((768, 768), 230, dtype=np.uint8)
+    image[184:584, 184:584] = 160
+    jpeg = rebuild.fallback_image(image)
+    decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert decoded.shape == image.shape
+    assert 180 <= decoded[224:544, 224:544].mean() < 230
+    assert decoded[32:128, 32:128].mean() >= 245
+
+
 def test_render_fallback() -> None:
     horizontal = line(0, "<1>")
     del horizontal["vertical"]
@@ -823,6 +833,16 @@ def test_backfill_existing_haiku_page() -> None:
             fallback_path.write_text('<meta name="rebuild-input" content="outdated">', encoding="utf-8")
             image_html.with_suffix(".fallback.jpg").unlink()
             refreshed = _run(book, expected_status=1)
+            image_jpeg = image_html.with_suffix(".fallback.jpg")
+            current_jpeg = image_jpeg.read_bytes()
+            page_sha256 = hashlib.sha256(image).hexdigest()
+            current_meta = page_input.fallback_image_input(page_sha256)
+            image_html.write_text(
+                image_html.read_text(encoding="utf-8").replace(current_meta, f"1:{page_sha256}"),
+                encoding="utf-8",
+            )
+            image_jpeg.write_bytes(current_jpeg + b"version 1")
+            upgraded = _run(book, expected_status=1)
         assert summary["skipped"] == ["0001L", "0001R", "0002"]
         assert summary["fallback_written"] == ["0001L", "0001R"]
         assert [failure["page"] for failure in summary["failed"]] == ["0002"]
@@ -831,6 +851,8 @@ def test_backfill_existing_haiku_page() -> None:
         assert repeated["fallback_written"] == []
         assert refreshed["skipped"] == summary["skipped"]
         assert refreshed["fallback_written"] == ["0001L", "0001R"]
+        assert upgraded["fallback_written"] == ["0001R"]
+        assert image_jpeg.read_bytes() == current_jpeg
         assert haiku_path.read_text(encoding="utf-8") == haiku
         assert (html_dir / "0002.html").read_text(encoding="utf-8") == haiku
         layout = json.loads((book / "layout" / "0001L.json").read_text(encoding="utf-8"))
@@ -1280,6 +1302,7 @@ if __name__ == "__main__":
     test_save_figures_failure_removes_new_files()
     test_image_and_prompt()
     test_fallback_image()
+    test_fallback_image_preserves_large_gray_region()
     test_render_fallback()
     test_haiku_response()
     test_no_haiku_cli()

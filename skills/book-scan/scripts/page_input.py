@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-FALLBACK_IMAGE_VERSION = 1
+FALLBACK_IMAGE_VERSION = 2
 
 
 def fallback_image_input(page_sha256: str) -> str:
