@@ -317,6 +317,42 @@ def test_low_confidence_for_ocr_fallback_blocks() -> None:
     ]
 
 
+def test_ocr_lines_belong_to_their_first_block() -> None:
+    paragraph_line = line("body", "paragraph text", [0, 0, 30, 5], 0.1)
+    code_line = line("L1", "abcdefgh", [10, 20, 30, 25], 0.1)
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "duplicate-lines"
+        make_page(book, "0001", [code_line], [
+            block("code", ("L1", "L1"), text="abcdefgh"),
+        ])
+        make_page(book, "0002", [paragraph_line, code_line], [
+            block("paragraph", ("body",)),
+            block("code", ("body", "L1"), text="abcdefgh"),
+        ])
+        make_page(book, "0003", [code_line], [
+            block("code", ("L1",), text="abcdefgh"),
+            block("paragraph", ("L1",)),
+        ])
+        make_page(book, "0004", [paragraph_line, code_line], [
+            block("paragraph", ("L1", "body")),
+            block("code", ("body", "L1"), text="abcdefgh", box=[5, 10, 15, 13]),
+        ])
+        summary, report = collect(book)
+
+    assert report["pages_checked"] == ["0001", "0002", "0003", "0004"]
+    assert summary["review_pages"] == ["0002", "0004"]
+    assert summary["counts"]["low_confidence"] == 2
+    assert summary["info_counts"] == {"code_text_minor": 0, "table_text_minor": 0}
+    paragraph_first, all_lines_used = report["pages"]
+    assert paragraph_first["reasons"] == {"low_confidence": 1}
+    assert [item["line_id"] for item in paragraph_first["items"]] == ["body"]
+    assert all_lines_used["reasons"] == {"low_confidence": 2, "code_text_differs": 1}
+    assert [item["line_id"] for item in all_lines_used["items"] if item["kind"] == "low_confidence"] == ["body", "L1"]
+    code_issue = next(item for item in all_lines_used["items"] if item["kind"] == "code_text_differs")
+    assert code_issue["ocr_text"] == ""
+    assert code_issue["box"] == [10, 20, 30, 26]
+
+
 def test_invalid_block_box() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "invalid-box"
@@ -436,6 +472,7 @@ if __name__ == "__main__":
     test_diff_limit()
     test_empty_code()
     test_low_confidence_for_ocr_fallback_blocks()
+    test_ocr_lines_belong_to_their_first_block()
     test_invalid_block_box()
     test_partial_number_gaps()
     test_removed_page()

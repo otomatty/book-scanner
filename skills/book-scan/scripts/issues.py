@@ -110,10 +110,16 @@ def _haiku_items(
     items, info = [], []
     placed, ocr_text_ids, unknown = set(), set(), set()
     for block in blocks:
-        ids = block["line_ids"]
-        block_lines = [lines[line_id] for line_id in ids if line_id in lines]
-        placed.update(ids)
-        unknown.update(line_id for line_id in ids if line_id not in lines)
+        block_lines = []
+        for line_id in block["line_ids"]:
+            if line_id not in lines:
+                unknown.add(line_id)
+                continue
+            if line_id in placed:
+                continue
+            placed.add(line_id)
+            block_lines.append(lines[line_id])
+        ids = {line["id"] for line in block_lines}
         kind = block["kind"]
         if kind in OCR_TEXT_KINDS:
             ocr_text_ids.update(ids)
