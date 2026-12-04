@@ -5,6 +5,16 @@ import hashlib
 import json
 from pathlib import Path
 
+FALLBACK_IMAGE_VERSION = 2
+
+
+def fallback_image_input(page_sha256: str) -> str:
+    return f"{FALLBACK_IMAGE_VERSION}:{page_sha256}"
+
+
+def pages_record_path(pdf: Path) -> Path:
+    return pdf.with_suffix(".pages.json")
+
 
 def is_vertical(value: object) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() == "true")
