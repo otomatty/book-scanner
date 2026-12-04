@@ -31,6 +31,7 @@ from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import capture  # noqa: E402
 import cv2  # noqa: E402
 import detect  # noqa: E402
@@ -48,15 +49,6 @@ RECORD_QUEUE_SIZE = 32
 
 def json_text(value) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
-
-
-def error_message(exc: Exception) -> str:
-    if isinstance(exc, OSError) and exc.filename is not None:
-        return capture.safe_message(RuntimeError(exc.strerror or type(exc).__name__))
-    message = capture.safe_message(exc)
-    if re.search(r"[A-Za-z]:/|(?<!\w)/[\w.]", message):
-        return type(exc).__name__
-    return message
 
 
 def jpeg_bytes(frame: np.ndarray, quality: int) -> bytes:
@@ -162,15 +154,17 @@ class Scanner:
     def summary(self) -> dict:
         with self.changed:
             elapsed = self._elapsed()
+            blurry = [shot["file"] for shot in self.shots if shot["blurry"]]
+            blur_notes = [f"{Path(name).stem} の撮影画像にぶれがあります" for name in blurry]
             return {
                 "book": self.book_dir.name,
                 "shots": list(self.shots),
-                "blurry": [shot["file"] for shot in self.shots if shot["blurry"]],
+                "blurry": blurry,
                 "count": len(self.shots),
                 "retaken": list(self.retaken),
-                "notes": list(self.notes),
+                "warnings": [*self.notes, *blur_notes],
                 "states": dict(self.states),
-                "warnings": dict(self.warning_counts),
+                "warning_counts": dict(self.warning_counts),
                 "frames": self.frames,
                 "fps": round(self.frames / elapsed, 2) if elapsed else 0.0,
                 "duration_s": round(elapsed, 3),
@@ -463,7 +457,7 @@ def make_server(scanner: Scanner, port: int) -> ThreadingHTTPServer:
                 try:
                     result = scanner.retake()
                 except Exception as exc:
-                    self._json(500, {"error": error_message(exc)})
+                    self._json(500, {"error": cli.safe_message(exc)})
                 else:
                     self._json(200, result)
             else:
@@ -710,27 +704,34 @@ poll();
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="本のページを自動で撮影する画面を開く")
+    parser = cli.ArgumentParser("scan", description="本のページを自動で撮影する画面を開く")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
     parser.add_argument(
         "--books-dir",
-        help="保存先の親フォルダ（既定: 環境変数 BOOK_SCAN_DIR、なければ ./books）",
+        help="保存先の親フォルダ（既定: 環境変数 BOOK_SCAN_DIR、なければリポジトリ直下の books）",
     )
     parser.add_argument("--port", type=int, default=8766, help="待ち受けるポート（既定: 8766）")
     parser.add_argument("--no-browser", action="store_true", help="ブラウザを開かない")
     parser.add_argument("--config", type=Path, help="めくり検知の設定ファイル")
     parser.add_argument("--no-record", action="store_true", help="縮小映像と判定を録画しない")
     parser.add_argument("--max-seconds", type=float, help="起動から指定した秒数で停止する")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.invalid("--port は 1 から 65535 にしてください")
+    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds < 0):
+        parser.invalid("--max-seconds は 0 以上の有限の秒数にしてください")
+    return args
 
 
 def run(args: argparse.Namespace) -> int:
-    scanner = Scanner(capture.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record)
+    scanner = Scanner(cli.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record)
     with capture.book_lock(scanner.book_dir):
         return _run_locked(scanner, args)
 
 
 def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
+    started = time.perf_counter()
+
     def read():
         try:
             config = detect.load_config(args.config)
@@ -767,31 +768,18 @@ def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
                 reader.join()
             server.shutdown()
             http_thread.join()
+    summary = scanner.summary()
+    book = summary.pop("book")
+    log_path = scanner.book_dir / "scan_log.jsonl"
     if scanner.error is not None:
-        raise scanner.error
-    summary = json_text(scanner.summary())
-    with (scanner.book_dir / "scan_log.jsonl").open("a", encoding="utf-8", newline="\n") as log:
-        log.write(summary + "\n")
-    print(summary, flush=True)
-    return 0
+        reason = f"撮影を完了できませんでした（{cli.safe_message(scanner.error)}）"
+        failed = [cli.failure(f"{number:04d}", reason) for number in sorted(scanner.pending)]
+        return cli.emit_summary("scan", book, started, error=reason, failed=failed, log_path=log_path, **summary)
+    return cli.emit_summary("scan", book, started, log_path=log_path, **summary)
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if capture._BOOK_ID.fullmatch(args.book) is None:
-        return capture.emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    if not 1 <= args.port <= 65535:
-        return capture.emit_error("port は 1 から 65535 にしてください")
-    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds < 0):
-        return capture.emit_error("max-seconds は 0 以上の有限の秒数にしてください")
-    try:
-        return run(args)
-    except Exception as exc:
-        return capture.emit_error(error_message(exc))
+    return cli.run_cli("scan", argv, parse_args, run, failure_log="scan_log.jsonl", failure_details={"shots": []})
 
 
 def _terminate(exit_code: int) -> NoReturn:

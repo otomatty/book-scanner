@@ -22,6 +22,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import issues  # noqa: E402
+from test_cli import assert_summary
 import page_input  # noqa: E402
 
 PAGE_IMAGE = cv2.imencode(".png", np.full((100, 80, 3), 255, dtype=np.uint8))[1].tobytes()
@@ -146,10 +147,11 @@ def test_all_kinds() -> None:
             "0001L", "0001R", "0002", "0003", "0004L", "0004R", "0005", "0006", "0007", "0008",
         ]
         assert list(rows) == ["0001L", "0002", "0003", "0004L", "0004R", "0005", "0006", "0007"]
-        assert summary["pages"] == 10
+        assert_summary(summary, "issues", book.name, 0)
+        assert summary["pages"] == report["pages_checked"]
         assert summary["review_pages"] == list(rows)
         assert summary["output"] == "review/issues.json"
-        assert summary["notes"] == ["scan_log.jsonl の 2 行目を読めません"]
+        assert summary["warnings"] == ["scan_log.jsonl の 2 行目を読めません"]
         assert all(count > 0 for count in summary["counts"].values())
         assert set(summary["counts"]) == set(issues.KINDS)
         assert summary["counts"]["low_confidence"] == 3
@@ -246,7 +248,7 @@ def test_overflow_fallback_record() -> None:
             record_path.write_text(invalid, encoding="utf-8")
             summary, _ = collect(book, *args)
             assert summary["counts"]["fallback"] == 1
-            assert any("pdf/printed.copy.pages.json" in note for note in summary["notes"])
+            assert any("pdf/printed.copy.pages.json" in note for note in summary["warnings"])
 
 
 def test_partial_update_with_different_pdf() -> None:
@@ -279,13 +281,13 @@ def test_partial_update_with_different_pdf() -> None:
         assert first["pages"][0]["items"] == [{"kind": "fallback", "box": None, "cause": "overflow"}]
 
         summary, updated = collect(book, "--pdf-name", "book.pdf", "--pages", "1")
-        assert summary["notes"] == []
+        assert summary["warnings"] == []
         assert updated["pages"] == first["pages"]
 
         args = ("--pdf-name", "alternate.pdf", "--pages", "1")
         note = "印刷記録を読む PDF が前回と違うため全ページを調べ直しました"
         summary, updated = collect(book, *args)
-        assert summary["notes"] == [note]
+        assert summary["warnings"] == [note]
         assert summary["counts"]["fallback"] == 0
         assert updated["pdf_name"] == "alternate.pdf"
         assert updated["pages_checked"] == ["0001", "0002"]
@@ -294,7 +296,7 @@ def test_partial_update_with_different_pdf() -> None:
         del updated["pdf_name"]
         write_json(book / "review" / "issues.json", updated)
         summary, restored = collect(book, *args)
-        assert summary["notes"] == [note]
+        assert summary["warnings"] == [note]
         assert restored["pdf_name"] == "alternate.pdf"
 
 
@@ -359,7 +361,7 @@ def test_text_diff_severity() -> None:
         summary, updated = collect(book, "--pages", "3")
         assert updated["pages"] == report["pages"][1:]
         assert updated["pages_checked"] == report["pages_checked"][1:]
-        assert summary["notes"] == ["review/issues.json の 0001 の結果を読めないため捨てました"]
+        assert summary["warnings"] == ["review/issues.json の 0001 の結果を読めないため捨てました"]
 
 
 def test_diff_limit() -> None:
@@ -483,7 +485,7 @@ def test_partial_number_gaps() -> None:
 
         make_page(book, "0002", [], [block("page_number", text="11")])
         summary, report = collect(book, "--pages", "2")
-        assert summary["notes"] == []
+        assert summary["warnings"] == []
         assert summary["review_pages"] == []
         assert summary["counts"]["page_number_gap"] == 0
         assert report["pages_checked"] == ["0001", "0002"]
@@ -522,13 +524,14 @@ def test_partial_update_and_recovery() -> None:
 
         make_page(book, "0001L", [], [block("page_number", text="23")])
         summary, updated = collect(book, "--pages", "1")
+        assert summary["pages"] == ["0001L", "0001R"]
         assert summary["review_pages"] == ["0003"]
         assert updated["pages"] == first["pages"][-1:]
         assert updated["pages_checked"] == first["pages_checked"]
 
         summary, updated = collect(book, "--pages", "1", "--min-confidence", "0.5")
         assert summary["review_pages"] == ["0003"]
-        assert summary["notes"] == ["しきい値が前回と違うため全ページを調べ直しました"]
+        assert summary["warnings"] == ["しきい値が前回と違うため全ページを調べ直しました"]
         assert updated["min_confidence"] == 0.5
         assert updated["pages"][0]["reasons"] == {"fallback": 1}
         assert updated["pages_checked"] == ["0001L", "0001R", "0002", "0003"]
@@ -536,12 +539,12 @@ def test_partial_update_and_recovery() -> None:
         output = book / "review" / "issues.json"
         output.write_text("{", encoding="utf-8")
         summary, restored = collect(book)
-        assert summary["notes"] == []
+        assert summary["warnings"] == []
         assert restored["pages_checked"] == ["0001L", "0001R", "0002", "0003"]
         for broken in ("{", '{"version":1,"book":"partial","pages_checked":[],"pages":{}}'):
             output.write_text(broken, encoding="utf-8")
             summary, restored = collect(book, "--pages", "2")
-            assert any("作り直し" in note for note in summary["notes"])
+            assert any("作り直し" in note for note in summary["warnings"])
             assert restored["pages_checked"] == ["0002"]
             assert restored["pages"] == []
 
@@ -553,13 +556,14 @@ def test_error_exit() -> None:
             capture_output=True, encoding="utf-8", check=False,
         )
         assert result.returncode == 1
-        assert set(json.loads(result.stdout)) == {"error"}
+        assert_summary(json.loads(result.stdout), "issues", "missing", 1)
         assert directory not in result.stdout
     for args in ([], ["--book", "../invalid"], ["--book", "sample", "--pages", "a"],
                  ["--book", "sample", "--min-confidence", "nan"], ["--book", "sample", "--min-confidence", "1.01"]):
         with redirect_stdout(io.StringIO()) as stdout:
-            assert issues.main(args) == 1
-        assert set(json.loads(stdout.getvalue())) == {"error"}
+            assert issues.main(args) == 2
+        book_id = "sample" if "sample" in args else None
+        assert_summary(json.loads(stdout.getvalue()), "issues", book_id, 2)
 
 
 if __name__ == "__main__":

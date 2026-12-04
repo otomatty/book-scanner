@@ -26,6 +26,7 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import page_input  # noqa: E402
 import rebuild  # noqa: E402
 
@@ -179,7 +180,7 @@ def _page_issues(
         items.append({"kind": "not_rebuilt", "box": None, "reason": "再現 HTML がありません"})
     except (ValueError, OSError) as exc:
         meta = None
-        items.append({"kind": "not_rebuilt", "box": None, "reason": f"再現 HTML を読めません（{rebuild.safe_message(exc)}）"})
+        items.append({"kind": "not_rebuilt", "box": None, "reason": f"再現 HTML を読めません（{cli.safe_message(exc)}）"})
     if meta is not None:
         if not meta.haiku:
             items.append({"kind": "fallback", "box": None, "cause": "rebuild"})
@@ -200,7 +201,7 @@ def _page_issues(
             raise ValueError("layout に不正な OCR 信頼度があります")
         rebuild_input = page_input.html_input(page_hash, lines)
     except (ValueError, OSError, cv2.error, OverflowError, RecursionError) as exc:
-        reason = rebuild.safe_message(exc)
+        reason = cli.safe_message(exc)
         existing = next((item for item in items if item["kind"] == "not_rebuilt"), None)
         if existing is None:
             items.append({"kind": "not_rebuilt", "box": None, "reason": reason})
@@ -217,7 +218,7 @@ def _page_issues(
         try:
             data, scale, reason = rebuild._read_saved_response(html_dir, page, width, height, hashes)
         except (ValueError, OverflowError, RecursionError) as exc:
-            reason = rebuild.safe_message(exc)
+            reason = cli.safe_message(exc)
         if data is not None:
             number = _page_number(data["blocks"])
         if selected and haiku:
@@ -226,7 +227,7 @@ def _page_issues(
                     found, info, ocr_text_ids = _haiku_items(layout, data["blocks"], scale, width, height)
                 except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                     data = None
-                    reason = rebuild.safe_message(exc)
+                    reason = cli.safe_message(exc)
                 else:
                     items.extend(found)
             if data is None:
@@ -258,7 +259,7 @@ def _read_shots(path: Path, notes: list[str]) -> dict[str, dict]:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        notes.append(f"scan_log.jsonl を読めません（{rebuild.safe_message(exc)}）")
+        notes.append(f"scan_log.jsonl を読めません（{cli.safe_message(exc)}）")
     return shots
 
 
@@ -375,14 +376,11 @@ def _item_order(item: dict) -> tuple[bool, int, int]:
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
-    try:
-        numbers = rebuild.parse_pages(args.pages) if args.pages is not None else None
-    except ValueError:
-        return rebuild.emit_error("pages の指定を解釈できません")
-    book = rebuild.resolve_books_dir(args.books_dir) / args.book
+    numbers = args.pages
+    book = cli.resolve_books_dir(args.books_dir) / args.book
     pages_dir = book / "pages"
     if not pages_dir.is_dir():
-        return rebuild.emit_error("本の pages フォルダがありません")
+        return cli.emit_summary("issues", args.book, started, error="本の pages フォルダがありません")
     notes: list[str] = []
     all_pages = rebuild._page_ids(pages_dir, None, notes)
     output = book / OUTPUT
@@ -449,43 +447,30 @@ def run(args: argparse.Namespace) -> int:
         "pages_checked": sorted(checked | selected), "pages": pages,
     }
     rebuild._write_text(output, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    summary = {
-        "book": args.book, "pages": len(report["pages_checked"]),
-        "review_pages": [row["page"] for row in pages if row["items"]],
-        "counts": counts, "info_counts": info_counts, "output": OUTPUT,
-        "notes": notes, "elapsed_s": round(time.perf_counter() - started, 2),
-    }
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return cli.emit_summary(
+        "issues", args.book, started, pages=sorted(selected),
+        review_pages=[row["page"] for row in pages if row["items"]],
+        counts=counts, info_counts=info_counts, output=OUTPUT, warnings=notes,
+    )
 
 
-class _ArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        raise ValueError("引数を解釈できません")
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = cli.ArgumentParser("issues", description="確認が必要なページと箇所を一覧にする")
+    parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければリポジトリ直下の books）")
+    parser.add_argument("--pages", type=cli.page_numbers, help="撮影番号（例: 1,3-5。省略すると全ページ）")
+    parser.add_argument("--pdf-name", default="book.pdf", help="印刷記録を読む PDF ファイル名（既定: book.pdf）")
+    parser.add_argument("--min-confidence", default=0.7, type=float, help="OCR の信頼度のしきい値（既定: 0.7）")
+    args = parser.parse_args(argv)
+    if args.pdf_name in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.pdf_name):
+        parser.invalid("--pdf-name は pdf/ に保存したファイル名で指定してください")
+    if not 0 <= args.min_confidence <= 1:
+        parser.invalid("--min-confidence には 0〜1 の数値を指定してください")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    parser = _ArgumentParser(prog="issues.py", description="確認が必要なページと箇所を一覧にする")
-    parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければ ./books）")
-    parser.add_argument("--pages", help="撮影番号（例: 1,3-5。省略すると全ページ）")
-    parser.add_argument("--pdf-name", default="book.pdf", help="印刷記録を読む PDF ファイル名（既定: book.pdf）")
-    parser.add_argument("--min-confidence", default=0.7, type=float, help="OCR の信頼度のしきい値（既定: 0.7）")
-    try:
-        args = parser.parse_args(argv)
-        if rebuild.BOOK_ID_RE.fullmatch(args.book) is None:
-            return rebuild.emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-        if args.pdf_name in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.pdf_name):
-            return rebuild.emit_error("pdf-name は pdf/ に保存したファイル名で指定してください")
-        if not 0 <= args.min_confidence <= 1:
-            return rebuild.emit_error("min-confidence には 0〜1 の数値を指定してください")
-        return run(args)
-    except Exception as exc:
-        return rebuild.emit_error(rebuild.safe_message(exc))
+    return cli.run_cli("issues", argv, parse_args, run)
 
 
 if __name__ == "__main__":

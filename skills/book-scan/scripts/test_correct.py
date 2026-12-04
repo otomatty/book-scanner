@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import correct  # noqa: E402
+from test_cli import assert_summary
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -245,12 +247,12 @@ def test_whiten_outside_paper_keeps_small_mark_at_image_edge() -> None:
 
 
 def test_parse_pages_checks_bounds_before_expanding() -> None:
-    assert correct.parse_pages("1-3") == [1, 2, 3]
-    assert correct.parse_pages("5") == [5]
+    assert cli.parse_pages("1-3") == [1, 2, 3]
+    assert cli.parse_pages("5") == [5]
     with patch.object(correct, "range", create=True, side_effect=AssertionError("unexpected range")):
         for spec in ("1-999999999", "0-1", "10000-9999"):
             try:
-                correct.parse_pages(spec)
+                cli.parse_pages(spec)
             except ValueError as exc:
                 assert str(exc) == "range"
             else:
@@ -266,7 +268,9 @@ def write_jpeg(path: Path, image: np.ndarray) -> None:
 def run_correct(args: list[str], expected_code: int = 0) -> dict:
     with redirect_stdout(io.StringIO()) as stdout:
         assert correct.main(args) == expected_code
-    return json.loads(stdout.getvalue())
+    summary = json.loads(stdout.getvalue())
+    assert_summary(summary, "correct", args[args.index("--book") + 1], expected_code)
+    return summary
 
 
 def test_main() -> None:
@@ -304,8 +308,9 @@ def test_main() -> None:
             assert summary["sizes"][page_id] == entry["size"] == [width, height]
 
         summary = run_correct(args)
-        assert summary["pages"] == []
+        assert summary["pages"] == page_ids
         assert summary["skipped"] == page_ids
+        assert summary["sizes"] == {}
 
         outdated = {**metadata["0001"], "crop_version": correct.CROP_VERSION - 1}
         legacy = {**metadata["0001"], "source": {"bytes": shot_stat.st_size, "mtime_ns": shot_stat.st_mtime_ns}}
@@ -331,7 +336,7 @@ def test_main() -> None:
 
         with patch.object(correct, "write_crops", side_effect=fail_during_write):
             summary = run_correct([*args, "--force"], expected_code=1)
-        assert summary["failed"] == ["0001"]
+        assert summary["failed"] == [{"page": "0001", "reason": "切り出しに失敗しました（interrupted write）"}]
         assert json.loads(meta_path.read_text(encoding="utf-8"))["0001"]["complete"] is False
         summary = run_correct(args)
         assert summary["pages"] == page_ids

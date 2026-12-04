@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ocr  # noqa: E402
+from test_cli import assert_summary
 
 BLACK_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
@@ -77,7 +78,9 @@ def test_convert_ndlocr() -> None:
 def run_ocr(args: list[str], expected_code: int = 0) -> dict:
     with redirect_stdout(io.StringIO()) as stdout:
         assert ocr.main(args) == expected_code
-    return json.loads(stdout.getvalue())
+    summary = json.loads(stdout.getvalue())
+    assert_summary(summary, "ocr", args[args.index("--book") + 1], expected_code)
+    return summary
 
 
 def write_result(output: Path, page_id: str) -> None:
@@ -107,9 +110,10 @@ def test_partial_ocr_and_source_changes() -> None:
 
         with patch.object(ocr.subprocess, "run", side_effect=fail_after_first):
             summary = run_ocr(args, expected_code=1)
-        assert summary["pages"] == [left.stem]
-        assert summary["failed"] == [right.stem]
-        assert any("終了コード 2" in note for note in summary["notes"])
+        assert summary["pages"] == [left.stem, right.stem]
+        assert [item["page"] for item in summary["failed"]] == [right.stem]
+        assert "保存できませんでした" in summary["failed"][0]["reason"]
+        assert any("終了コード 2" in note for note in summary["warnings"])
         assert sorted(path.suffix for path in (layout / "ndlocr").glob(f"{left.stem}.*")) == [
             ".json", ".txt", ".xml",
         ]
@@ -122,7 +126,7 @@ def test_partial_ocr_and_source_changes() -> None:
         right.unlink()
         with patch.object(ocr.subprocess, "run", side_effect=AssertionError("unexpected OCR")):
             summary = run_ocr(args)
-            assert summary["skipped"] == [left.stem]
+            assert summary["pages"] == summary["skipped"] == [left.stem]
             os.utime(left, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 2_000_000_000))
             assert run_ocr(args)["skipped"] == [left.stem]
 
@@ -204,10 +208,10 @@ def test_copy_with_different_content_fails_only_that_page() -> None:
             patch.object(ocr.subprocess, "run", side_effect=succeed),
         ):
             summary = run_ocr(["--book", book.name, "--books-dir", tmp], expected_code=1)
-        assert summary["pages"] == [unchanged.stem]
-        assert summary["failed"] == [changed.stem]
+        assert summary["pages"] == sorted([unchanged.stem, changed.stem])
+        assert [item["page"] for item in summary["failed"]] == [changed.stem]
         assert summary["skipped"] == []
-        assert any(changed.name in note and "内容が一致しません" in note for note in summary["notes"])
+        assert any(changed.name in note and "内容が一致しません" in note for note in summary["warnings"])
         assert not (book / "layout" / f"{changed.stem}.json").exists()
 
 
@@ -283,7 +287,37 @@ def test_content_changes_during_skip_check_with_same_stat() -> None:
         assert ocr.layout_matches(layout, fingerprint(page))
 
 
+def test_pages_selects_only_matching_shots() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        pages = book / "pages"
+        pages.mkdir(parents=True)
+        selected = ["0001L", "0001R", "0003", "0004L", "0005R"]
+        for page_id in [*selected, "0002L", "0006"]:
+            (pages / f"{page_id}.png").write_bytes(BLACK_PNG)
+
+        def fake_ocr(command: list[str], **kwargs) -> CompletedProcess:
+            source = Path(command[command.index("--sourcedir") + 1])
+            output = Path(command[command.index("--output") + 1])
+            assert sorted(image.stem for image in source.glob("*.png")) == selected
+            for page_id in selected:
+                write_result(output, page_id)
+            return CompletedProcess(command, 0, b"OCR stdout\n", b"OCR stderr\n")
+
+        args = ["--book", book.name, "--books-dir", directory, "--pages", "1,3-5"]
+        with patch.object(ocr.subprocess, "run", side_effect=fake_ocr) as recognize, redirect_stderr(io.StringIO()) as stderr:
+            summary = run_ocr(args)
+            assert summary["pages"] == sorted(summary["stats"]) == selected
+            assert summary["skipped"] == []
+            again = run_ocr(args)
+            assert again["pages"] == again["skipped"] == selected
+            assert recognize.call_count == 1
+        assert stderr.getvalue() == ""
+        assert sorted(result.stem for result in (book / "layout").glob("*.json")) == selected
+
+
 if __name__ == "__main__":
+    test_pages_selects_only_matching_shots()
     test_convert_ndlocr()
     test_partial_ocr_and_source_changes()
     test_rebuild_rejects_layout_so_ocr_reprocesses_it()
