@@ -51,13 +51,23 @@ uv run tools/probe_camera.py
 
 ## スキルとして使う
 
-スキルは `skills/book-scan/` に置く予定（準備中）。使うエージェントのスキルフォルダからリンクする。
+スキルの手順は [`skills/book-scan/SKILL.md`](skills/book-scan/SKILL.md) にある。リポジトリの直下で、使うエージェントに対応する PowerShell のコマンドを実行する。
 
-Claude Code の例（PowerShell）:
+### Claude Code
 
-```
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills"
 New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\book-scan" -Target (Resolve-Path .\skills\book-scan)
 ```
+
+### Codex
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.agents\skills"
+New-Item -ItemType Junction -Path "$env:USERPROFILE\.agents\skills\book-scan" -Target (Resolve-Path .\skills\book-scan)
+```
+
+`books/` と `.env` はリポジトリの直下を使う。設定したエージェントに「本をスキャンして PDF にして」と頼む。
 
 ## GitHub 側の設定（公開する前に利用者が行う）
 
