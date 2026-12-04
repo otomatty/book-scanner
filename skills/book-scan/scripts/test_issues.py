@@ -161,9 +161,10 @@ def test_all_kinds() -> None:
         items = rows["0001L"]["items"]
         assert [item["kind"] for item in items] == [
             "unknown_line_ids", "equation_latex", "code_text_differs", "code_text_missing",
-            "table_text_differs", "low_confidence", "unplaced_lines", "low_confidence",
+            "low_confidence", "table_text_differs", "low_confidence", "low_confidence",
+            "unplaced_lines", "low_confidence",
         ]
-        unknown, equation, code, missing, table, low, unplaced, also_low = items
+        unknown, equation, code, missing, code_low, table, table_low, low, unplaced, also_low = items
         assert unknown == {"kind": "unknown_line_ids", "box": None, "count": 1, "line_ids": ["unknown"]}
         assert equation == {"kind": "equation_latex", "box": [4, 6, 22, 16], "latex": "x^2", "ocr_text": ""}
         assert code == {
@@ -178,12 +179,14 @@ def test_all_kinds() -> None:
         assert table["box"] == [5, 35, 30, 39]
         assert table["ocr_text"] == "文字列の食い違い 表"
         assert table["haiku_text"] == "Haiku\n表"
+        assert code_low["line_id"] == "missing"
+        assert table_low["line_id"] == "empty-table"
         assert low == {
             "kind": "low_confidence", "box": [0, 61, 20, 66], "line_id": "body-low",
             "text": "本文", "confidence": 0.69,
         }
         assert unplaced["line_id"] == also_low["line_id"] == "unplaced"
-        assert rows["0001L"]["reasons"]["low_confidence"] == 2
+        assert rows["0001L"]["reasons"]["low_confidence"] == 4
         for here, other, actual, other_number, expected in (
             ("0002", "0003", 12, 15, 14), ("0003", "0002", 15, 12, 13),
         ):
@@ -282,6 +285,36 @@ def test_empty_code() -> None:
     assert issues._text_item("code", "", "") is None
     assert issues._text_item("code", " ─│\n", " \n") is None
     assert issues._text_item("code", " OCR ─ ", " \n")["kind"] == "code_text_missing"
+
+
+def test_low_confidence_for_ocr_fallback_blocks() -> None:
+    blocks = [
+        block("table", ("empty-table",), box=[0, 0, 10, 2]),
+        block("table", ("blank-cells",), table_rows=[["", " \t"]], box=[0, 2, 10, 5]),
+        block("equation", ("blank-latex",), latex=" \t"),
+        block("code", ("blank-code",), text=" \t"),
+        block("table", ("filled-table",), table_rows=[[" OCR "]], box=[0, 10, 10, 12]),
+        block("equation", ("filled-latex",), latex=" x^2 "),
+        block("code", ("filled-code",), text=" OCR "),
+        block("running_head", ("header",)),
+        block("page_number", ("number",)),
+        block("figure", ("figure",), box=[0, 22, 10, 25]),
+    ]
+    lines = [
+        line(entry["line_ids"][0], "OCR", [0, index * 5, 20, index * 5 + 4], 0.1)
+        for index, entry in enumerate(blocks)
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "ocr-fallback"
+        make_page(book, "0001", lines, blocks)
+        summary, report = collect(book)
+
+    assert summary["counts"]["low_confidence"] == 1
+    assert report["pages"][0]["reasons"]["low_confidence"] == 4
+    assert [item["line_id"] for item in report["pages"][0]["items"]
+            if item["kind"] == "low_confidence"] == [
+        "empty-table", "blank-cells", "blank-latex", "blank-code",
+    ]
 
 
 def test_invalid_block_box() -> None:
@@ -402,6 +435,7 @@ if __name__ == "__main__":
     test_text_diff_severity()
     test_diff_limit()
     test_empty_code()
+    test_low_confidence_for_ocr_fallback_blocks()
     test_invalid_block_box()
     test_partial_number_gaps()
     test_removed_page()

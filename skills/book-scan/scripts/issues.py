@@ -121,14 +121,20 @@ def _haiku_items(
             continue
         ocr = "\n".join(line["text"] for line in block_lines)
         if kind == "code":
+            if not block["text"].strip():
+                ocr_text_ids.update(ids)
             item = _text_item(kind, ocr, block["text"])
         elif kind == "table":
             cells = [cell for row in block["table_rows"] for cell in row if cell.strip()]
-            item = _text_item(kind, ocr, "\n".join(cells)) if cells else None
+            if not cells:
+                ocr_text_ids.update(ids)
+                continue
+            item = _text_item(kind, ocr, "\n".join(cells))
         elif block["latex"].strip():
             item = {"kind": "equation_latex", "latex": block["latex"], "ocr_text": ocr}
         else:
-            item = None
+            ocr_text_ids.update(ids)
+            continue
         if item is None:
             continue
         item["box"] = _block_box(block, block_lines, scale, width, height)
