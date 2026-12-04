@@ -24,6 +24,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import scan  # noqa: E402
+from test_cli import assert_summary
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -103,7 +104,7 @@ def test_capture_and_recording():
         assert result["count"] == 2
         assert result["frames"] == 5
         assert result["states"] == {"no_book": 1, "captured": 2, "hand": 1, "same_page": 1}
-        assert result["warnings"] == {"hand": 1}
+        assert result["warning_counts"] == {"hand": 1}
         assert result["record_dropped"] == 0
         record = book / result["record"]
         assert record.parent == book / "rec"
@@ -142,6 +143,7 @@ def test_blurry_shots():
             summary = scanner.summary()
             assert [shot["blurry"] for shot in summary["shots"]] == [False, True]
             assert summary["blurry"] == ["0002.jpg"]
+            assert summary["warnings"] == ["0002 の撮影画像にぶれがあります"]
             assert scanner.status()["warnings"] == ["blur"]
             assert scanner.status()["blurry"] == ["0002.jpg"]
             yield sharp
@@ -324,9 +326,13 @@ def test_scan_lock():
             with redirect_stdout(output), patch.object(scan, "make_server") as make_server:
                 assert scan.main(["--books-dir", tmp, "--book", "example", "--no-browser"]) == 1
                 make_server.assert_not_called()
-            error = json.loads(output.getvalue())["error"]
+            summary = json.loads(output.getvalue())
+            assert_summary(summary, "scan", book.name, 1)
+            error = summary["error"]
             assert error.startswith("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）。")
             assert "scan.lock を削除" in error and tmp not in error
+            assert json.loads((book / "scan_log.jsonl").read_text(encoding="utf-8")) == summary
+            assert summary["shots"] == []
             assert lock.read_text(encoding="utf-8") == content
         assert not lock.exists()
 
@@ -362,7 +368,7 @@ def test_shot_does_not_overwrite():
         assert attempted == ["0001.jpg", "0002.jpg", "0003.jpg"]
         result = scanner.summary()
         assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
-        assert any("0001.jpg" in note and "0002.jpg" in note for note in result["notes"])
+        assert any("0001.jpg" in note and "0002.jpg" in note for note in result["warnings"])
         for filename, level in [("0002.jpg", 30), ("0003.jpg", 80)]:
             assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
 
@@ -470,8 +476,8 @@ def test_cli_invalid_book_exits():
         encoding="utf-8",
         timeout=30,
     )
-    assert result.returncode == 1, result.stderr
-    assert "error" in json.loads(result.stdout)
+    assert result.returncode == 2 and result.stderr == ""
+    assert_summary(json.loads(result.stdout), "scan", None, 2)
 
 
 def test_terminate_flushes_output():

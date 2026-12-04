@@ -13,7 +13,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import re
 import sys
 import tempfile
@@ -29,9 +28,9 @@ if TYPE_CHECKING:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import page_input  # noqa: E402
 
-BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 PAGE_OVERFLOW_JS = """\
 () => {
@@ -177,54 +176,22 @@ def normalize_page_sizes(pages: Sequence[tuple[str, PageObject]]) -> dict:
     }
 
 
-def resolve_books_dir(arg: str | None) -> Path:
-    return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
-
-
-def emit_error(
-    message: str, notes: list[str] | None = None, *, skipped: list[str] | None = None,
-    missing: list[str] | None = None, overflow: list[str] | None = None, clipped: list[str] | None = None,
-    stale: list[str] | None = None, unrecorded: list[str] | None = None,
-) -> int:
-    summary = {"error": message}
-    if notes is not None:
-        summary["notes"] = notes
-    if skipped:
-        summary["skipped"] = skipped
-    if missing is not None:
-        summary["missing"] = missing
-    if overflow is not None:
-        summary["overflow"] = overflow
-    if clipped is not None:
-        summary["clipped"] = clipped
-    if stale is not None:
-        summary["stale"] = stale
-    if unrecorded is not None:
-        summary["unrecorded"] = unrecorded
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 1
-
-
-def safe_message(exc: BaseException) -> str:
-    text = str(exc).strip() or type(exc).__name__
-    if re.search(r"[A-Za-z]:[\\/]|\\\\|/[^\s]", text):
-        return type(exc).__name__
-    return text
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ページごとの HTML を PDF にまとめる")
+    parser = cli.ArgumentParser("export", description="ページごとの HTML を PDF にまとめる")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または ./books）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または リポジトリ直下の books）")
     parser.add_argument("--force", action="store_true", help="互換用の指定。PDF は毎回作り直す")
     parser.add_argument("--output", default="book.pdf", help="pdf/ に保存するファイル名（既定は book.pdf）")
     parser.add_argument("--keep-page-size", action="store_true", help="ページごとの用紙寸法を維持する")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.output in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.output):
+        parser.invalid("--output は pdf/ に保存するファイル名で指定してください")
+    return args
 
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
-    book = resolve_books_dir(args.books_dir) / args.book
+    book = cli.resolve_books_dir(args.books_dir) / args.book
     html_files = {
         path.stem: path for path in (book / "html").glob("*.html")
         if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
@@ -236,8 +203,10 @@ def run(args: argparse.Namespace) -> int:
     page_ids, skipped, missing = select_pages(list(html_files), image_ids)
     notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
     notes.extend(f"{page_id}: HTML がないため PDF に入っていません" for page_id in missing)
+    targets = sorted(set(page_ids) | set(skipped) | set(missing), key=page_sort_key)
     inputs, records = {}, {}
     stale, unrecorded, clipped = [], [], []
+    overflow = []
     for page_id in page_ids:
         try:
             layout = json.loads((book / "layout" / f"{page_id}.json").read_text(encoding="utf-8-sig"))
@@ -271,6 +240,24 @@ def run(args: argparse.Namespace) -> int:
                 "page": page_id, "source": source, "html_sha256": hashlib.sha256(html_bytes).hexdigest(),
             }
 
+    def emit_error(message: str, *, page: str | None = None) -> int:
+        reasons = {}
+        for group, reason in (
+            (missing, "ページ HTML がありません"),
+            (clipped, "有効な差し替え用の画像ページがありません"),
+            (stale, "今の入力に対応するページ HTML を確認できません"),
+            (unrecorded, "ページ HTML に入力の記録がありません"),
+        ):
+            reasons.update(dict.fromkeys(group, reason))
+        if page is not None:
+            reasons[page] = message
+        return cli.emit_summary(
+            "export", args.book, started, error=message, pages=targets, skipped=skipped,
+            missing=missing, stale=stale, unrecorded=unrecorded, clipped=clipped, overflow=overflow,
+            failed=[cli.failure(page_id, reasons[page_id]) for page_id in targets if page_id in reasons],
+            warnings=notes,
+        )
+
     def input_guidance() -> str:
         guidance = []
         if missing:
@@ -286,16 +273,14 @@ def run(args: argparse.Namespace) -> int:
     if not html_files:
         return emit_error(
             f"{args.book}/html にページ HTML がありません。{input_guidance()}",
-            notes, missing=missing, stale=stale, unrecorded=unrecorded,
         )
     if not can_write_pdf(missing, clipped, stale, unrecorded):
         return emit_error(
             f"ページ HTML の入力を確認できないため PDF を書き出せません。{input_guidance()}",
-            notes, skipped=skipped, missing=missing, stale=stale, unrecorded=unrecorded,
         )
     if not page_ids:
         return emit_error(
-            f"{args.book}/html に書き出すページ HTML がありません", notes, skipped=skipped, missing=missing,
+            f"{args.book}/html に書き出すページ HTML がありません",
         )
 
     from playwright.sync_api import Error as PlaywrightError
@@ -304,12 +289,12 @@ def run(args: argparse.Namespace) -> int:
     from pypdf import PdfReader, PdfWriter
 
     writer = PdfWriter()
-    overflow = []
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
         except (PlaywrightError, OSError):
-            return emit_error(INSTALL_NOTE, [*notes, INSTALL_NOTE], skipped=skipped, missing=missing)
+            notes.append(INSTALL_NOTE)
+            return emit_error(INSTALL_NOTE)
         try:
             page = browser.new_page()
 
@@ -363,8 +348,7 @@ def run(args: argparse.Namespace) -> int:
                 count = len(printed)
                 if count == 0:
                     return emit_error(
-                        f"{relative} を印刷しましたがページがありません", notes,
-                        skipped=skipped, missing=missing, overflow=overflow,
+                        f"{relative} を印刷しましたがページがありません", page=page_id,
                     )
                 if count > 1:
                     notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
@@ -377,8 +361,6 @@ def run(args: argparse.Namespace) -> int:
         guidance = rebuild_guidance(args, missing_fallbacks) if missing_fallbacks else ""
         return emit_error(
             f"有効な差し替え用の画像ページがないため PDF を書き出せません。{guidance}{input_guidance()}",
-            notes, skipped=skipped, missing=missing, overflow=overflow, clipped=clipped,
-            stale=stale, unrecorded=unrecorded,
         )
 
     page_size_summary = {"page_size_mm": None, "scaled_pages": []}
@@ -410,38 +392,16 @@ def run(args: argparse.Namespace) -> int:
         staged_record.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         staged.replace(output)
         staged_record.replace(record_path)
-    summary = {
-        "pages": page_ids,
-        "skipped": skipped,
-        "missing": missing,
-        "overflow": overflow,
-        "failed": [],
-        "pdf": pdf_relative,
-        "pdf_bytes": pdf_bytes,
-        "pages_record": record_path.relative_to(book).as_posix(),
-        **page_size_summary,
-        "text_chars": text_chars,
-        "notes": notes,
-        "elapsed_s": round(time.perf_counter() - started, 3),
-    }
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return exit_code(missing, clipped)
+    return cli.emit_summary(
+        "export", args.book, started, pages=targets, skipped=skipped, missing=missing, overflow=overflow,
+        pdf=pdf_relative, pdf_bytes=pdf_bytes, pages_record=record_path.relative_to(book).as_posix(),
+        **page_size_summary, text_chars=text_chars, warnings=notes,
+        error="PDF を書き出せなかったページがあります" if exit_code(missing, clipped) else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if BOOK_ID_RE.fullmatch(args.book) is None:
-        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    if args.output in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.output):
-        return emit_error("output は pdf/ に保存するファイル名で指定してください")
-    try:
-        return run(args)
-    except Exception as exc:
-        return emit_error(safe_message(exc))
+    return cli.run_cli("export", argv, parse_args, run)
 
 
 if __name__ == "__main__":

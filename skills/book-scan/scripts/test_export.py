@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import export  # noqa: E402
 import page_input  # noqa: E402
+from test_cli import assert_summary  # noqa: E402
 
 
 def test_page_sort_key() -> None:
@@ -194,7 +195,7 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
         assert summary["stale"] == ["0003R"]
         assert summary["unrecorded"] == ["0004"]
         assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001 --force" in summary["error"]
-        assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["notes"])
+        assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["warnings"])
 
 
 def test_export_pages_record() -> None:
@@ -342,10 +343,15 @@ def test_export_reports_missing_when_no_html() -> None:
         with redirect_stdout(output):
             assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
         summary = json.loads(output.getvalue())
+        assert_summary(summary, "export", book.name, 1)
+        assert summary["pages"] == summary["missing"]
+        assert summary["failed"] == [
+            {"page": page, "reason": "ページ HTML がありません"} for page in summary["missing"]
+        ]
         assert "/html にページ HTML がありません" in summary["error"]
         assert "ocr.py からやり直し" in summary["error"]
         assert summary["missing"] == ["0001L", "0001R"]
-        assert summary["notes"] == [
+        assert summary["warnings"] == [
             f"{page}: HTML がないため PDF に入っていません" for page in summary["missing"]
         ]
         assert not (book / "pdf").exists()

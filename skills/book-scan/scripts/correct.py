@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 import tempfile
@@ -19,10 +18,11 @@ import time
 from math import ceil
 from pathlib import Path
 
+import cli
+
 import cv2
 import numpy as np
 
-BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
 CROP_VERSION = 10
@@ -358,65 +358,12 @@ def whiten_outside_paper(page: np.ndarray) -> np.ndarray:
     return crop
 
 
-def parse_pages(spec: str) -> list[int]:
-    found: list[int] = []
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            raise ValueError("empty")
-        if "-" in part:
-            left, right = part.split("-", 1)
-            if not left.strip() or not right.strip():
-                raise ValueError("range")
-            start, end = int(left), int(right)
-            if not (1 <= start <= 9999 and 1 <= end <= 9999):
-                raise ValueError("range")
-            if start > end:
-                raise ValueError("order")
-            found.extend(range(start, end + 1))
-        else:
-            found.append(int(part))
-    pages: list[int] = []
-    seen: set[int] = set()
-    for number in found:
-        if number < 1 or number > 9999:
-            raise ValueError("range")
-        if number in seen:
-            continue
-        seen.add(number)
-        pages.append(number)
-    if not pages:
-        raise ValueError("empty")
-    return pages
-
-
-def resolve_books_dir(arg: str | None) -> Path:
-    if arg:
-        return Path(arg)
-    env = os.environ.get("BOOK_SCAN_DIR")
-    if env:
-        return Path(env)
-    return Path("books")
-
-
-def emit_error(message: str) -> int:
-    print(json.dumps({"error": message}, ensure_ascii=False, indent=2), flush=True)
-    return 1
-
-
-def safe_message(exc: BaseException) -> str:
-    text = str(exc).strip() or type(exc).__name__
-    if re.search(r"[A-Za-z]:[\\/]|\\\\|/[^\s]", text):
-        return type(exc).__name__
-    return text
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="撮影画像から紙面を切り出す")
+    parser = cli.ArgumentParser("correct", description="撮影画像から紙面を切り出す")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または ./books）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または リポジトリ直下の books）")
     parser.add_argument("--force", action="store_true", help="既にあるページも作り直す")
-    parser.add_argument("--pages", help="対象の撮影番号（例 1-3,5）")
+    parser.add_argument("--pages", type=cli.page_numbers, help="対象の撮影番号（例 1-3,5）")
     return parser.parse_args(argv)
 
 
@@ -506,14 +453,11 @@ def existing_page_ids(
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
-    book = resolve_books_dir(args.books_dir) / args.book
+    book = cli.resolve_books_dir(args.books_dir) / args.book
     raw_dir = book / "raw"
     if not raw_dir.is_dir():
-        return emit_error(f"{args.book}/raw がありません")
-    try:
-        numbers = parse_pages(args.pages) if args.pages is not None else None
-    except ValueError:
-        return emit_error("pages の指定を解釈できません")
+        return cli.emit_summary("correct", args.book, started, error="raw フォルダがありません")
+    numbers = args.pages
 
     if numbers is None:
         shots = sorted(
@@ -523,17 +467,18 @@ def run(args: argparse.Namespace) -> int:
     else:
         shots = [raw_dir / f"{number:04d}.jpg" for number in sorted(numbers)]
     if not shots:
-        return emit_error(f"{args.book}/raw に撮影画像がありません")
+        return cli.emit_summary("correct", args.book, started, error="raw に撮影画像がありません")
 
     pages_dir = book / "pages"
     meta_path = pages_dir / "pages.json"
     metadata = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
     if not isinstance(metadata, dict):
-        return emit_error(f"{args.book}/pages/pages.json の形式が不正です")
+        return cli.emit_summary("correct", args.book, started, error="pages/pages.json の形式が不正です")
     pages_dir.mkdir(exist_ok=True)
     sizes: dict[str, list[int]] = {}
+    pages: list[str] = []
     skipped: list[str] = []
-    failed: list[str] = []
+    failed: list[dict[str, str]] = []
     notes: list[str] = []
     for raw_path in shots:
         try:
@@ -543,6 +488,7 @@ def run(args: argparse.Namespace) -> int:
             if not args.force:
                 page_ids = existing_page_ids(stem, pages_dir, metadata.get(stem), source)
                 if page_ids:
+                    pages.extend(page_ids)
                     skipped.extend(page_ids)
                     continue
             meta, shot_sizes, pending = prepare_crops(raw_path)
@@ -555,36 +501,20 @@ def run(args: argparse.Namespace) -> int:
             write_metadata(meta_path, completed)
             metadata = completed
         except (OSError, ValueError, cv2.error) as exc:
-            failed.append(raw_path.stem)
-            notes.append(f"{args.book}/raw/{raw_path.name} の切り出しに失敗しました（{safe_message(exc)}）")
+            failure = cli.failure(raw_path.stem, "切り出しに失敗しました", cli.safe_message(exc))
+            failed.append(failure)
+            notes.append(f"raw/{raw_path.name}: {failure['reason']}")
             continue
+        pages.extend(shot_sizes)
         sizes.update(shot_sizes)
-    summary = {
-        "pages": list(sizes),
-        "skipped": skipped,
-        "failed": failed,
-        "notes": notes,
-        "elapsed_s": round(time.perf_counter() - started, 3),
-        "sizes": sizes,
-    }
-    if failed:
-        summary["error"] = "切り出しに失敗した撮影画像があります"
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return int(bool(failed))
+    return cli.emit_summary(
+        "correct", args.book, started, pages=pages, skipped=skipped, failed=failed, warnings=notes, sizes=sizes,
+        error="切り出しに失敗した撮影画像があります" if failed else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if BOOK_ID_RE.fullmatch(args.book) is None:
-        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    try:
-        return run(args)
-    except Exception as exc:
-        return emit_error(safe_message(exc))
+    return cli.run_cli("correct", argv, parse_args, run)
 
 
 if __name__ == "__main__":

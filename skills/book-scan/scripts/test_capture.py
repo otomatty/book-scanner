@@ -18,6 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import capture  # noqa: E402
+from test_cli import assert_summary
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -120,9 +121,13 @@ def test_capture_refuses_locked_book() -> None:
             assert capture.main(["--books-dir", tmp, "--book", "example"]) == 1
             camera.assert_not_called()
             assert not (book / "raw").exists()
-        error = json.loads(output.getvalue())["error"]
+        summary = json.loads(output.getvalue())
+        assert_summary(summary, "capture", book.name, 1)
+        error = summary["error"]
         assert "scan.py または capture.py" in error
         assert "scan.lock を削除" in error and tmp not in error
+        assert json.loads((book / "capture_log.jsonl").read_text(encoding="utf-8")) == summary
+        assert summary["shots"] == []
 
 
 if __name__ == "__main__":

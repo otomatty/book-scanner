@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -17,7 +16,8 @@ import tempfile
 import time
 from pathlib import Path
 
-BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
+import cli
+
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 
 
@@ -58,27 +58,12 @@ def convert_ndlocr(raw: dict, page_id: str, width: int, height: int) -> dict:
     }
 
 
-def resolve_books_dir(arg: str | None) -> Path:
-    return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
-
-
-def emit_error(message: str) -> int:
-    print(json.dumps({"error": message}, ensure_ascii=False, indent=2), flush=True)
-    return 1
-
-
-def safe_message(exc: BaseException) -> str:
-    text = str(exc).strip() or type(exc).__name__
-    if re.search(r"[A-Za-z]:[\\/]|\\\\|/[^\s]", text):
-        return type(exc).__name__
-    return text
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ページ画像を NDLOCR-Lite で認識する")
+    parser = cli.ArgumentParser("ocr", description="ページ画像を NDLOCR-Lite で認識する")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または ./books）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR または リポジトリ直下の books）")
     parser.add_argument("--force", action="store_true", help="既にある認識結果も作り直す")
+    parser.add_argument("--pages", type=cli.page_numbers, help="撮影番号（例: 1,3-5。省略すると全ページ）")
     return parser.parse_args(argv)
 
 
@@ -145,8 +130,8 @@ def save_page(page_id: str, output: Path, layout_dir: Path, source: dict[str, in
 
 
 def recognize(
-    inputs: dict[Path, tuple[dict[str, int | str], tuple[int, int]]], layout_dir: Path, book_id: str,
-    stats: dict, failed: list[str], notes: list[str],
+    inputs: dict[Path, tuple[dict[str, int | str], tuple[int, int]]], layout_dir: Path,
+    stats: dict, failed: list[dict[str, str]], notes: list[str],
 ) -> float:
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "in"
@@ -163,8 +148,9 @@ def recognize(
                 if source_fingerprint(copied) != fingerprint:
                     raise ValueError("コピーしたページ画像の内容が一致しません")
             except (OSError, ValueError) as exc:
-                failed.append(path.stem)
-                notes.append(f"{book_id}/pages/{path.name} をコピーできませんでした（{safe_message(exc)}）")
+                failure = cli.failure(path.stem, "コピーできませんでした", cli.safe_message(exc))
+                failed.append(failure)
+                notes.append(f"pages/{path.name}: {failure['reason']}")
                 copied.unlink(missing_ok=True)
             else:
                 ready[path.stem] = fingerprint
@@ -182,12 +168,14 @@ def recognize(
                 check=False,
             )
         except FileNotFoundError:
-            failed.extend(ready)
-            notes.append("uvx が見つからないため NDLOCR-Lite を起動できませんでした")
+            reason = "uvx が見つからないため NDLOCR-Lite を起動できませんでした"
+            failed.extend(cli.failure(page_id, reason) for page_id in ready)
+            notes.append(reason)
             return time.perf_counter() - started
         except OSError as exc:
-            failed.extend(ready)
-            notes.append(f"NDLOCR-Lite を起動できませんでした（{safe_message(exc)}）")
+            reason = f"NDLOCR-Lite を起動できませんでした（{cli.safe_message(exc)}）"
+            failed.extend(cli.failure(page_id, reason) for page_id in ready)
+            notes.append(reason)
             return time.perf_counter() - started
         ndlocr_s = time.perf_counter() - started
         if result.returncode != 0:
@@ -197,25 +185,31 @@ def recognize(
             try:
                 stats[page_id] = save_page(page_id, output, layout_dir, fingerprint)
             except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
-                failed.append(page_id)
-                notes.append(f"{book_id}/layout/{page_id}.json を作れませんでした（{safe_message(exc)}）")
+                failure = cli.failure(page_id, "OCR の結果を保存できませんでした", cli.safe_message(exc))
+                failed.append(failure)
+                notes.append(f"layout/{page_id}.json: {failure['reason']}")
         return ndlocr_s
 
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
-    book = resolve_books_dir(args.books_dir) / args.book
+    book = cli.resolve_books_dir(args.books_dir) / args.book
+    numbers = None if args.pages is None else set(args.pages)
     images = sorted(
         path for path in (book / "pages").glob("*.png")
         if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
+        and (numbers is None or int(path.stem[:4]) in numbers)
     )
+    found = {int(path.stem[:4]) for path in images}
+    notes = [f"{number:04d}: ページ画像がありません" for number in sorted((numbers or set()) - found)]
     if not images:
-        return emit_error(f"{args.book}/pages にページ画像がありません")
+        return cli.emit_summary(
+            "ocr", args.book, started, error="pages に対象のページ画像がありません", warnings=notes,
+        )
     layout_dir = book / "layout"
     inputs = {}
     skipped = []
-    failed: list[str] = []
-    notes: list[str] = []
+    failed: list[dict[str, str]] = []
     for path in images:
         try:
             initial_stat = source_stat(path)
@@ -229,39 +223,23 @@ def run(args: argparse.Namespace) -> int:
                 initial_stat = current_stat
                 fingerprint = current_fingerprint
         except OSError as exc:
-            failed.append(path.stem)
-            notes.append(f"{args.book}/pages/{path.name} の情報を読めませんでした（{safe_message(exc)}）")
+            failure = cli.failure(path.stem, "ページ画像の情報を読めませんでした", cli.safe_message(exc))
+            failed.append(failure)
+            notes.append(f"pages/{path.name}: {failure['reason']}")
             continue
         inputs[path] = fingerprint, initial_stat
     stats: dict = {}
-    ndlocr_s = recognize(inputs, layout_dir, args.book, stats, failed, notes) if inputs else 0.0
-    summary = {
-        "pages": list(stats),
-        "skipped": skipped,
-        "failed": sorted(failed),
-        "notes": notes,
-        "elapsed_s": round(time.perf_counter() - started, 3),
-        "ndlocr_s": round(ndlocr_s, 3),
-        "stats": stats,
-    }
-    if failed:
-        summary["error"] = "OCR の結果を保存できなかったページがあります"
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return int(bool(failed))
+    ndlocr_s = recognize(inputs, layout_dir, stats, failed, notes) if inputs else 0.0
+    return cli.emit_summary(
+        "ocr", args.book, started, pages=[path.stem for path in images], skipped=skipped,
+        failed=sorted(failed, key=lambda item: item["page"]), warnings=notes,
+        ndlocr_s=round(ndlocr_s, 3), stats=stats,
+        error="OCR の結果を保存できなかったページがあります" if failed else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if BOOK_ID_RE.fullmatch(args.book) is None:
-        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    try:
-        return run(args)
-    except Exception as exc:
-        return emit_error(safe_message(exc))
+    return cli.run_cli("ocr", argv, parse_args, run)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import rebuild  # noqa: E402
 
 LIMITS = {
@@ -288,7 +289,7 @@ def request_haiku(
             "stop_reason": stop_reason,
         }, ensure_ascii=False) + "\n")
     if api_error is not None:
-        raise ValueError(f"Haiku の通信に失敗しました ({rebuild.safe_message(api_error)})") from None
+        raise ValueError(f"Haiku の通信に失敗しました ({type(api_error).__name__})") from None
     raw = rebuild._response_text(response)
     key = os.environ.get("ANTHROPIC_API_KEY")
     # Keep invalid replies available for diagnosis without recording credentials.
@@ -382,6 +383,9 @@ def refine_page(
                 after = measure_metrics(measured)
                 status = "improved"
             client = get_client()
+            if client is None:
+                result.update(status="unrefined", before=before, after=after, css=css)
+                return "unrefined", result
             png = (book / "pages" / f"{path.stem}.png").read_bytes()
             source = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
             if source is None:
@@ -427,7 +431,7 @@ def refine_page(
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc) == MISSING_BOUNDS:
             notes.append(f"{path.stem}: 元の座標を持つ本文ブロックがありません")
-        result.update(status="failed", reason=rebuild.safe_message(exc))
+        result.update(status="failed", reason=cli.safe_message(exc))
 
     status = result["status"]
     result.update(before=before, after=after, css=css,
@@ -446,14 +450,11 @@ def refine_page(
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    book = rebuild.resolve_books_dir(args.books_dir) / args.book
+    book = cli.resolve_books_dir(args.books_dir) / args.book
     html_dir = book / "html"
     if not html_dir.is_dir():
-        return rebuild.emit_error("本の html フォルダがありません")
-    try:
-        numbers = rebuild.parse_pages(args.pages) if args.pages is not None else None
-    except ValueError:
-        return rebuild.emit_error("pages の指定を解釈できません")
+        return cli.emit_summary("refine", args.book, started, error="本の html フォルダがありません")
+    numbers = args.pages
 
     notes: list[str] = []
     by_shot: dict[int, list[Path]] = {}
@@ -466,7 +467,7 @@ def run(args: argparse.Namespace) -> int:
             notes.append(f"{number:04d}: ページ HTML がありません")
         paths.extend(by_shot.get(number, []))
 
-    summary = {status: [] for status in ("ok", "improved", "unchanged", "reused", "skipped", "failed")}
+    summary = {status: [] for status in ("ok", "improved", "unchanged", "reused", "skipped", "unrefined", "failed")}
     before, after = [], []
     input_tokens = output_tokens = 0
     page = client = None
@@ -492,9 +493,9 @@ def run(args: argparse.Namespace) -> int:
         def get_client():
             nonlocal client
             if client is None:
-                rebuild.load_dotenv()
+                cli.load_dotenv()
                 if not os.environ.get("ANTHROPIC_API_KEY"):
-                    raise ValueError("API キーがありません")
+                    return None
                 client = stack.enter_context(anthropic.Anthropic())
             return client
 
@@ -502,9 +503,11 @@ def run(args: argparse.Namespace) -> int:
             try:
                 status, result = refine_page(path, book, args, get_page, get_client, notes, run_id=run_id)
             except Exception as exc:
-                status, result = "failed", {"reason": rebuild.safe_message(exc)}
+                status, result = "failed", {"reason": cli.safe_message(exc)}
             if status == "failed":
-                summary[status].append({"page": path.stem, "reason": result["reason"]})
+                reason = cli.japanese_reason("補正に失敗しました", result["reason"])
+                summary["failed"].append(cli.failure(path.stem, reason))
+                notes.append(f"{path.stem}: {reason}")
             else:
                 summary[status].append(path.stem)
             if result.get("before") is not None:
@@ -516,46 +519,41 @@ def run(args: argparse.Namespace) -> int:
                     input_tokens += record["input_tokens"]
                     output_tokens += record["output_tokens"]
 
-    print(json.dumps({
-        "pages": [path.stem for path in paths], **summary,
-        "input_tokens": input_tokens, "output_tokens": output_tokens,
-        "cost_usd": rebuild.cost_usd(input_tokens, output_tokens),
-        "elapsed_s": round(time.perf_counter() - started, 3),
-        "metrics": {"before": summarize_metrics(before), "after": summarize_metrics(after)},
-        "notes": notes,
-    }, ensure_ascii=False, indent=2), flush=True)
-    return 1 if summary["failed"] else 0
+    if summary["unrefined"]:
+        notes.append(
+            f"API キーがないため {len(summary['unrefined'])} ページの見た目を補正しませんでした"
+            "（.env に ANTHROPIC_API_KEY を書くと補正します）"
+        )
+    summary["passed"] = summary.pop("ok")
+    return cli.emit_summary(
+        "refine", args.book, started, pages=[path.stem for path in paths], **summary,
+        input_tokens=input_tokens, output_tokens=output_tokens,
+        cost_usd=rebuild.cost_usd(input_tokens, output_tokens),
+        metrics={"before": summarize_metrics(before), "after": summarize_metrics(after)},
+        warnings=notes, error="補正に失敗したページがあります" if summary["failed"] else None,
+    )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="再現 HTML の見た目を測定して補正する")
+    parser = cli.ArgumentParser("refine", description="再現 HTML の見た目を測定して補正する")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければ ./books）")
-    parser.add_argument("--pages", help="撮影番号（例: 1,3-5。省略すると全ページ）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければリポジトリ直下の books）")
+    parser.add_argument("--pages", type=cli.page_numbers, help="撮影番号（例: 1,3-5。省略すると全ページ）")
     parser.add_argument("--max-rounds", type=int, default=2, help="補正回数の上限（0〜2、0 は測定のみ）")
     parser.add_argument("--model", default="claude-haiku-5-5", help="Haiku のモデル")
     parser.add_argument("--effort", default="medium", help="Haiku の effort")
     parser.add_argument("--max-edge", type=int, default=1600, help="送信画像の長辺の上限（px）")
     parser.add_argument("--force", action="store_true", help="保存済みの結果を再利用せずに測り直す")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 0 <= args.max_rounds <= 2:
+        parser.invalid("--max-rounds には 0〜2 の整数を指定してください")
+    if args.max_edge < 1:
+        parser.invalid("--max-edge には正の整数を指定してください")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if rebuild.BOOK_ID_RE.fullmatch(args.book) is None:
-        return rebuild.emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    if not 0 <= args.max_rounds <= 2:
-        return rebuild.emit_error("max-rounds には 0〜2 の整数を指定してください")
-    if args.max_edge < 1:
-        return rebuild.emit_error("max-edge には正の整数を指定してください")
-    try:
-        return run(args)
-    except Exception as exc:
-        return rebuild.emit_error(rebuild.safe_message(exc))
+    return cli.run_cli("refine", argv, parse_args, run)
 
 
 if __name__ == "__main__":

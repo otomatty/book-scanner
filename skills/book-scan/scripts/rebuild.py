@@ -32,6 +32,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
@@ -48,7 +49,6 @@ FALLBACK_WHITE_LEVEL = 215
 FALLBACK_JPEG_QUALITY = 85
 HAIKU_USD_PER_MTOK_IN = 0.10
 HAIKU_USD_PER_MTOK_OUT = 0.50
-BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 ALNUM_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
 ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
@@ -218,51 +218,6 @@ OCR_CSS = """\
 .ocr-text { display: block; width: max-content; height: max-content; transform-origin: 0 0; }
 .ocr-hidden { position: absolute; left: 0; top: 0; color: transparent; font-size: 1px; overflow-wrap: anywhere; }
 """
-
-
-def parse_pages(spec: str) -> list[int]:
-    numbers = {}
-    for part in spec.split(","):
-        part = part.strip()
-        if "-" in part:
-            start, end = map(int, part.split("-", 1))
-        else:
-            start = end = int(part)
-        if not 1 <= start <= end <= 9999:
-            raise ValueError("range")
-        numbers.update(dict.fromkeys(range(start, end + 1)))
-    return list(numbers)
-
-
-def resolve_books_dir(arg: str | None) -> Path:
-    return Path(arg or os.environ.get("BOOK_SCAN_DIR") or "books")
-
-
-def safe_message(exc: BaseException) -> str:
-    if isinstance(exc, (OSError, cv2.error, anthropic.APIError)):
-        return type(exc).__name__
-    message = str(exc).strip() or type(exc).__name__
-    key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if key:
-        message = message.replace(key, "***")
-    if re.search(r"[A-Za-z]:[\\/]|\\\\|(?:^|[\s'\"])/", message):
-        return type(exc).__name__
-    return message
-
-
-def load_dotenv(path: Path = Path(".env")) -> None:
-    if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8-sig").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = (part.strip() for part in line.split("=", 1))
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is None:
-            continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        os.environ.setdefault(key, value)
 
 
 def _response_text(response) -> str:
@@ -1162,14 +1117,11 @@ def _refresh_fallback(
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
-    book = resolve_books_dir(args.books_dir) / args.book
+    book = cli.resolve_books_dir(args.books_dir) / args.book
     pages_dir = book / "pages"
     if not pages_dir.is_dir():
-        return emit_error("本の pages フォルダがありません")
-    try:
-        numbers = parse_pages(args.pages) if args.pages is not None else None
-    except ValueError:
-        return emit_error("pages の指定を解釈できません")
+        return cli.emit_summary("rebuild", args.book, started, error="本の pages フォルダがありません")
+    numbers = args.pages
 
     notes: list[str] = []
     pages = _page_ids(pages_dir, numbers, notes)
@@ -1192,7 +1144,9 @@ def run(args: argparse.Namespace) -> int:
         except (ValueError, OSError, cv2.error) as exc:
             if existing_html:
                 notes.append(f"{page_id}: 入力を確認できないため既存 HTML を再利用できません")
-            failed.append({"page": page_id, "reason": safe_message(exc)})
+            reason_text = cli.japanese_reason("ページを処理できませんでした", cli.safe_message(exc))
+            failed.append(cli.failure(page_id, reason_text))
+            notes.append(f"{page_id}: {reason_text}")
             continue
         height, width = image.shape[:2]
         layout_sha256 = page_input.layout_sha256(layout["lines"])
@@ -1210,7 +1164,7 @@ def run(args: argparse.Namespace) -> int:
                         if _refresh_fallback(html_path, meta, layout, image, page_sha256, rebuild_input):
                             fallback_written.append(page_id)
                     except (ValueError, OSError, cv2.error) as exc:
-                        failure = f"差し替え用の画像ページを書けませんでした（{safe_message(exc)}）"
+                        failure = f"差し替え用の画像ページを書けませんでした（{cli.safe_message(exc)}）"
                         failed.append({"page": page_id, "reason": failure})
                         notes.append(f"{page_id}: {failure}")
                     continue
@@ -1226,7 +1180,7 @@ def run(args: argparse.Namespace) -> int:
                     notes.append(f"{page_id}: {cache_note}")
             used_saved = data is not None
             if not used_saved and not client_checked:
-                load_dotenv()
+                cli.load_dotenv()
                 if os.environ.get("ANTHROPIC_API_KEY", "").strip():
                     client = anthropic.Anthropic()
                 else:
@@ -1264,10 +1218,14 @@ def run(args: argparse.Namespace) -> int:
             remove_stale_figures(book / "figures", page_id, keep)
         except (ValueError, OSError, cv2.error) as exc:
             remove_files(created_figures)
-            failed.append({"page": page_id, "reason": safe_message(exc)})
+            reason_text = cli.japanese_reason("ページを処理できませんでした", cli.safe_message(exc))
+            failed.append(cli.failure(page_id, reason_text))
+            notes.append(f"{page_id}: {reason_text}")
             continue
         if data is None:
             fallback.append({"page": page_id, "reason": fallback_reason})
+            if not args.no_haiku:
+                notes.append(f"{page_id}: 画像のページを作りました（{fallback_reason}）")
         else:
             rebuilt.append(page_id)
             review.extend(_code_review(page_id, layout, data["blocks"]))
@@ -1275,58 +1233,34 @@ def run(args: argparse.Namespace) -> int:
                 reused.append(page_id)
             figures += len(crops)
 
-    print(json.dumps({
-        "pages": pages,
-        "rebuilt": rebuilt,
-        "reused": reused,
-        "fallback": fallback,
-        "fallback_written": fallback_written,
-        "skipped": skipped,
-        "failed": failed,
-        "review": review,
-        "figures": figures,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cost_usd": cost_usd(input_tokens, output_tokens),
-        "elapsed_s": round(time.perf_counter() - started, 3),
-        "notes": notes,
-    }, ensure_ascii=False, indent=2), flush=True)
-    return 1 if failed else 0
+    return cli.emit_summary(
+        "rebuild", args.book, started, pages=pages, rebuilt=rebuilt, reused=reused,
+        fallback=fallback, fallback_written=fallback_written, skipped=skipped, failed=failed,
+        review=review, figures=figures, input_tokens=input_tokens, output_tokens=output_tokens,
+        cost_usd=cost_usd(input_tokens, output_tokens), warnings=notes,
+        error="HTML の再現に失敗したページがあります" if failed else None,
+    )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="rebuild.py", description="補正済みページと OCR から HTML を作る")
+    parser = cli.ArgumentParser("rebuild", description="補正済みページと OCR から HTML を作る")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
-    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければ ./books）")
-    parser.add_argument("--pages", help="撮影番号（例: 1,3-5。省略すると全ページ）")
+    parser.add_argument("--books-dir", help="本の親フォルダ（既定: BOOK_SCAN_DIR、なければリポジトリ直下の books）")
+    parser.add_argument("--pages", type=cli.page_numbers, help="撮影番号（例: 1,3-5。省略すると全ページ）")
     parser.add_argument("--force", action="store_true", help="既存の HTML を上書きする")
     parser.add_argument("--reuse", action="store_true", help="保存済みの有効な Haiku 応答を再利用する")
     parser.add_argument("--model", default="claude-haiku-5-5", help="Haiku のモデル（既定: %(default)s）")
     parser.add_argument("--max-edge", type=int, default=2576, help="送信画像の長辺の上限（既定: %(default)s px）")
     parser.add_argument("--effort", default="medium", help="Haiku の effort（既定: %(default)s）")
     parser.add_argument("--no-haiku", action="store_true", help="画像に透明な OCR テキストを重ねる")
-    return parser.parse_args(argv)
-
-
-def emit_error(message: str) -> int:
-    print(json.dumps({"error": message}, ensure_ascii=False), flush=True)
-    return 1
+    args = parser.parse_args(argv)
+    if args.max_edge < 1:
+        parser.invalid("--max-edge には正の整数を指定してください")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if BOOK_ID_RE.fullmatch(args.book) is None:
-        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    if args.max_edge < 1:
-        return emit_error("max-edge には正の整数を指定してください")
-    try:
-        return run(args)
-    except Exception as exc:
-        return emit_error(safe_message(exc))
+    return cli.run_cli("rebuild", argv, parse_args, run)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -24,12 +23,12 @@ from pathlib import Path
 # MSMF で開くのに数十秒かかるのを避ける（cv2 の import より前に必要）
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
+import cli  # noqa: E402
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 WIDTH, HEIGHT = 4912, 3680
 CAMERA_NAME = "Document"
-_BOOK_ID = re.compile(r"[0-9A-Za-z_-]+")
 
 
 def find_camera_index(name: str = CAMERA_NAME) -> int:
@@ -180,12 +179,14 @@ def save_jpeg(frame, path: Path, quality: int = 95) -> int:
     return len(data)
 
 
-def capture_one(cam: Camera, raw_dir: Path) -> dict:
+def capture_one(cam: Camera, raw_dir: Path, *, index: int | None = None) -> dict:
     started = time.perf_counter()
     frame = cam.read()
     read_ms = (time.perf_counter() - started) * 1000
     height, width = frame.shape[:2]
-    path = raw_dir / f"{next_index(raw_dir):04d}.jpg"
+    if index is None:
+        index = next_index(raw_dir)
+    path = raw_dir / f"{index:04d}.jpg"
     started = time.perf_counter()
     raw_dir.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(suffix=".tmp", dir=raw_dir)
@@ -210,41 +211,20 @@ def capture_one(cam: Camera, raw_dir: Path) -> dict:
     }
 
 
-def resolve_books_dir(arg: str | None) -> Path:
-    if arg:
-        return Path(arg)
-    env = os.environ.get("BOOK_SCAN_DIR")
-    if env:
-        return Path(env)
-    return Path("books")
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="本のページを 1 枚ずつ撮影して保存する")
+    parser = cli.ArgumentParser("capture", description="本のページを 1 枚ずつ撮影して保存する")
     parser.add_argument("--book", required=True, help="本の ID（英数字、ハイフン、アンダースコア）")
     parser.add_argument(
         "--books-dir",
-        help="保存先の親フォルダ（既定: 環境変数 BOOK_SCAN_DIR、なければ ./books）",
+        help="保存先の親フォルダ（既定: 環境変数 BOOK_SCAN_DIR、なければリポジトリ直下の books）",
     )
     parser.add_argument("--count", type=int, default=1, help="撮る枚数（既定 1）")
     parser.add_argument("--interval", type=float, default=0, help="2 枚目以降の間隔（秒、既定 0）")
     return parser.parse_args(argv)
 
 
-def emit_error(message: str) -> int:
-    print(json.dumps({"error": message}, ensure_ascii=False, indent=2), flush=True)
-    return 1
-
-
-def safe_message(exc: BaseException) -> str:
-    text = str(exc).strip() or type(exc).__name__
-    if re.search(r"[A-Za-z]:\\|\\\\|^/", text):
-        return type(exc).__name__
-    return text
-
-
 def run(args: argparse.Namespace) -> int:
-    book_dir = resolve_books_dir(args.books_dir) / args.book
+    book_dir = cli.resolve_books_dir(args.books_dir) / args.book
     with book_lock(book_dir):
         return _run_locked(args, book_dir)
 
@@ -258,37 +238,37 @@ def _run_locked(args: argparse.Namespace, book_dir: Path) -> int:
         settle_s = cam.wait_until_settled()
         settled = cam.settled
         shots = []
+        failed = []
         for i in range(args.count):
             if i and args.interval > 0:
                 time.sleep(args.interval)
-            shots.append(capture_one(cam, raw_dir))
+            number = next_index(raw_dir)
+            try:
+                shots.append(capture_one(cam, raw_dir, index=number))
+            except Exception as exc:
+                failed.append(cli.failure(f"{number:04d}", "撮影に失敗しました", cli.safe_message(exc)))
+                break
     record = {
         "time": datetime.now().astimezone().isoformat(timespec="seconds"),
         "open_s": round(open_s, 3),
         "settle_s": round(settle_s, 3),
         "settled": settled,
         "shots": shots,
+        "count": len(shots),
         "total_s": round(time.perf_counter() - total_started, 3),
     }
-    log_path = book_dir / "capture_log.jsonl"
-    with log_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    print(json.dumps(record, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return cli.emit_summary(
+        "capture", args.book, total_started, **record, failed=failed,
+        warnings=[] if settled else ["撮影前にカメラの明るさが安定しませんでした"],
+        error=failed[0]["reason"] if failed else None,
+        log_path=book_dir / "capture_log.jsonl",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8")
-    args = parse_args(argv)
-    if _BOOK_ID.fullmatch(args.book) is None:
-        return emit_error("book は英数字、ハイフン、アンダースコアだけ使えます")
-    try:
-        return run(args)
-    except Exception as exc:
-        return emit_error(safe_message(exc))
+    return cli.run_cli(
+        "capture", argv, parse_args, run, failure_log="capture_log.jsonl", failure_details={"shots": []},
+    )
 
 
 if __name__ == "__main__":

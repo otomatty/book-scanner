@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -19,7 +20,9 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import cli  # noqa: E402
 import refine  # noqa: E402
+from test_cli import assert_summary
 
 
 def block(index: int, **values) -> dict:
@@ -269,19 +272,19 @@ def test_passing_page_keeps_metrics_on_reuse() -> None:
         with (
             patch.dict(sys.modules, {"playwright.sync_api": playwright_api}),
             patch.object(refine, "open_and_measure", return_value=measured) as measure,
-            patch.object(refine.rebuild, "load_dotenv") as load_dotenv,
+            patch.object(cli, "load_dotenv") as load_dotenv,
         ):
             with redirect_stdout(io.StringIO()) as output:
                 assert refine.run(args) == 0
             first = json.loads(output.getvalue())
-            assert first["ok"] == ["0001L"] and first["reused"] == []
+            assert first["passed"] == ["0001L"] and first["reused"] == []
             saved = json.loads(sidecar.read_text(encoding="utf-8"))
             assert saved["before"] == saved["after"] == metrics
 
             with redirect_stdout(io.StringIO()) as output:
                 assert refine.run(args) == 0
             second = json.loads(output.getvalue())
-            assert second["ok"] == [] and second["reused"] == ["0001L"]
+            assert second["passed"] == [] and second["reused"] == ["0001L"]
             expected = {
                 "median_abs_bottom_delta": abs(metrics["bottom_delta"]),
                 "within_3_percent": 1, "scaled": 0, "overflow": 0,
@@ -294,7 +297,7 @@ def test_passing_page_keeps_metrics_on_reuse() -> None:
             with redirect_stdout(io.StringIO()) as output:
                 assert refine.run(args) == 0
             remeasured = json.loads(output.getvalue())
-            assert remeasured["ok"] == ["0001L"] and remeasured["reused"] == []
+            assert remeasured["passed"] == ["0001L"] and remeasured["reused"] == []
             assert remeasured["metrics"] == first["metrics"]
             repaired = json.loads(sidecar.read_text(encoding="utf-8"))
             assert repaired["before"] == repaired["after"] == metrics
@@ -325,7 +328,7 @@ def test_missing_bounds_fails_without_writing_or_reusing() -> None:
         }
         with (
             patch.object(refine, "open_and_measure") as measure,
-            patch.object(refine.rebuild, "load_dotenv") as load_dotenv,
+            patch.object(cli, "load_dotenv") as load_dotenv,
             patch.object(refine.rebuild, "_write_text") as write,
         ):
             for max_rounds in ("0", "2"):
@@ -333,7 +336,8 @@ def test_missing_bounds_fails_without_writing_or_reusing() -> None:
                 with redirect_stdout(io.StringIO()) as output:
                     exit_code = refine.run(args)
                 summary = json.loads(output.getvalue())
-                assert exit_code == 1 and summary["ok"] == summary["reused"] == []
+                assert_summary(summary, "refine", "fixture", 1)
+                assert exit_code == 1 and summary["passed"] == summary["reused"] == []
                 assert summary["failed"] == [
                     {"page": path.stem, "reason": "測るための属性がありません。rebuild.py --force で作り直してください"}
                     for path in paths
@@ -345,6 +349,50 @@ def test_missing_bounds_fails_without_writing_or_reusing() -> None:
         assert [path.read_bytes() for path in paths] == originals
         assert cached.read_bytes() == saved_bytes
         assert not paths[1].with_suffix(".refine.json").exists()
+
+
+def test_missing_api_key_preserves_files_and_warns_once() -> None:
+    passing = {"fit_scale": 1.0, "overflow": False, "blocks": [
+        {"orig": [0.1, 0.7], "rendered": [0.1, 0.7], "exclude_bottom": False},
+    ]}
+    needs_refine = {**passing, "fit_scale": 0.96}
+    css = refine.render_css({0: {"margin_top": 1}})
+    with tempfile.TemporaryDirectory() as tmp:
+        html_dir = Path(tmp) / "fixture" / "html"
+        html_dir.mkdir(parents=True)
+        paths = [html_dir / f"000{number}L.html" for number in (1, 2, 3)]
+        originals = [html.encode("utf-8") for html in (BASE, refine.insert_refine(BASE, css), BASE)]
+        for path, original in zip(paths, originals, strict=True):
+            path.write_bytes(original)
+        fresh, published, passed = [path.with_suffix(".refine.json") for path in paths]
+        saved = json.dumps({
+            "base_sha256": hashlib.sha256(originals[0]).hexdigest(),
+            "status": "failed", "css": css, "changes": {"0": {"margin_top": 1}},
+        }).encode("utf-8")
+        published.write_bytes(saved)
+        playwright_api = SimpleNamespace(Error=RuntimeError, sync_playwright=MagicMock())
+        with (
+            patch.dict(os.environ),
+            patch.dict(sys.modules, {"playwright.sync_api": playwright_api}),
+            patch.object(cli, "load_dotenv"),
+            patch.object(refine.anthropic, "Anthropic") as create_client,
+            patch.object(refine, "open_and_measure", side_effect=[needs_refine] * 3 + [passing]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            assert refine.main(["--books-dir", tmp, "--book", "fixture"]) == 0
+            create_client.assert_not_called()
+        summary = json.loads(output.getvalue())
+        assert_summary(summary, "refine", "fixture", 0)
+        assert summary["unrefined"] == ["0001L", "0002L"] and summary["failed"] == []
+        assert summary["passed"] == ["0003L"]
+        assert summary["warnings"] == [
+            "API キーがないため 2 ページの見た目を補正しませんでした（.env に ANTHROPIC_API_KEY を書くと補正します）",
+        ]
+        assert [path.read_bytes() for path in paths] == originals
+        assert not fresh.exists()
+        assert published.read_bytes() == saved
+        assert json.loads(passed.read_text(encoding="utf-8"))["status"] == "ok"
 
 
 def test_failure_before_acceptance_preserves_published_files() -> None:
@@ -369,11 +417,11 @@ def test_failure_before_acceptance_preserves_published_files() -> None:
             patch.object(refine, "open_and_measure", return_value=measured),
             patch.object(refine.rebuild, "_write_text", wraps=refine.rebuild._write_text) as write,
         ):
-            def missing_key():
-                raise ValueError("API キーがありません")
+            def unavailable_client():
+                raise RuntimeError("Haiku への接続に失敗しました")
 
-            status, result = refine.refine_page(path, book, args, object, missing_key, [])
-            assert status == "failed" and result["reason"] == "API キーがありません"
+            status, result = refine.refine_page(path, book, args, object, unavailable_client, [])
+            assert status == "failed" and result["reason"] == "Haiku への接続に失敗しました"
             assert result["before"] == result["after"] == refine.measure_metrics(measured)
             assert result["rounds"] == []
             write.assert_not_called()
@@ -630,6 +678,7 @@ if __name__ == "__main__":
     test_read_saved_requires_reusable_status_and_metrics()
     test_passing_page_keeps_metrics_on_reuse()
     test_missing_bounds_fails_without_writing_or_reusing()
+    test_missing_api_key_preserves_files_and_warns_once()
     test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()
     test_retry_scores_horizontal_changes_against_published_css()
