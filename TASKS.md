@@ -228,6 +228,22 @@ HTML の作り方は決定済みです（8-1）。文字と図を組み直し、
 - Claude Haiku に `SKILL.md` と `reference.md` だけを読ませ、5 つの場面（会話の始め、ぶれのある撮影、Chromium がなく refine で停止、API キーなしで成功、カメラを開けない）で次の行動を答えさせた。5 つとも手順どおりに答えた。推測が要った点（ダウンロードの前の了承、`warning_counts` の扱い、撮影が途中で失敗したときの撮れた分、ページ ID と撮影番号の読み替え、`--pages` なしの `--force` の費用、終了の待ち方、失敗時の費用、再試行の数え方）を直した。
 - 停止後に特定のページを撮り直す機能（7-2）と確認画面（5-6）はまだないので、`SKILL.md` ではそう伝えるようにした。
 
+### Phase 5-9 の結果（2026-12-06、Haiku の呼び出し経路）
+
+`skills/book-scan/scripts/llm.py` を作った。`call_json` に、プロンプト、画像（JPEG か PNG のバイト列）、JSON スキーマ、用途（`rebuild`、`refine`、`pagenum` など）を渡すと、スキーマに合った JSON と、経路、モデル、使用量、費用、`stop_reason` を返す。失敗は 3 種類の例外で返す: `LlmUnavailable`（経路がない、未ログイン、キーが無効）、`LlmRefused`（拒否。`LlmError` の下位クラス）、`LlmError`（通信、上限、形式の失敗）。`rebuild.py` と `refine.py` はこれを経由し、API の経路の振る舞い（effort、画像の縮小、拒否・失敗時は画像のページ、`--reuse`、使用量の記録）は変えていない。
+
+- 経路の選び方: `--llm`、環境変数 `BOOK_SCAN_LLM`（`.env` にも書ける）、`auto` の順。`auto` は `ANTHROPIC_API_KEY` があれば API、なければ `claude`、なければ `codex`。選んだ経路が未ログインなどで使えなければ次を試し、同じプロセスでは結果を覚える。拒否やレート制限では経路を替えない（そのページの失敗）。どれも使えなければ、今までの「API キーなし」と同じく、画像のページにし、見た目の補正はしない（8-31）。
+- 使用量: `books/<id>/usage.jsonl` に `backend`、`cost_usd`（API で払った額。サブスクリプションは 0）、`estimated_cost_usd`（CLI が返す定価での見積もり）を足した。要約の `cost_usd` も API で払った額になり、`llm_backend` を足した。
+- `claude -p` の呼び方（Claude Code 2.1.337 で確かめた）: `--input-format stream-json --output-format stream-json --verbose` で、画像を base64 の content ブロックとして標準入力に 1 行で渡す。`--input-format stream-json` は `--output-format stream-json` と組みでないと動かない。`--json-schema` の結果は結果の行の `structured_output` に入る。`--json-schema` はファイルのパスを受け付けず、JSON の文字列が要る。`--tools ""` で道具を構造化出力用の 1 つだけにし、`--setting-sources=`、`--disable-slash-commands`、`--strict-mcp-config` で利用者の hook、スキル、MCP を読まない（`--setting-sources` を付けないと、利用者の SessionStart の hook が動いた）。system は `--system-prompt-file` で渡す。結果の行の `stop_reason` は構造化出力の道具のため `tool_use` になるので、`llm.py` は成功を `end_turn` として記録する。
+- `--bare` は使わない。bare では OAuth（サブスクリプションのログイン）を読まず、`ANTHROPIC_API_KEY` が要る（出典: https://code.claude.com/docs/en/headless 、`claude --help`）。`-p` では `ANTHROPIC_API_KEY` があれば、ログインしていても必ずキーが使われる（出典: https://code.claude.com/docs/en/env-vars の `ANTHROPIC_API_KEY`）。そのため `claude-cli` では子プロセスに `ANTHROPIC_API_KEY` と `ANTHROPIC_AUTH_TOKEN` を渡さない。init の行の `apiKeySource` が `none` ならサブスクリプションで動いたとみなし、`cost_usd` を 0 にする。
+- Claude Code の中から `claude -p` を呼んでも動いた（`CLAUDECODE=1` などが残ったまま）。`CLAUDECODE` は Claude Code が起動した子プロセスに付く変数（出典: https://code.claude.com/docs/en/env-vars ）。入れ子を止める仕組みは文書に記載がなかった。
+- 実測（ダミー画像 1 枚。文字「HELLO 42」「page 7」を描いた 600×300 の PNG）: `claude -p --model haiku` は `{"text":"HELLO 42","page_number":7}` を返し、入力 2,165 トークン（キャッシュを含む）、出力 79 トークン、1.8 秒。`total_cost_usd` は 0.00047 ドル（`modelUsage` の `costBasis` は `list`）。結果の前に `rate_limit_event`（7 日の枠の使用率と、超過分を使えるか）が出る。`codex exec` も同じ JSON を返し、入力 13,209 トークン、出力 23 トークン、3.8 秒。
+- Claude Code が出す費用は、トークン数と定価から手元で計算した見積もり。Pro、Max などのサブスクリプションでは利用分がプランに含まれ、請求には関係しない（出典: https://code.claude.com/docs/en/costs 、https://code.claude.com/docs/en/headless ）。
+- `codex exec` の呼び方（codex-cli 0.174.0 の `codex exec --help` と実行で確かめた）: 画像は `-i` でファイルを渡す。`--output-schema <FILE>` でスキーマを渡し、最後の応答を `-o` のファイルで受け取る。`--json` の `turn.completed` に `usage`（`input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_output_tokens`）が入る。モデル名は出ないので、`BOOK_SCAN_CODEX_MODEL` で指定しなければ `codex-default` と記録する。`-s read-only`、`--ephemeral`、`--ignore-user-config`、`--ignore-rules`、`-c approval_policy="never"`、`-c features.shell_tool=false`、`-c web_search="disabled"` で、空の一時フォルダの中で動かす。シェルを外すと、入力が 16,961 から 13,209 トークンに減った。子プロセスには `OPENAI_API_KEY`、`CODEX_API_KEY`、`ANTHROPIC_API_KEY` を渡さない。
+- CLI の標準エラーと生の出力は、未ログインや上限の判定にだけ使い、要約、例外、ログに入れない。
+- 未確認: Codex の公式文書（developers.openai.com）は、この環境の通信の設定で開けなかったので、Codex の呼び方は `--help` と実行結果だけで確かめた。未ログインのときの `claude` と `codex` の出力（判定は「login」「401」などの語で行う）、Windows で npm の `claude.cmd` を経由したとき `--json-schema` の JSON 文字列が崩れないか、`claude -p` と `codex exec` の呼び出しがサブスクリプションの利用枠をどれだけ使うか、自動化した呼び出しが各サブスクリプションの規約で認められる範囲は、文書から確かめられていない。Codex のモデルは Haiku と違うので、認識の結果がどれだけ変わるかも測っていない。レビューで出た次の点も確かめていない: Codex のシステムの設定や管理者の設定にある MCP サーバーと hook は `--ignore-user-config` では外れない可能性がある。管理者の MCP の設定（managed-mcp.json）がある端末では、`claude` が `--strict-mcp-config` で起動時に止まる可能性がある（そのときは `LlmError` になり、`auto` でも次の経路に進まない）。Windows で `.cmd` を経由すると、一時フォルダのパスの `&` などが `cmd.exe` に解釈される可能性がある。API キーが無効なときは、`--llm api` を指定していても以降のページで呼ばず、`refine` は失敗ではなく補正なし（`unrefined`）にする（旧実装は `refine` が失敗して止まった）。
+- テスト: `test_llm.py` を足した（偽の `claude`/`codex` の実行ファイルと偽の API クライアントで、経路の選び方、成功、拒否、未ログイン、時間切れ、スキーマ不一致、使用量の記録、キーが漏れないことを確かめる）。既存のテストを含め 13 本すべて通る。
+
 ### 未確認（後の Phase で確かめる）
 
 - 取得したフレームがどれだけ遅れているか。古いフレームがたまっている兆候はある（上の Phase 1-6 の実測結果）。何フレーム分たまるかは Phase 3 の録画で測る。 Phase 3 では読み続ける作りにしたので、手が止まってから撮るまでの時間（0.73〜0.77 秒）には影響が見えなかったが、遅れそのものは測っていない。
@@ -356,11 +372,11 @@ skills/book-scan/
 設計上の注意:
 
 - 本文の文字は OCR の結果を正とする。Haiku が本文の文字を書き換えた場合は差分として記録し、確認が必要なページに入れる。
-- 呼び出しは Anthropic の Python SDK で行う。モデル ID は `claude-haiku-5-5`（調査日時点）。思考が既定で有効なので、応答は先頭ではなくブロックの種類で読む。`effort` は明示して、精度と費用を見て決める。
+- API の経路では、呼び出しは Anthropic の Python SDK で行う。モデル ID は `claude-haiku-5-5`（調査日時点）。思考が既定で有効なので、応答は先頭ではなくブロックの種類で読む。`effort` は明示して、精度と費用を見て決める。
 - 料金は入力 100 万トークンあたり 0.10 ドル、出力 0.50 ドル（プロンプトが 10 万トークン以下の場合、調査日時点）。画像も入力トークンとして課金される。1 ページあたりの費用と時間は Phase 2 から測り、1 冊あたりは Phase 7 で実測する。
 - 画像の大きさと枚数の上限は、実装前に公式ドキュメントで確認する。Haiku に渡す画像は必要な大きさに縮小し、細部の判定（ぶれ、ピント）はローカルの画像処理で行う。
 - 拒否（`stop_reason` が `refusal`）や通信の失敗のときは、そのページを画像のページ（補正済みの画像に OCR の文字を透明な文字として重ねたもの）にして先へ進む。
-- API キーは `.env` の `ANTHROPIC_API_KEY` から読む（7 章）。
+- 呼び出しの経路は API（`.env` の `ANTHROPIC_API_KEY`、7 章）、Claude Code の CLI、Codex の CLI から選ぶ（8-27、8-31、3 章「Phase 5-9 の結果」）。
 - ページ画像は Anthropic に送られる。送ってよいことは利用者が決めた（8-11）。送信データの保持の扱いは、規約の現行版で確認する。
 
 ### 4.7 画面（撮影画面と確認画面）
@@ -464,7 +480,7 @@ Agent Skill にする場合、エージェントが `uv run` でそのまま呼�
 - [ ] 5-6 確認画面（4.7）: 元ページと再現結果を並べる。確認が必要なページを先に出し、撮り直しを指示できる。 → 2026-12-03: 画面のデザインを決めた（`docs/ui-design.md`、8-21）。 → 2026-12-06: 撮影画面と 1 つの画面にまとめることにした（8-29）。先にモックを作り直し、利用者が選んでから実装する。
 - [ ] 5-7 実機: コード、数式、表の多いページで確かめる。1 ページあたりの時間と費用を測る。
 - [ ] 5-8 数字で比べる必要が出た時点で（OCR の前処理・後処理やエンジンを入れ替えるときなど）、正解テキスト（3 章「正解テキストの作り方」）を用意し、文字誤り率（CER）を測る仕組みを作る。
-- [ ] 5-9 Haiku の呼び出しを、API キーのほかに Claude Code の CLI（`claude -p`）と Codex の CLI（`codex exec`）のサブスクリプション経由でも行えるようにする（8-27）。経路の選び方、既定、使用量の記録、失敗したときの扱いを決める。
+- [x] 5-9 Haiku の呼び出しを、API キーのほかに Claude Code の CLI（`claude -p`）と Codex の CLI（`codex exec`）のサブスクリプション経由でも行えるようにする（8-27）。経路の選び方、既定、使用量の記録、失敗したときの扱いを決める。 → 2026-12-06: 共通の呼び出し `llm.py` を作り、`rebuild.py` と `refine.py` を経由させた。経路は `--llm` か `BOOK_SCAN_LLM`（`auto`、`api`、`claude-cli`、`codex-cli`）。`auto` は API キー → `claude` → `codex` の順（推奨案、8-31）。この環境の `claude -p --model haiku` と `codex exec` で、ダミー画像から構造化出力が返ることを確かめた（3 章「Phase 5-9 の結果」）。Windows の実機での確認は 6-3 で行う。
 - 完了条件: R5 と R7 の受け入れ条件を満たす。
 
 ### Phase 6: スキル化（R8）
@@ -550,6 +566,7 @@ Agent Skill にする場合、エージェントが `uv run` でそのまま呼�
 | 8-28 | ページの抜けの検出 | 決定（2026-12-06）: OCR をいつ行っても 1 冊としてそろうように、撮影中にもページの抜けを見つける。撮るたびにページの上下の端からページ番号を裏で読み、ページの台帳（撮影番号とページ番号の対応）を作り、抜けを画面に出す。処理のあとにも、OCR と Haiku の結果で台帳を確かめ直す。番号のないページ（章の扉など）は前後の番号から推定する（7-5） |
 | 8-29 | 画面の構成 | 決定（2026-12-06）: 撮影画面と確認画面を 1 つのサーバーにまとめ、「撮影」「ページ一覧（抜けの表示）」「確認」を切り替える。カメラを開いたまま、確認画面から撮り直しと抜けたページの撮り足しに移る。デザインは見直すので、実装の前にモックを作り直して利用者が選ぶ（5-6）。8-21 の撮影画面と確認画面の見た目の決定は、このモックで置き換える |
 | 8-30 | 並列の作業の進め方 | 決定（2026-12-06）: 実機の確認は後でまとめて行い、実機なしで作れるものから実装する。独立した作業は別々のセッションで並列に進め、機能ごとに main 向けの PR を作る。マージは利用者が行う |
+| 8-31 | Haiku の呼び出し経路の選び方と既定 | 決定（2026-12-06、推奨案。PR で利用者に確認する）: `--llm` か `.env` の `BOOK_SCAN_LLM` で選ぶ。既定は `auto` で、`ANTHROPIC_API_KEY` があれば API、なければ Claude Code（`claude -p`）、なければ Codex（`codex exec`）。キーを書いた利用者は API を使う意図とみなし、今までの動きを変えない。サブスクリプションだけで動かすときは `.env` のキーを消すか `BOOK_SCAN_LLM=claude-cli` を書く。どの経路も使えなければ画像のページにする（8-10） |
 
 ## 9. 参考
 

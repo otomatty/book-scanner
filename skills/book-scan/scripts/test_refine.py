@@ -10,10 +10,10 @@ import hashlib
 import io
 import json
 import math
-import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import llm  # noqa: E402
 import refine  # noqa: E402
 from test_cli import assert_summary
 
@@ -351,7 +352,7 @@ def test_missing_bounds_fails_without_writing_or_reusing() -> None:
         assert not paths[1].with_suffix(".refine.json").exists()
 
 
-def test_missing_api_key_preserves_files_and_warns_once() -> None:
+def test_unavailable_cli_preserves_files_and_warns_once() -> None:
     passing = {"fit_scale": 1.0, "overflow": False, "blocks": [
         {"orig": [0.1, 0.7], "rendered": [0.1, 0.7], "exclude_bottom": False},
     ]}
@@ -370,24 +371,31 @@ def test_missing_api_key_preserves_files_and_warns_once() -> None:
             "status": "failed", "css": css, "changes": {"0": {"margin_top": 1}},
         }).encode("utf-8")
         published.write_bytes(saved)
+        pages_dir = html_dir.parent / "pages"
+        pages_dir.mkdir()
+        (pages_dir / "0001L.png").write_bytes(b"png")
         playwright_api = SimpleNamespace(Error=RuntimeError, sync_playwright=MagicMock())
+        client_page = playwright_api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value.new_page
+        client_page.return_value.locator.return_value.screenshot.return_value = b"png"
         with (
-            patch.dict(os.environ),
+            patch.object(refine.cv2, "imdecode", return_value=object()),
+            patch.object(refine.rebuild, "prepare_image", return_value=(b"\xff\xd8\xffimage", 1, 1, 1)),
             patch.dict(sys.modules, {"playwright.sync_api": playwright_api}),
             patch.object(cli, "load_dotenv"),
-            patch.object(refine.anthropic, "Anthropic") as create_client,
+            patch.object(llm, "call_json", side_effect=llm.LlmUnavailable(llm.CLAUDE_LOGIN)) as request,
             patch.object(refine, "open_and_measure", side_effect=[needs_refine] * 3 + [passing]),
             redirect_stdout(io.StringIO()) as output,
         ):
-            os.environ.pop("ANTHROPIC_API_KEY", None)
-            assert refine.main(["--books-dir", tmp, "--book", "fixture"]) == 0
-            create_client.assert_not_called()
+            assert refine.main(["--books-dir", tmp, "--book", "fixture", "--llm", "claude-cli"]) == 0
+            request.assert_called_once()
         summary = json.loads(output.getvalue())
         assert_summary(summary, "refine", "fixture", 0)
         assert summary["unrefined"] == ["0001L", "0002L"] and summary["failed"] == []
         assert summary["passed"] == ["0003L"]
         assert summary["warnings"] == [
-            "API キーがないため 2 ページの見た目を補正しませんでした（.env に ANTHROPIC_API_KEY を書くと補正します）",
+            "Haiku を呼べないため 2 ページの見た目を補正しませんでした"
+            "（.env に ANTHROPIC_API_KEY を書くか、claude か codex にログインすると補正します）",
+            llm.CLAUDE_LOGIN,
         ]
         assert [path.read_bytes() for path in paths] == originals
         assert not fresh.exists()
@@ -399,7 +407,7 @@ def test_failure_before_acceptance_preserves_published_files() -> None:
     measured = {"fit_scale": 0.96, "overflow": False, "blocks": [
         {"orig": [0.1, 0.7], "rendered": [0.1, 0.6], "exclude_bottom": False},
     ]}
-    args = refine.parse_args(["--book", "fixture", "--force"])
+    args = refine.parse_args(["--book", "fixture", "--force", "--llm", "api"])
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
         path = book / "0001L.html"
@@ -430,7 +438,7 @@ def test_failure_before_acceptance_preserves_published_files() -> None:
 
 
 def test_round_failure_preserves_accepted_css() -> None:
-    args = refine.parse_args(["--book", "fixture", "--force"])
+    args = refine.parse_args(["--book", "fixture", "--force", "--llm", "api"])
     page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
     initial = {"fit_scale": 1, "overflow": False, "blocks": [
         {"index": 0, "orig": [0.1, 0.8], "rendered": [0.1, 0.6], "exclude_bottom": False},
@@ -454,12 +462,12 @@ def test_round_failure_preserves_accepted_css() -> None:
             patch.object(refine, "open_and_measure", side_effect=[initial, improved]),
             patch.object(refine.cv2, "imdecode", return_value=object()),
             patch.object(refine.rebuild, "prepare_image", side_effect=[
-                (b"original", 1, 1, 1), (b"round1", 1, 1, 1), (b"round2", 1, 1, 1),
+                (b"\xff\xd8\xfforiginal", 1, 1, 1), (b"\xff\xd8\xffround1", 1, 1, 1), (b"\xff\xd8\xffround2", 1, 1, 1),
             ]),
         ):
             client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: replies.pop(0)))
             status, result = refine.refine_page(
-                path, book, args, lambda: page, lambda: client, [], run_id="20261203-101500",
+                path, book, args, lambda: page, lambda: partial(llm.call_json, api_client=client), [], run_id="20261203-101500",
             )
         assert status == "failed" and result["reason"] == "max_tokens"
         assert result["before"] == refine.measure_metrics(initial)
@@ -474,13 +482,13 @@ def test_round_failure_preserves_accepted_css() -> None:
         assert second["image"] == "refine/0001L-20261203-101500-r2.jpg"
         assert first["accepted"] and first["score_after"] < first["score_before"]
         assert not second["accepted"] and second["score_after"] is None
-        assert (book / second["image"]).read_bytes() == b"round2"
+        assert (book / second["image"]).read_bytes() == b"\xff\xd8\xffround2"
         usage = [json.loads(line) for line in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()]
         assert [entry["stage"] for entry in usage] == ["refine", "refine"]
         assert [entry["input_tokens"] for entry in usage] == [100, 120]
         assert usage[1]["stop_reason"] == "max_tokens"
 
-        retry_args = refine.parse_args(["--book", "fixture"])
+        retry_args = refine.parse_args(["--book", "fixture", "--llm", "api"])
         reply = SimpleNamespace(
             content=[{"type": "text", "text": '{"done": true, "blocks": []}'}],
             usage={"input_tokens": 80, "output_tokens": 10}, stop_reason="end_turn",
@@ -489,12 +497,12 @@ def test_round_failure_preserves_accepted_css() -> None:
             patch.object(refine, "open_and_measure", side_effect=[initial, improved]) as measure,
             patch.object(refine.cv2, "imdecode", return_value=object()),
             patch.object(refine.rebuild, "prepare_image", side_effect=[
-                (b"original", 1, 1, 1), (b"retry", 1, 1, 1),
+                (b"\xff\xd8\xfforiginal", 1, 1, 1), (b"\xff\xd8\xffretry", 1, 1, 1),
             ]),
             patch.object(client.messages, "create", return_value=reply) as request,
         ):
             status, retried = refine.refine_page(
-                path, book, retry_args, lambda: page, lambda: client, [], run_id="20261203-101501",
+                path, book, retry_args, lambda: page, lambda: partial(llm.call_json, api_client=client), [], run_id="20261203-101501",
             )
             request.assert_called_once()
             assert [call.args[2] for call in measure.call_args_list] == [
@@ -504,8 +512,8 @@ def test_round_failure_preserves_accepted_css() -> None:
             assert json.loads(content[-1]["text"])["bottom_delta"] == refine.measure_metrics(improved)["bottom_delta"]
         assert status == "improved" and len(retried["rounds"]) == 1
         assert retried["css"] == accepted_css and retried["changes"] == {"0": {"margin_top": 1}}
-        assert (book / first["image"]).read_bytes() == b"round1"
-        assert (book / retried["rounds"][0]["image"]).read_bytes() == b"retry"
+        assert (book / first["image"]).read_bytes() == b"\xff\xd8\xffround1"
+        assert (book / retried["rounds"][0]["image"]).read_bytes() == b"\xff\xd8\xffretry"
 
 
 def test_retry_scores_horizontal_changes_against_published_css() -> None:
@@ -523,7 +531,7 @@ def test_retry_scores_horizontal_changes_against_published_css() -> None:
         (0.3, False, [], "20261203-102000"),
         (0.1, True, ["--force"], "20261203-102001"),
     ):
-        args = refine.parse_args(["--book", "fixture", "--max-rounds", "1", *flags])
+        args = refine.parse_args(["--book", "fixture", "--max-rounds", "1", "--llm", "api", *flags])
         trial = {**original, "blocks": [{**original_block, "rendered_x": trial_x}]}
         with tempfile.TemporaryDirectory() as tmp:
             book = Path(tmp)
@@ -551,10 +559,10 @@ def test_retry_scores_horizontal_changes_against_published_css() -> None:
             with (
                 patch.object(refine, "open_and_measure", side_effect=[original, published, trial]) as measure,
                 patch.object(refine.cv2, "imdecode", return_value=object()),
-                patch.object(refine.rebuild, "prepare_image", return_value=(b"jpeg", 1, 1, 1)),
+                patch.object(refine.rebuild, "prepare_image", return_value=(b"\xff\xd8\xffjpeg", 1, 1, 1)),
             ):
                 status, result = refine.refine_page(
-                    path, book, args, lambda: page, lambda: client, [], run_id=run_id,
+                    path, book, args, lambda: page, lambda: partial(llm.call_json, api_client=client), [], run_id=run_id,
                 )
             candidate = {"font_size": 1.2, "margin_left": 2}
             assert [call.args[2] for call in measure.call_args_list] == [
@@ -586,7 +594,7 @@ def test_retry_uses_published_css_without_complete_changes() -> None:
     published_css = refine.render_css({0: {"font_size": 1.2, "margin_top": 1}})
     published_html = refine.insert_refine(BASE, published_css)
     combined_css = published_css + "\n" + refine.render_css({0: {"margin_top": 2}})
-    args = refine.parse_args(["--book", "fixture", "--max-rounds", "1"])
+    args = refine.parse_args(["--book", "fixture", "--max-rounds", "1", "--llm", "api"])
 
     for done, saved_changes in (
         (True, {}),
@@ -618,10 +626,10 @@ def test_retry_uses_published_css_without_complete_changes() -> None:
             with (
                 patch.object(refine, "open_and_measure", side_effect=[original, published, trial]) as measure,
                 patch.object(refine.cv2, "imdecode", return_value=object()),
-                patch.object(refine.rebuild, "prepare_image", return_value=(b"jpeg", 1, 1, 1)),
+                patch.object(refine.rebuild, "prepare_image", return_value=(b"\xff\xd8\xffjpeg", 1, 1, 1)),
             ):
                 status, result = refine.refine_page(
-                    path, book, args, lambda: page, lambda: client, [], run_id="20261203-103000",
+                    path, book, args, lambda: page, lambda: partial(llm.call_json, api_client=client), [], run_id="20261203-103000",
                 )
             content = create.call_args.kwargs["messages"][0]["content"]
             sent = json.loads(content[-1]["text"])
@@ -678,7 +686,7 @@ if __name__ == "__main__":
     test_read_saved_requires_reusable_status_and_metrics()
     test_passing_page_keeps_metrics_on_reuse()
     test_missing_bounds_fails_without_writing_or_reusing()
-    test_missing_api_key_preserves_files_and_warns_once()
+    test_unavailable_cli_preserves_files_and_warns_once()
     test_failure_before_acceptance_preserves_published_files()
     test_round_failure_preserves_accepted_css()
     test_retry_scores_horizontal_changes_against_published_css()
