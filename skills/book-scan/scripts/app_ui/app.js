@@ -152,10 +152,12 @@ const stepNames = {
 
 function processingNote(processing) {
   if (!processing) return "";
-  if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
   if (processing.running) {
-    return `<p class="processing-note">いま: ${escape(stepNames[processing.step] ?? processing.step ?? "準備")}</p>`;
+    const previous = processing.last_error
+      ? ` <small title="${escape(processing.last_error)}">（前回: 止まりました）</small>` : "";
+    return `<p class="processing-note">いま: ${escape(stepNames[processing.step] ?? processing.step ?? "準備")}${previous}</p>`;
   }
+  if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
   return "";
 }
 
@@ -174,14 +176,15 @@ function shelfCard(item) {
   const unclosed = item.unclosed;
   return `<article class="shelf-item">
     <div class="book-title"><span class="book-spine" aria-hidden="true">${escape(item.title.slice(0, 1))}</span>
-      <div><h2>${escape(item.title)}</h2><p>栞 ${pageLabel(bookmark?.label)}
+      <div><h2>${escape(item.title)}${item.finalize_pending ? ' <small class="running">仕上げ待ち</small>' : ""}</h2><p>栞 ${pageLabel(bookmark?.label)}
         ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>
     <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${label === "確認が必要" && value >= 1
       ? `<a href="${escape(hash("review", item.id))}" class="button plain count-button" aria-label="確認が必要 ${value} ページを確認する">${value}</a>`
       : value}${label === "処理の残り" && item.processing?.running
-      ? ' <small class="running">処理中</small>' : ""}</dd></div>`).join("")}</dl>
+      ? ' <small class="running">処理中</small>' : ""}${label === "処理の残り" && item.pending_shots
+      ? ` <small>中断 ${item.pending_shots} 枚</small>` : ""}</dd></div>`).join("")}</dl>
     ${unclosed ? link(hash("close", item.id, unclosed.session),
       `前回（${dateLabel(unclosed.ended_at || unclosed.started_at)}）の読み終えをまだ見ていません`, "button plain unclosed") : ""}
     <div class="actions">${readButton(item)}${link(hash("book", item.id), "1 冊の全体", "button plain")}</div>

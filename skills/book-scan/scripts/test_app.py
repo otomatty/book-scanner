@@ -6,12 +6,15 @@ import itertools
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+import numpy as np
 import pytest
 
 import app
@@ -19,6 +22,7 @@ import capture
 import detect
 import ledger
 import pagenum
+import scan
 from test_scan import FakeConfig, FakeDecision, FakeDetector, downscale, frame, wait_for_shots
 
 TODAY = "2026-12-06T08:00:00+00:00"
@@ -49,6 +53,9 @@ def issues(path):
         {"page": "0007", "items": [{"kind": "blur"}]},
         {"page": "0008", "items": [], "info": [{"kind": "example"}]},
     ]})
+
+
+REAL_BUILD_COMMAND = app.build_command
 
 
 @pytest.fixture(autouse=True)
@@ -601,6 +608,11 @@ for step in steps:
     if mode == "fail" and step == "ocr":
         print(json.dumps({"ok": False, "stopped_at": "rebuild", "error": "rebuild で止まりました: 失敗しました"}))
         sys.exit(1)
+    if mode == "fail_late" and step == "refine":
+        print(json.dumps({"ok": False, "stopped_at": "ledger", "error": "ledger で止まりました: 失敗しました"}))
+        sys.exit(1)
+    if mode == "sleep_late" and step == "refine":
+        time.sleep(60)
     if step == os.environ.get("FAKE_PAUSE"):
         time.sleep(0.3)
 print(json.dumps({"ok": True, "stopped_at": None}))
@@ -624,11 +636,37 @@ def fake_process(tmp_path, monkeypatch):
     return SimpleNamespace(command=command, calls=calls, gate=tmp_path / "gate")
 
 
+NOTHING_LEFT = {"shots": 0, "finalize": False}
+
+
 def wait_until(condition, timeout=10):
     deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, "待ち時間を超えました"
         time.sleep(0.01)
+
+
+def wait_idle(processor, done=None, failed=None, timeout=10):
+    """期待する最終状態（running が False、待ち行列が空、回数）まで待つ。"""
+    def settled():
+        status = processor.status()
+        return (not status["running"] and not status["queued"] and not processor.full
+                and (done is None or status["done_batches"] == done)
+                and (failed is None or status["failed_batches"] == failed))
+    wait_until(settled, timeout)
+
+
+def wait_pending(path, shots=None, finalize=None, gone=False, timeout=10):
+    """保留ファイルが期待する中身（または消えた状態）になるまで待つ。"""
+    def settled():
+        file = path / "logs" / "app_pending.json"
+        if gone:
+            return not file.exists()
+        if not file.exists():
+            return False
+        data = read_pending_file(path)
+        return (shots is None or data["shots"] == shots) and (finalize is None or data["finalize"] is finalize)
+    wait_until(settled, timeout)
 
 
 def make_processor(tmp_path, fake, warnings=None):
@@ -646,7 +684,7 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     processor.enqueue(["0003", "0002", "0003"])
     assert processor.status()["queued"] == ["0003", "0002"]
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     first, second = fake_process.calls()
     assert first[:4] == ["--book", "one", "--books-dir", str(tmp_path)]
     assert first[4:] == ["--pages", "0001,0002", "--no-export"]
@@ -654,7 +692,7 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     status = processor.status()
     assert status == {"running": False, "step": None, "batch": [], "queued": [], "done_batches": 2,
                       "failed_batches": 0, "last_error": None}
-    assert warnings == [] and processor.close(5) == 0
+    assert warnings == [] and processor.close(5) == NOTHING_LEFT
 
 
 def test_processor_reads_steps(tmp_path, fake_process, monkeypatch):
@@ -665,14 +703,14 @@ def test_processor_reads_steps(tmp_path, fake_process, monkeypatch):
     wait_until(lambda: processor.status()["done_batches"] == 1 or seen.append(processor.status()["step"]))
     # ocr の行のあとは、いまの工程が rebuild になる。
     assert "rebuild" in seen and "correct" in seen and "export" not in seen
-    assert processor.close(5) == 0
+    assert processor.close(5) == NOTHING_LEFT
 
 
 def test_processor_failure_is_not_repeated(tmp_path, fake_process, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "fail")
     processor, warnings = make_processor(tmp_path, fake_process)
     processor.enqueue(["0001", "0002"])
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     time.sleep(0.2)
     status = processor.status()
     assert status["last_error"] == "rebuild で止まりました: 失敗しました" and status["queued"] == []
@@ -687,7 +725,7 @@ def test_processor_failure_without_summary(tmp_path, monkeypatch):
     warnings = []
     processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
     processor.enqueue(["0001"])
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     assert "終了コード 3" in processor.status()["last_error"] and len(warnings) == 1
     processor.close(5)
 
@@ -700,7 +738,7 @@ def test_processor_finalize_once(tmp_path, fake_process, monkeypatch):
     processor.finalize()
     processor.finalize()
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     time.sleep(0.2)
     first, full = fake_process.calls()
     assert "--pages" in first and full == ["--book", "one", "--books-dir", str(tmp_path)]
@@ -715,12 +753,180 @@ def test_processor_close_terminates(tmp_path, fake_process, monkeypatch):
     wait_until(lambda: processor.status()["step"] == "ocr")
     processor.enqueue(["0003"])
     started = time.monotonic()
-    assert processor.close(0.3) == 3
+    assert processor.close(0.3) == {"shots": 3, "finalize": False}
     assert time.monotonic() - started < 8
     assert not processor.status()["running"] and processor.proc is None
     assert warnings == [] and processor.status()["failed_batches"] == 0
     processor.enqueue(["0004"])
     assert processor.status()["queued"] == ["0003"] or processor.status()["queued"] == []
+
+
+GRANDCHILD = r"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+with open(sys.argv[1], "w") as f:
+    f.write(str(child.pid))
+time.sleep(60)
+"""
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+            return any(line.startswith("State:") and "Z" in line.split()[1] for line in status)
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のプロセスグループ")
+def test_processor_close_kills_grandchildren(tmp_path):
+    script = tmp_path / "grand.py"
+    script.write_text(GRANDCHILD, encoding="utf-8")
+    pid_file = tmp_path / "pid"
+    command = lambda book, books_dir, pages=None: [sys.executable, str(script), str(pid_file)]
+    processor = app.Processor("one", tmp_path, command=command)
+    processor.enqueue(["0001"])
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    pid = int(pid_file.read_text())
+    assert not _gone(pid)
+    try:
+        assert processor.close(0.3) == {"shots": 1, "finalize": False}
+        wait_until(lambda: _gone(pid), 5)
+    finally:
+        with suppress_all():
+            os.kill(pid, signal.SIGKILL)
+
+
+STUBBORN = r"""
+import signal, subprocess, sys, time
+code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+child.stdout.readline()
+with open(sys.argv[1], "w") as f:
+    f.write(str(child.pid))
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のプロセスグループ")
+def test_processor_close_kills_sigterm_ignoring_grandchild(tmp_path, monkeypatch):
+    script = tmp_path / "stubborn.py"
+    script.write_text(STUBBORN, encoding="utf-8")
+    pid_file = tmp_path / "pid"
+    command = lambda book, books_dir, pages=None: [sys.executable, str(script), str(pid_file)]
+    monkeypatch.setattr(app.time, "sleep", time.sleep)
+    processor = app.Processor("one", tmp_path, command=command)
+    processor.enqueue(["0001"])
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    pid = int(pid_file.read_text())
+    try:
+        assert not _gone(pid)
+        processor.close(0.3)
+        wait_until(lambda: _gone(pid), 10)
+    finally:
+        with suppress_all():
+            os.kill(pid, signal.SIGKILL)
+
+
+class suppress_all:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return True
+
+
+class FakeProc:
+    pid = 4321
+
+    def __init__(self):
+        self.calls = []
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_stop_tree_windows_uses_taskkill(monkeypatch, force):
+    monkeypatch.setattr(os, "name", "nt")
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append((cmd, kw)) or SimpleNamespace(returncode=0))
+    proc = FakeProc()
+    app._stop_tree(proc, force=force)
+    expected = ["taskkill", "/PID", "4321", "/T"] + (["/F"] if force else [])
+    assert seen[0][0] == expected and seen[0][1]["capture_output"] and seen[0][1]["timeout"] == 10
+    assert seen[0][1]["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert proc.calls == []
+
+
+@pytest.mark.parametrize("failure", ["code", "missing", "timeout"])
+@pytest.mark.parametrize("force", [False, True])
+def test_stop_tree_windows_falls_back(monkeypatch, force, failure):
+    monkeypatch.setattr(os, "name", "nt")
+
+    def run(cmd, **kw):
+        if failure == "missing":
+            raise FileNotFoundError
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return SimpleNamespace(returncode=128)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    proc = FakeProc()
+    app._stop_tree(proc, force=force)
+    assert proc.calls == ["kill" if force else "terminate"]
+
+
+def test_run_windows_creationflags(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    seen = {}
+
+    def popen(*args, **kwargs):
+        seen.update(kwargs)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    processor = app.Processor("one", tmp_path, command=lambda *a: ["x"], warn=lambda m: None)
+    processor.update_pending = lambda **kwargs: None
+    processor._run(["0001"])
+    flags = seen["creationflags"]
+    for name, default in [("BELOW_NORMAL_PRIORITY_CLASS", 0x4000), ("CREATE_NO_WINDOW", 0x08000000),
+                          ("CREATE_NEW_PROCESS_GROUP", 0x200)]:
+        assert flags & getattr(subprocess, name, default)
+    assert "start_new_session" not in seen
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のみ")
+def test_stop_tree_posix_signals_and_fallback(monkeypatch):
+    sent = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: 99)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: sent.append((group, sig)))
+    proc = FakeProc()
+    app._stop_tree(proc, force=False)
+    app._stop_tree(proc, force=True)
+    assert sent == [(99, signal.SIGTERM), (99, signal.SIGKILL)] and proc.calls == []
+
+    def gone(group, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", gone)
+    app._stop_tree(proc, force=False)
+    assert proc.calls == []
+
+    def no_group(pid):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "getpgid", no_group)
+    app._stop_tree(proc, force=False)
+    app._stop_tree(proc, force=True)
+    assert proc.calls == ["terminate", "kill"]
 
 
 def test_app_feeds_processor(tmp_path, fake_process, monkeypatch):
@@ -766,7 +972,7 @@ def test_app_feed_uses_file_name_difference(tmp_path):
     queued = []
     library.processor("one").enqueue = queued.append
     scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
-    reading = SimpleNamespace(id="one", scanner=scanner, fed=set())
+    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
     library.feed(reading)
     library.feed(reading)
     assert queued == [["0001", "0002"]]
@@ -783,9 +989,11 @@ def test_shutdown_closes_processors(tmp_path):
     seen = []
 
     class Fake:
+        left_shots = []
+
         def close(self, timeout):
             seen.append(timeout)
-            return 4
+            return {"shots": 4, "finalize": False}
 
         def status(self):
             return {"running": False}
@@ -795,7 +1003,7 @@ def test_shutdown_closes_processors(tmp_path):
     library.shutdown()
     assert seen == [60]
     assert library.warnings == ["裏の処理が 4 枚分残りました。次に開いたときか process.py で処理できます"]
-    assert library.processing_summary() == {"one": {"running": False}}
+    assert library.processing_summary() == {"one": {"running": False, "finalize_pending": False}}
 
 
 @pytest.fixture
@@ -1096,10 +1304,15 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     assert lines[-1]["stopped_by"] == "retake" and lines[-1]["count"] == 1
     decisions = app.read_json(path / "review" / "decisions.json", {})["pages"]
     assert set(decisions) == {"0002"}
-    wait_until(lambda: any("0001" in call[call.index("--pages") + 1].split(",") for call in fake_process.calls()
-                           if "--pages" in call))
-    wait_until(lambda: reads)
-    assert reads[0][:2] == (path, "0001")
+    # 最終状態まで待つ: 裏の処理が 0001 を終え、保留が消え、ページ番号の読み取りが終わる。
+    processor = library.processor("one")
+    wait_idle(processor, done=1, failed=0)
+    wait_pending(path, gone=True)
+    assert any("0001" in call[call.index("--pages") + 1].split(",") for call in fake_process.calls()
+               if "--pages" in call)
+    for thread in list(library.pagenum_threads):
+        thread.join(5)
+    assert len(reads) == 1 and reads[0][:2] == (path, "0001")
     assert library.reading_status()["result"]["done"] and library.reading_status()["phase"] == "shelf"
     # 撮り直しは「今日の」読書の回の中に置き、読み終えの前の本にしない。
     history = library.history(path)
@@ -1115,6 +1328,8 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     wait_until(lambda: library.active is None)
     archived = sorted((path / "raw" / "_retake").rglob("0001.jpg"))
     assert len(archived) == 2
+    wait_idle(processor, done=2, failed=0)
+    wait_pending(path, gone=True)
 
 
 def test_retake_without_shot_changes_nothing(capture_app, monkeypatch):
@@ -1135,7 +1350,7 @@ def test_retake_without_shot_changes_nothing(capture_app, monkeypatch):
     assert library.capture_stop()["done"] is False
 
 
-def test_retake_failure_restores_files(capture_app, monkeypatch):
+def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
     monkeypatch.setattr(detect, "Detector", scripted_detector(
@@ -1153,6 +1368,13 @@ def test_retake_failure_restores_files(capture_app, monkeypatch):
     assert jpeg_level(path / "raw" / "0001.jpg") == 50
     assert jpeg_level(path / "raw" / "0002.jpg") == 120
     assert not list((path / "raw" / "_retake").glob("*.jpg"))
+    # 台帳も差し替え前に戻る: 0001 は古いまま、0002 は単独の撮影として残り、処理される。
+    shots = ledger.load(path)["shots"]
+    assert set(shots) == {"0001", "0002"} and shots["0001"]["retakes"] == [] and shots["0001"]["sides"]
+    wait_idle(library.processor("one"), done=1, failed=0)
+    wait_pending(path, gone=True)
+    assert "0002" in [page for call in fake_process.calls() if "--pages" in call
+                      for page in call[call.index("--pages") + 1].split(",")]
 
 
 def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch):
@@ -1171,6 +1393,8 @@ def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch
     assert library.active is None and library.last_capture == result
     shots = ledger.load(path)["shots"]
     assert shots["0003"]["after"] == "0001" and shots["0004"]["after"] == "0003"
+    wait_idle(library.processor("one"), failed=0)
+    wait_pending(path, gone=True)
     assert shots["0003"]["session"] == shots["0004"]["session"]
     wait_until(lambda: {"0003", "0004"} <= {page for call in fake_process.calls() if "--pages" in call
                                              for page in call[call.index("--pages") + 1].split(",")})
@@ -1279,3 +1503,748 @@ def test_page_map_gap_shots_and_review_spread(map_app):
     assert cells[2]["state"] == "gap" and cells[2]["after_shot"] == gap["after_shot"]
     assert cells[2]["before_shot"] == gap["before_shot"]
     assert cells[1]["after_shot"] is None and cells[5]["before_shot"] is None
+
+
+def make_orphans(path, name):
+    for folder, files in {"pages": [f"{name}L.png", f"{name}R.png", f"{name}.json"], "layout": [f"{name}L.json"],
+                          "layout/ndlocr": [f"{name}L.xml"], "html": [f"{name}L.html", f"{name}L.haiku.json"],
+                          "figures": [f"{name}L-fig1-abc.jpg"], "refine": [f"{name}L-run-r1.jpg"]}.items():
+        (path / folder).mkdir(parents=True, exist_ok=True)
+        for file in files:
+            (path / folder / file).write_text("x", encoding="utf-8")
+
+
+def test_purge_orphans(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "_retake").mkdir(parents=True)
+    (raw / "0001.jpg").touch()
+    (raw / "_retake" / "0002.jpg").touch()
+    make_orphans(tmp_path, "0001")
+    make_orphans(tmp_path, "0002")
+    (tmp_path / "pages" / "pages.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "review").mkdir()
+    (tmp_path / "review" / "decisions.json").write_text(
+        json.dumps({"pages": {"0001L": "ok", "0002L": "ok", "0002R": "ok"}}), encoding="utf-8")
+    assert app.purge_orphans(tmp_path) == ["0002", "0002L", "0002R"]
+    left = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file())
+    assert all("0002" not in name or name.startswith("raw/_retake") for name in left)
+    assert sum("0001" in name for name in left) == 10 and "pages/pages.json" in left
+    assert json.loads((tmp_path / "review" / "decisions.json").read_text(encoding="utf-8")) == {
+        "pages": {"0001L": "ok"}}
+    assert app.purge_orphans(tmp_path) == []
+
+
+def test_feed_discards_cancelled_shots(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    (path / "raw").mkdir(exist_ok=True)
+    for name in ("0001", "0002"):
+        (path / "raw" / f"{name}.jpg").touch()
+        make_orphans(path, name)
+    scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
+    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
+    library.processor("one").enqueue = lambda shots: None
+    library.feed(reading)
+    # 取り消し: raw から消えた 0002 の成果物がすぐ消える。
+    (path / "raw" / "0002.jpg").unlink()
+    scanner.shots = [{"file": "0001.jpg"}]
+    library.feed(reading)
+    assert not (path / "pages" / "0002L.png").exists() and (path / "pages" / "0001L.png").exists()
+
+
+def test_discard_waits_for_running_batch(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    (tmp_path / "one" / "raw").mkdir(parents=True)
+    path = tmp_path / "one"
+    (path / "raw" / "0001.jpg").touch()
+    make_orphans(path, "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0003"])
+    processor.discard(["0002", "0003"])
+    assert processor.status()["queued"] == []
+    # 実行中のバッチが出す成果物のため、終わるまで消さない。
+    assert (path / "pages" / "0002L.png").exists()
+    fake_process.gate.touch()
+    wait_until(lambda: not (path / "pages" / "0002L.png").exists())
+    assert processor.close(5) == NOTHING_LEFT
+    # 実行中でなければすぐ消える。
+    make_orphans(path, "0004")
+    processor.discard(["0004"])
+    assert not (path / "pages" / "0004L.png").exists()
+
+
+def test_feed_requeues_improved(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    (path / "raw").mkdir(exist_ok=True)
+    for name in ("0001", "0002"):
+        (path / "raw" / f"{name}.jpg").touch()
+    queued = []
+    library.processor("one").enqueue = queued.append
+    scanner = SimpleNamespace(shots=[{"file": "0002.jpg"}], improved=[], retaken=[])
+    # 0001 は前の回の撮影（今の回の shots にない）。
+    reading = SimpleNamespace(id="one", scanner=scanner, fed={"0002.jpg"}, improved_seen=0, retaken_seen=0)
+    library.feed(reading)
+    assert queued == []
+    scanner.improved = [{"file": "0001.jpg"}]
+    library.feed(reading)
+    library.feed(reading)
+    scanner.improved.append({"file": "0002.jpg"})
+    library.feed(reading)
+    assert queued == [["0001"], ["0002"]]
+
+
+def test_close_counts_unfinished_finalize(tmp_path, fake_process, monkeypatch):
+    # 待っている仕上げ。
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["step"] == "ocr")
+    processor.finalize()
+    assert processor.close(0.3) == {"shots": 1, "finalize": True}
+    # 実行中の全体のジョブを止めた。
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"])
+    assert processor.close(0.3) == {"shots": 0, "finalize": True}
+
+
+def test_pending_finalize_lifecycle(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    library.processor("one").finalize()
+    wait_until(lambda: library.processing("one")["running"])
+    library.close_processors(0.3)
+    pending = path / "logs" / "app_pending.json"
+    data = json.loads(pending.read_text(encoding="utf-8"))
+    assert data["finalize"] is True and data["at"]
+    assert any("one の PDF と Markdown の仕上げが終わらないまま終了しました" in row for row in library.warnings)
+    assert library.shelf()["books"][0]["finalize_pending"] is True
+    assert library.processing_summary()["one"]["finalize_pending"] is True
+    # 読書の開始で finalize が入り、成功すると消える。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      process_command=fake_process.command)
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "Detector", lambda c: FakeDetector(itertools.repeat(FakeDecision("ready"))))
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    try:
+        library.start("one", "reading")
+        wait_until(lambda: not pending.exists())
+        assert library.processing("one")["done_batches"] == 1
+        assert "--pages" not in fake_process.calls()[-1]
+    finally:
+        library.stop(allow_idle=True)
+        library.quit("test")
+        library.shutdown()
+
+
+def test_purge_orphans_keeps_everything_without_raw(tmp_path):
+    make_orphans(tmp_path, "0001")
+    before = sorted(path for path in tmp_path.rglob("*") if path.is_file())
+    assert app.purge_orphans(tmp_path) == []
+    (tmp_path / "raw").mkdir()
+    assert app.purge_orphans(tmp_path) == []
+    (tmp_path / "raw" / "_retake").mkdir()
+    (tmp_path / "raw" / "notes.txt").touch()
+    assert app.purge_orphans(tmp_path) == []
+    assert sorted(path for path in tmp_path.rglob("*") if path.is_file()) == sorted(
+        before + [tmp_path / "raw" / "notes.txt"])
+
+
+def test_build_command_hyphen_book_id(tmp_path):
+    import process
+
+    command = REAL_BUILD_COMMAND("-example", tmp_path, ["0001", "0002"])
+    assert "--book=-example" in command and f"--books-dir={tmp_path}" in command
+    assert "--pages=0001,0002" in command and "--book" not in command
+    args = process.parse_args(command[command.index("--book=-example"):])
+    assert args.book == "-example" and args.pages and args.no_export
+    whole = REAL_BUILD_COMMAND("-example", tmp_path)
+    assert process.parse_args(whole[whole.index("--book=-example"):]).book == "-example"
+
+
+def make_raw(path, *names):
+    (path / "raw").mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (path / "raw" / f"{name}.jpg").write_bytes(scan.jpeg_bytes(np.zeros((8, 8, 3), np.uint8), 90))
+
+
+def read_pending_file(path):
+    return json.loads((path / "logs" / "app_pending.json").read_text(encoding="utf-8"))
+
+
+def test_pending_shots_after_late_failure(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002", "0003"])
+    wait_idle(processor, failed=1)
+    wait_until(lambda: (path / "logs" / "app_pending.json").exists())
+    data = read_pending_file(path)
+    # raw にない 0003 は入れない。
+    assert data["shots"] == ["0001", "0002"] and data["finalize"] is False and data["at"]
+    processor.close(5)
+    # 成功したバッチの撮影は外れ、空になればファイルが消える。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=1)
+    wait_until(lambda: read_pending_file(path)["shots"] == ["0002"])
+    processor.enqueue(["0002"])
+    wait_until(lambda: not (path / "logs" / "app_pending.json").exists())
+    processor.close(5)
+
+
+def test_pending_shots_kept_on_terminate_and_resumed(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep_late")
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003")
+    processor = library.processor("one")
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["step"] == "ledger")
+    processor.enqueue(["0003"])
+    library.close_processors(0.3)
+    pending = path / "logs" / "app_pending.json"
+    assert read_pending_file(path)["shots"] == ["0001", "0002", "0003"]
+    assert any("3 枚分残りました" in row for row in library.warnings)
+    item = library.shelf()["books"][0]
+    assert item["pending_shots"] == 3 and item["finalize_pending"] is False
+    # 新しい App の読書の開始で enqueue され、成功で外れる。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      process_command=fake_process.command)
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "Detector", lambda c: FakeDetector(itertools.repeat(FakeDecision("ready"))))
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    try:
+        library.start("one", "reading")
+        wait_until(lambda: not pending.exists())
+        assert library.processing("one")["done_batches"] >= 1
+        assert fake_process.calls()[-1][-3:] == ["--pages", "0001,0002,0003", "--no-export"]
+    finally:
+        library.quit("test")
+        library.shutdown()
+
+
+def test_pending_reads_old_form(tmp_path):
+    path = tmp_path / "one"
+    (path / "logs").mkdir(parents=True)
+    (path / "logs" / "app_pending.json").write_text(
+        json.dumps({"finalize": True, "at": "2026-01-01T00:00:00+09:00"}), encoding="utf-8")
+    assert app.read_pending(path) == {"finalize": True, "shots": []}
+    library = app.App(tmp_path, book="one")
+    assert library.finalize_pending("one") is True and library.pending_shots("one") == []
+
+
+def pending_now(path):
+    file = path / "logs" / "app_pending.json"
+    return read_pending_file(path) if file.exists() else None
+
+
+def test_pending_written_before_start_for_batch_and_finalize(tmp_path, fake_process, monkeypatch):
+    # 始める前に書く: 実行中（プロセスごと落ちても）に shots と finalize が残っている。
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert pending_now(path)["shots"] == ["0001"] and pending_now(path)["finalize"] is False
+    processor.finalize()
+    assert pending_now(path)["finalize"] is True
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    wait_until(lambda: pending_now(path) is None)
+    processor.close(5)
+
+
+def test_pending_finalize_kept_on_failure_and_cleared_on_success(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    path = tmp_path / "one"
+    make_raw(path, "0005")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_idle(processor, failed=1)
+    assert pending_now(path)["finalize"] is True and pending_now(path)["shots"] == []
+    assert processor.close(5) == NOTHING_LEFT
+    assert read_pending_file(path)["finalize"] is True
+    # 成功すると finalize だけ外れ、待っている撮影は残る。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    app.Processor("one", tmp_path).update_pending(add=["0005"])
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_idle(processor, done=1)
+    wait_until(lambda: pending_now(path) == {**read_pending_file(path), "finalize": False, "shots": ["0005"]})
+    processor.close(5)
+
+
+def test_pending_finalize_kept_on_oserror_and_no_summary(tmp_path):
+    path = tmp_path / "one"
+    path.mkdir()
+    for name, command in (
+            ("oserror", lambda book, books_dir, pages=None: ["/nonexistent/definitely-missing"]),
+            ("nosummary", lambda book, books_dir, pages=None: [sys.executable, "-c", "print('x')"])):
+        warnings = []
+        processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
+        processor.finalize()
+        wait_idle(processor, failed=1)
+        assert pending_now(path)["finalize"] is True, name
+        assert len(warnings) == 1
+        processor.close(5)
+        assert read_pending_file(path)["finalize"] is True
+
+
+def test_pending_finalize_kept_when_terminated_or_waiting(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"])
+    assert processor.close(0.3) == {"shots": 0, "finalize": True}
+    assert read_pending_file(path)["finalize"] is True
+
+
+def test_pending_batch_oserror_and_no_summary_keep_shots(tmp_path):
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    for command in (lambda book, books_dir, pages=None: ["/nonexistent/definitely-missing"],
+                    lambda book, books_dir, pages=None: [sys.executable, "-c", "print('x')"]):
+        processor = app.Processor("one", tmp_path, command=command, warn=lambda message: None)
+        processor.enqueue(["0001", "0002"])
+        wait_idle(processor, failed=1)
+        assert read_pending_file(path)["shots"] == ["0001", "0002"]
+        processor.close(5)
+
+
+def test_pending_batch_success_removes_only_its_shots(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.update_pending(add=["0003"], finalize=True)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0002"])
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    # 別に待っていた 0003 と finalize は残る。
+    wait_pending(path, shots=["0003"], finalize=True)
+    processor.close(5)
+
+
+def test_pending_discard_removes_shot(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert read_pending_file(path)["shots"] == ["0001", "0002"]
+    (path / "raw" / "0002.jpg").unlink()
+    processor.discard(["0002"])
+    assert read_pending_file(path)["shots"] == ["0001"]
+    fake_process.gate.touch()
+    wait_idle(processor, failed=1)
+    assert read_pending_file(path)["shots"] == ["0001"]
+    processor.close(5)
+    # 待ち行列の撮影の取り消しは、新しい記録に入らない。
+    processor = app.Processor("one", tmp_path, command=fake_process.command)
+    processor.update_pending(add=["0001"])
+    processor.discard(["0001"])
+    assert pending_now(path) is None
+
+
+def test_finalize_requested_during_run_survives_success(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"] and len(fake_process.calls()) == 1)
+    processor.finalize()  # A の実行中に B を要求
+    assert processor.finalize_requested == 2
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    assert len(fake_process.calls()) == 2 and processor.finalize_done == 2
+    wait_pending(path, gone=True)
+    processor.close(5)
+
+
+def test_finalize_pending_stays_after_first_success_until_second_runs(tmp_path, fake_process, monkeypatch):
+    # A が成功した直後（B はまだ走っていない）の記録を、B の開始を止めて確かめる。
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.finalize()
+    seen = []
+    original = processor.update_pending
+
+    def spy(*args, **kwargs):
+        original(*args, **kwargs)
+        if kwargs.get("finalize") is not None or args:
+            seen.append((kwargs.get("finalize"), read_pending_file(path)["finalize"]
+                         if (path / "logs" / "app_pending.json").exists() else None))
+
+    processor.update_pending = spy
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    # A の成功の書き込みは finalize=True のまま、B の成功で消える。
+    assert (True, True) in seen and seen[-1] == (False, None)
+    processor.close(5)
+
+
+def test_finalize_and_worker_completion_interleaved(tmp_path, fake_process, monkeypatch):
+    # finalize() の公開（full=True）と記録の間にワーカーが仕上げを取り、完了しても、成功済みが保留に戻らない。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    original = processor.update_pending
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow(*args, **kwargs):
+        if kwargs.get("finalize") is True and not inside.is_set():
+            inside.set()
+            release.wait(5)  # 記録の途中で止める（ロックを持ったまま）
+        return original(*args, **kwargs)
+
+    processor.update_pending = slow
+    caller = threading.Thread(target=processor.finalize)
+    caller.start()
+    assert inside.wait(5)
+    # ワーカーは full を見るはずだが、ロックが解けるまで取れない。
+    time.sleep(0.2)
+    assert not fake_process.calls()
+    release.set()
+    caller.join(5)
+    wait_idle(processor, done=1)
+    wait_pending(path, gone=True)
+    assert processor.finalize_done == processor.finalize_requested == 1
+    processor.close(5)
+
+
+def test_shelf_pending_shots_excludes_running_and_queued(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003", "0004")
+    processor = library.processor("one")
+    processor.update_pending(add=["0004"])  # 中断で残った分
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0003"])
+    assert library.pending_shots("one") == ["0001", "0002", "0004"]  # 待ち行列の分は始めるまで記録されない
+    assert library.interrupted_shots("one") == ["0004"]
+    assert library.shelf()["books"][0]["pending_shots"] == 1
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    assert library.shelf()["books"][0]["pending_shots"] == 1
+    processor.close(5)
+
+
+def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    make_raw(tmp_path / "one", "0001")
+
+    def broken(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app, "write_json", broken)
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=1)
+    assert processor.status()["failed_batches"] == 0 and len(warnings) >= 1
+    assert all(w.startswith("app_pending.json に書けませんでした") for w in warnings)
+    processor.close(5)
+
+
+# ---- 撮り直し・撮り足し・保留の見直し（失敗・中断・鍵・終了） ----
+
+def called_pages(fake_process):
+    return [page for call in fake_process.calls() if "--pages" in call
+            for page in call[call.index("--pages") + 1].split(",")]
+
+
+def test_retake_ledger_restored_when_remove_shot_fails(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+
+    def broken(book, shot):
+        raise OSError("disk")
+
+    # record_retake のあとの台帳の失敗でも、S の履歴・読み取りは差し替え前に戻る。
+    monkeypatch.setattr(ledger, "remove_shot", broken)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] is False
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and jpeg_level(path / "raw" / "0002.jpg") == 120
+    shots = ledger.load(path)["shots"]
+    assert shots["0001"]["retakes"] == [] and shots["0001"]["sides"] and "0002" in shots
+    wait_idle(library.processor("one"), failed=0)
+    wait_pending(path, gone=True)
+    assert "0002" in called_pages(fake_process)
+
+
+def test_retake_new_shot_is_held_before_swap(capture_app, monkeypatch):
+    # 差し替えの前にアプリが終わった場合: N は単独の撮影として台帳と保留に残り、S は古いまま。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    monkeypatch.setattr(app.App, "_finish_retake", lambda self, reading: None)
+    library.processors["one"] = app.Processor("one", path.parent, command=lambda *a: ["false"], warn=lambda m: None)
+    library.processors["one"].closing = True  # 裏の処理は動かさない（保留だけ見る）
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and jpeg_level(path / "raw" / "0002.jpg") == 120
+    shots = ledger.load(path)["shots"]
+    assert set(shots) == {"0001", "0002"} and shots["0001"]["retakes"] == []
+    assert read_pending_file(path)["shots"] == ["0002"]
+    # 次に開いたアプリは、N を中断で残った撮影として見つける。
+    second = app.App(path.parent, book="one")
+    assert second.pending_shots("one") == ["0002"] and second.interrupted_shots("one") == ["0002"]
+
+
+def test_retake_success_drops_new_shot_from_pending(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"]
+    # 処理を止めている間: 保留は S だけ（N は S になった）。
+    wait_pending(path, shots=["0001"])
+    assert "0002" not in ledger.load(path)["shots"]
+    fake_process.gate.touch()
+    wait_idle(library.processor("one"), done=1, failed=0)
+    wait_pending(path, gone=True)
+
+
+def test_fill_set_after_failure_is_retried_at_stop(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    real = ledger.set_after
+    calls = []
+
+    def flaky(book, shot, after):
+        calls.append(shot)
+        if len(calls) == 1:
+            raise OSError("disk")
+        return real(book, shot, after)
+
+    monkeypatch.setattr(ledger, "set_after", flaky)
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    result = library.capture_stop()
+    assert result["done"] and result["shots"] == ["0002"]
+    assert calls == ["0002", "0002"] and ledger.load(path)["shots"]["0002"]["after"] == "0001"
+    assert not [text for text in library.warnings if "並んでいない" in text]
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_set_after_keeps_failing_warns_and_continues(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+
+    def broken(book, shot, after):
+        raise RuntimeError("台帳が壊れています")
+
+    monkeypatch.setattr(ledger, "set_after", broken)
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    result = library.capture_stop()
+    assert result["done"] and library.active is None
+    assert any("0002 は本の順に並んでいない可能性" in text for text in library.warnings)
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_capture_stop_races_with_auto_stop_stops_once(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    stopped = []
+    original = library._stop_locked
+
+    def counted(reason, allow_idle, timeout):
+        result = original(reason, allow_idle, timeout)
+        stopped.append(reason)
+        return result
+
+    library._stop_locked = counted
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(library.capture_stop()), daemon=True)
+               for _ in range(3)]
+    wait_until(lambda: library.active is not None and library.active.finishing)
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(15)
+        assert not worker.is_alive()
+    wait_until(lambda: library.active is None)
+    assert len(stopped) == 1 and len(results) == 3 and all(row["done"] for row in results)
+    lines = (path / "scan_log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and jpeg_level(path / "raw" / "0001.jpg") == 120
+
+
+def test_wait_pagenum_is_bounded_and_warns(tmp_path):
+    library = app.App(tmp_path, book="one")
+    release = threading.Event()
+    thread = threading.Thread(target=lambda: release.wait(10), daemon=True)
+    thread.start()
+    library.pagenum_threads.append(thread)
+    started = time.monotonic()
+    library._wait_pagenum(0.2)
+    assert time.monotonic() - started < 3
+    assert library.warnings == ["撮り直した見開きのページ番号の読み取りが終わっていません。"
+                                "処理のあとで確かめられます（process.py の後処理で台帳を確かめ直します）"]
+    release.set()
+    thread.join(5)
+    library._wait_pagenum(0.2)
+    assert len(library.warnings) == 1 and library.pagenum_threads == []
+
+
+def test_shutdown_waits_for_retake_page_number_reading(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    started, release = threading.Event(), threading.Event()
+
+    def slow(book, shot, reader):
+        started.set()
+        release.wait(10)
+
+    monkeypatch.setattr(pagenum, "read_shot", slow)
+    monkeypatch.setattr(app, "PAGENUM_JOIN_TIMEOUT", 0.3)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert started.wait(5)
+    library.quit("test")
+    began = time.monotonic()
+    library.shutdown()
+    assert time.monotonic() - began < 5
+    assert any("ページ番号の読み取りが終わっていません" in text for text in library.warnings)
+    release.set()
+    for thread in list(library.pagenum_threads):
+        thread.join(5)
+
+
+def test_shutdown_warns_when_capture_stop_unfinished(tmp_path):
+    library = app.App(tmp_path, book="one")
+    library.active = SimpleNamespace(kind="retake")
+
+    def stop(reason, *, allow_idle=False, timeout=None):
+        raise RuntimeError(app._SAVE_UNFINISHED)
+
+    library.stop = stop
+    library.quit("interrupt")
+    library.shutdown()
+    assert any("撮り直し・撮り足しの途中で終了しました" in text for text in library.warnings)
+
+
+def test_purge_orphans_and_forget_decisions_share_the_decisions_lock(tmp_path):
+    path = tmp_path / "one"
+    make_raw(path, "0001")
+    make_orphans(path, "0002")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "decisions.json",
+                   {"version": 1, "pages": {"0002L": {"decision": "ok"}, "0001L": {"decision": "ok"}}})
+    library = app.App(tmp_path, book="one")
+    processor = library.processor("one")
+    assert processor.decisions_lock is library.decisions_lock
+    done = threading.Event()
+    with library.decisions_lock:
+        worker = threading.Thread(target=lambda: (processor._purge(), done.set()), daemon=True)
+        worker.start()
+        assert not done.wait(0.3)
+        assert set(app.read_json(path / "review" / "decisions.json", {})["pages"]) == {"0002L", "0001L"}
+    assert done.wait(5)
+    assert set(app.read_json(path / "review" / "decisions.json", {})["pages"]) == {"0001L"}
+    forgot = threading.Event()
+    with library.decisions_lock:
+        worker = threading.Thread(target=lambda: (library._forget_decisions(path, "0001"), forgot.set()), daemon=True)
+        worker.start()
+        assert not forgot.wait(0.3)
+    assert forgot.wait(5)
+    assert app.read_json(path / "review" / "decisions.json", {})["pages"] == {}
+
+
+def test_review_processing_uses_in_flight(review_app):
+    library = review_app
+    before = {page["page"]: page["processing"] for page in library.review("rev")["pages"]}
+    assert before["0003"] is False
+    seen = []
+
+    class Fake:
+        def in_flight(self):
+            seen.append(True)
+            return {"0003"}
+
+    library.processors["rev"] = Fake()
+    after = {page["page"]: page["processing"] for page in library.review("rev")["pages"]}
+    assert seen and after["0003"] is True and after["0001"] is before["0001"]
+
+
+def test_interrupted_shots_reads_in_flight_and_pending_under_one_lock(tmp_path, fake_process):
+    # 取得の途中で別スレッドがバッチを始めようとしても、鍵で待たされ、結果に入らない。
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor = library.processor("one")
+    started = threading.Event()
+    blocked = []
+
+    def start_batch():
+        started.set()
+        with processor.changed:
+            processor.batch = ["0001"]
+            processor.running = True
+            processor.update_pending(add=["0001"])
+
+    worker = threading.Thread(target=start_batch, daemon=True)
+    real = app.read_pending
+
+    def hooked(book_dir):
+        if not worker.is_alive() and not started.is_set():
+            worker.start()
+            assert started.wait(5)
+            worker.join(0.3)
+            blocked.append(worker.is_alive())
+        return real(book_dir)
+
+    app.read_pending, original = hooked, app.read_pending
+    try:
+        assert library.interrupted_shots("one") == []
+    finally:
+        app.read_pending = original
+    worker.join(5)
+    assert blocked == [True]
+    # バッチが始まったあとは、保留にあっても中断には数えない。
+    assert read_pending_file(path)["shots"] == ["0001"] and library.interrupted_shots("one") == []
+    processor.running = False
+    processor.batch = []
+    assert library.interrupted_shots("one") == ["0001"]
