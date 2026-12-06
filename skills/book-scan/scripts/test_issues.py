@@ -499,6 +499,8 @@ def test_partial_number_findings_and_legacy_gap() -> None:
         book = Path(directory) / "partial-numbers"
         for index, number in enumerate((20, 23, 23, 10), start=1):
             make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
+        issues.ledger.refresh_from_results(book)
+        issues.ledger.set_after(book, "0004", "0003")
         summary, report = collect(book, "--pages", "1")
         assert report["pages_checked"] == ["0001"]
         assert summary["counts"]["page_number_gap"] == 2
@@ -559,15 +561,28 @@ def test_review_follows_book_order() -> None:
 def test_ledger_failure_keeps_review_available() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "ledger-error"
+        for index, number in enumerate((20, 23, 23, 10), start=1):
+            make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
+        issues.ledger.refresh_from_results(book)
+        issues.ledger.set_after(book, "0004", "0003")
+        _, previous = collect(book, "--pages", "1")
+        expected = {row["page"]: row["items"] for row in previous["pages"]}
+        assert {item["kind"] for items in expected.values() for item in items} == set(issues.PAGE_NUMBER_KINDS)
         make_page(book, "0001", [], mode="fallback")
         with patch.object(issues.ledger, "refresh_from_results", side_effect=ValueError("更新失敗")):
-            summary, report = collect(book)
-        assert summary["warnings"] == ["ページの台帳を更新できませんでした（更新失敗）"]
-        assert summary["ledger"] == {
-            "missing": [], "duplicates": [], "mismatches": [], "messages": [],
-            "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None,
-        }
-        assert report["pages"][0]["reasons"] == {"fallback": 1}
+            for options in (("--pages", "1"), (), ("--pages", "1", "--min-confidence", "0.5")):
+                summary, report = collect(book, *options)
+                assert "ページの台帳を更新できませんでした（更新失敗）" in summary["warnings"]
+                assert summary["ledger"] == {
+                    "missing": [], "duplicates": [], "mismatches": [], "messages": [],
+                    "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None,
+                }
+                assert report["pages"][0]["reasons"] == {"fallback": 1, "page_number_gap": 1}
+                actual = {
+                    row["page"]: [item for item in row["items"] if item["kind"] in issues.PAGE_NUMBER_KINDS]
+                    for row in report["pages"]
+                }
+                assert actual == expected
 
 
 def test_removed_page() -> None:

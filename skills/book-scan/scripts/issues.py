@@ -368,32 +368,43 @@ def run(args: argparse.Namespace) -> int:
     notes: list[str] = []
     all_pages = rebuild._page_ids(pages_dir, None, notes)
     output = book / OUTPUT
-    checked, rows = set(), {}
-    previous = _read_previous(output, args.book, notes) if numbers is not None else None
-    if previous is not None:
-        if previous.get("min_confidence") != args.min_confidence:
-            numbers = None
-            notes.append("しきい値が前回と違うため全ページを調べ直しました")
-        elif previous.get("pdf_name") != args.pdf_name:
-            numbers = None
-            notes.append("印刷記録を読む PDF が前回と違うため全ページを調べ直しました")
-        else:
-            checked, rows = _previous_rows(previous, set(all_pages), notes)
-    selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
-    shots = _read_shots(book / "scan_log.jsonl", notes)
-    overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
     ledger_summary = {key: [] for key in (
         "missing", "duplicates", "mismatches", "messages", "skipped", "skipped_messages", "read_ranges",
     )}
     ledger_summary["bookmark"] = None
+    ledger_failed = False
     try:
         data, ledger_notes = ledger.refresh_from_results(book)
     except Exception as exc:
+        ledger_failed = True
         notes.append(f"ページの台帳を更新できませんでした（{cli.safe_message(exc)}）")
     else:
         notes.extend(ledger_notes)
         ledger_summary = {key: data["derived"][key] for key in ledger_summary}
     number_items = _page_number_items(ledger_summary)
+
+    checked, rows = set(), {}
+    previous = _read_previous(output, args.book, notes) if numbers is not None or ledger_failed else None
+    if previous is not None:
+        if numbers is not None:
+            if previous.get("min_confidence") != args.min_confidence:
+                numbers = None
+                notes.append("しきい値が前回と違うため全ページを調べ直しました")
+            elif previous.get("pdf_name") != args.pdf_name:
+                numbers = None
+                notes.append("印刷記録を読む PDF が前回と違うため全ページを調べ直しました")
+        if numbers is not None or ledger_failed:
+            previous_checked, previous_rows = _previous_rows(previous, set(all_pages), notes)
+            if numbers is not None:
+                checked, rows = previous_checked, previous_rows
+            if ledger_failed:
+                number_items = {
+                    page: [item for item in row["items"] if item["kind"] in PAGE_NUMBER_KINDS]
+                    for page, row in previous_rows.items()
+                }
+    selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
+    shots = _read_shots(book / "scan_log.jsonl", notes)
+    overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
     findings_by_page = {}
     for page in sorted(selected):
         items, info = _page_issues(

@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -77,8 +78,8 @@ def parse_page_number(text: str) -> tuple[int, str] | None:
     return (number, "roman") if 1 <= number <= 4000 and _roman(number) == value else None
 
 
-def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+def _now(*, timespec: str = "seconds") -> str:
+    return datetime.now().astimezone().isoformat(timespec=timespec)
 
 
 def make_reading(
@@ -190,6 +191,7 @@ def _choose(readings: dict, parity: str | None = None) -> tuple[int, str, str, f
     totals: dict[tuple[int, str], Decimal] = defaultdict(Decimal)
     best: dict[tuple[int, str], tuple[Decimal, str]] = {}
     priority: dict[tuple[int, str], int] = {}
+    suspect_keys = set()
     for source in SOURCES:
         reading = readings.get(source)
         if reading is None or reading["status"] != "ok":
@@ -197,7 +199,7 @@ def _choose(readings: dict, parity: str | None = None) -> tuple[int, str, str, f
         number, numbering = key = (reading["value"], reading["numbering"])
         confidence = Decimal(str(reading["confidence"]))
         if numbering == "arabic" and parity is not None and _number_parity(number) != parity:
-            confidence /= 2
+            suspect_keys.add(key)
         totals[key] += confidence
         priority[key] = max(priority.get(key, -1), _SOURCE_PRIORITY[source])
         previous = best.get(key)
@@ -205,10 +207,9 @@ def _choose(readings: dict, parity: str | None = None) -> tuple[int, str, str, f
             best[key] = confidence, source
     if not totals:
         return None
-    number, numbering = key = max(totals, key=lambda key: (totals[key], priority[key]))
+    number, numbering = key = max(totals, key=lambda key: (key not in suspect_keys, totals[key], priority[key]))
     confidence, source = best[key]
-    suspect = numbering == "arabic" and parity is not None and _number_parity(number) != parity
-    return number, numbering, source, float(confidence), suspect
+    return number, numbering, source, float(confidence), key in suspect_keys
 
 
 def _direction_and_parity(selected: dict) -> tuple[str, dict[str, str | None]]:
@@ -260,10 +261,13 @@ def _make_pages(shots: dict) -> tuple[dict[str, list[dict]], str, dict[str, str 
 
 def _outliers(pages: list[dict]) -> set[str]:
     """前後が連続する番号から外れた中央のページを探す。"""
+    counts = Counter((page["numbering"], page["number"]) for page in pages if not page["suspect"])
     return {
         middle["page"] for first, middle, last in zip(pages, pages[1:], pages[2:])
         if first["numbering"] == middle["numbering"] == last["numbering"] is not None
+        and not (first["suspect"] or middle["suspect"] or last["suspect"])
         and last["number"] == first["number"] + 2 and middle["number"] != first["number"] + 1
+        and counts[middle["numbering"], middle["number"]] == 1
     }
 
 
@@ -298,22 +302,28 @@ def _placed_shots(shots: dict, keys: dict[str, tuple[str, int]]) -> tuple[list[s
 
 def _move_added_shots(order: list[str], keys: dict[str, tuple[str, int]]) -> None:
     """番号が逆戻りした撮影を、前後の番号が示す区間に入れる。"""
-    highest: dict[str, int] = defaultdict(int)
-    for shot in order[:]:
+    counts = Counter(keys[shot] for shot in order if shot in keys)
+    anchors: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    added = []
+    for shot in order:
         if shot not in keys:
             continue
         numbering, number = keys[shot]
-        if number < highest[numbering]:
-            anchors = [
-                other for other in order if other != shot and other in keys and keys[other][0] == numbering
-            ]
-            if all(keys[other][1] != number for other in anchors):
-                for left, right in zip(anchors, anchors[1:]):
-                    if keys[left][1] < number < keys[right][1]:
-                        order.remove(shot)
-                        order.insert(order.index(right), shot)
-                        break
-        highest[numbering] = max(highest[numbering], number)
+        series = anchors[numbering]
+        if not series or number >= series[-1][0]:
+            series.append((number, shot))
+        elif counts[numbering, number] == 1:
+            added.append(shot)
+
+    # 挿入した撮影も、次の撮り足しの位置を決める目印にする。
+    for shot in added:
+        numbering, number = keys[shot]
+        series = anchors[numbering]
+        index = bisect_right(series, number, key=lambda anchor: anchor[0])
+        before = series[index][1]
+        order.remove(shot)
+        order.insert(order.index(before), shot)
+        series.insert(index, (number, shot))
 
 
 def _order_pages(shots: dict, by_shot: dict[str, list[dict]]) -> list[dict]:
@@ -323,7 +333,7 @@ def _order_pages(shots: dict, by_shot: dict[str, list[dict]]) -> list[dict]:
     keys = {}
     for shot, pages in by_shot.items():
         for page in pages:
-            if page["number"] is not None and page["page"] not in outliers:
+            if page["number"] is not None and not page["suspect"] and page["page"] not in outliers:
                 keys[shot] = page["numbering"], page["number"]
                 break
     roots, children = _placed_shots(shots, keys)
@@ -345,7 +355,7 @@ def _infer(pages: list[dict]) -> None:
     """番号の読めた前後のページから番号を補う。"""
     outliers = _outliers(pages)
     for page in pages:
-        if page["page"] in outliers:
+        if page["suspect"] or page["page"] in outliers:
             page.update(number=None, numbering=None, label=None, source=None, confidence=0.0, suspect=True)
     anchors = [page for page in pages if page["number"] is not None]
     right_index = 0
@@ -365,6 +375,8 @@ def _infer(pages: list[dict]) -> None:
             continue
         number = reference["number"] + position - reference["position"]
         numbering = reference["numbering"]
+        if left and right and left["numbering"] == right["numbering"] and number >= right["number"]:
+            continue
         if 1 <= number <= (4000 if numbering == "roman" else 9999):
             page.update(
                 number=number, numbering=numbering, label=_label(number, numbering),
@@ -647,8 +659,18 @@ def _ocr_reading(layout: dict) -> dict:
     return make_reading("ok", text=text, confidence=min(1.0, max(0.0, confidence)), position=position)
 
 
+def _retaken_after(entry: dict, started: datetime) -> bool:
+    if not entry["retakes"]:
+        return False
+    try:
+        return datetime.fromisoformat(entry["retakes"][-1]["at"]).astimezone() > started
+    except (ValueError, OSError, OverflowError):
+        return False
+
+
 def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
     """OCR と有効な保存済み Haiku 応答をまとめて記録する。"""
+    started = datetime.fromisoformat(_now(timespec="microseconds")).astimezone()
     if not book_dir.is_dir():
         raise FileNotFoundError("本のフォルダがありません")
 
@@ -660,15 +682,19 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
     pages = rebuild._page_ids(pages_dir, None, []) if pages_dir.is_dir() else []
     raw_shots = [path.stem for path in sorted((book_dir / "raw").glob("*.jpg"))
                  if _valid_shot(path.stem) and path.is_file()]
-    updates: dict[str, dict] = {}
+    updates: dict[str, dict[str, dict]] = defaultdict(dict)
     unreadable = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
     for page in pages:
-        readings = updates[page] = {}
+        shot, side = page[:4], page[4:]
+        readings = updates[shot][side] = {"haiku": None}
         try:
             layout = json.loads((book_dir / "layout" / f"{page}.json").read_text(encoding="utf-8-sig"))
             lines = layout["lines"]
             if not isinstance(lines, list):
                 continue
+        except FileNotFoundError:
+            readings["ocr"] = None
+            continue
         except unreadable:
             continue
         try:
@@ -693,10 +719,20 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
     def change(shots: dict, now: str) -> None:
         for shot in raw_shots:
             _ensure(shots, shot, (), now)
-        for page, readings in updates.items():
-            shot, side = page[:4], page[4:]
-            entry = _ensure(shots, shot, (side,), now)
-            entry["sides"][side]["readings"].update(readings)
+        for shot in sorted(shots.keys() | updates.keys()):
+            entry = _ensure(shots, shot, (), now)
+            if _retaken_after(entry, started):
+                continue
+            by_side = updates.get(shot, {})
+            _ensure(shots, shot, by_side, now)
+            for side, page in entry["sides"].items():
+                readings = page["readings"]
+                # ページ画像が見つからなかった場合も処理時の読み取りを消す。
+                for source, reading in by_side.get(side, {"ocr": None, "haiku": None}).items():
+                    if reading is None:
+                        readings.pop(source, None)
+                    else:
+                        readings[source] = reading
 
     return _change(book_dir, change, notes=notes), notes
 
@@ -733,7 +769,7 @@ def record_retake(book_dir: Path, shot: str) -> dict:
     def change(shots: dict, now: str) -> None:
         entry = _ensure(shots, shot, (), now)
         readings = {side: page["readings"] for side, page in entry["sides"].items()}
-        entry["retakes"].append({"at": now, "readings": readings})
+        entry["retakes"].append({"at": _now(timespec="microseconds"), "readings": readings})
         for page in entry["sides"].values():
             page["readings"] = {}
 

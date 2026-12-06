@@ -17,8 +17,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import ledger
+import rebuild
 from test_cli import assert_summary
 from test_issues import block, line, make_page
 
@@ -134,6 +136,13 @@ def test_duplicates_are_grouped_in_book_order() -> None:
     assert result["messages"] == [result["missing"][0]["message"], result["duplicates"][0]["message"]]
 
 
+def test_repeated_number_is_not_an_outlier() -> None:
+    result = ledger.derive(_fixture({"0012": {"L": "10", "R": "12"}, "0013": {"L": "12", "R": "13"}}))
+    assert [page["number"] for page in result["pages"]] == [10, 12, 12, 13]
+    assert [gap["label"] for gap in result["missing"]] == ["p.11"]
+    assert [duplicate["pages"] for duplicate in result["duplicates"]] == [["0012R", "0013L"]]
+
+
 def test_unnumbered_pages_are_inferred() -> None:
     none = {"ocr": ledger.make_reading("none", at=_AT)}
     result = ledger.derive(_fixture({
@@ -147,6 +156,12 @@ def test_unnumbered_pages_are_inferred() -> None:
 
     result = ledger.derive(_fixture({"0012": {"L": "23", "R": none}, "0013": {"L": none, "R": "24"}}))
     assert not result["messages"]
+    assert [page["number"] for page in result["pages"]] == [23, None, None, 24]
+    assert not any(page["inferred"] for page in result["pages"])
+    result = ledger.derive(_fixture({"0012": {"L": "23", "R": none}, "0013": {"L": none, "R": "25"}}))
+    assert not result["messages"]
+    assert [page["number"] for page in result["pages"]] == [23, 24, None, 25]
+    assert [page["inferred"] for page in result["pages"]] == [False, True, False, False]
     result = ledger.derive(_fixture({"0012": {"L": "23", "R": none}, "0013": {"L": "27", "R": "28"}}))
     gap = result["missing"][0]
     assert (gap["first"], gap["last"], gap["after_page"], gap["before_page"]) == (25, 26, "0012R", "0013L")
@@ -172,6 +187,15 @@ def test_added_shots_are_moved_with_unnumbered_shots() -> None:
     assert ledger.derive(data)["order"][-1] == "0050"
 
 
+def test_multiple_added_shots_are_sorted() -> None:
+    result = ledger.derive(_fixture({
+        "0010": {"": "10"}, "0011": {"": "50"}, "0051": {"": "40"}, "0052": {"": "30"},
+    }))
+    assert result["order"] == ["0010", "0052", "0051", "0011"]
+    result = ledger.derive(_fixture({"0010": {"": "10"}, "0051": {"": "1"}}))
+    assert result["order"] == ["0051", "0010"]
+
+
 def test_parity_and_reading_direction() -> None:
     data = _fixture({
         "0001": {"L": "1", "R": "2"}, "0002": {"L": "3", "R": "4"},
@@ -181,13 +205,20 @@ def test_parity_and_reading_direction() -> None:
     result = ledger.derive(data)
     assert result["direction"] == "ltr" and result["parity"] == {"L": "odd", "R": "even"}
     off_parity = result["pages"][-2]
-    assert off_parity["suspect"] and off_parity["confidence"] == 0.45
+    assert off_parity["suspect"] and off_parity["inferred"] and off_parity["number"] == 9
+    assert [gap["label"] for gap in result["missing"]] == ["p.10–11"]
     assert not result["duplicates"]
-    data["shots"]["0005"]["sides"]["L"]["readings"]["ocr"] = _reading("9", 0.45)
+    data["shots"]["0005"]["sides"]["L"]["readings"]["ocr"] = _reading("9", 0.3)
     result = ledger.derive(data)
-    assert result["pages"][-2]["source"] == "capture"
-    data["shots"]["0005"]["sides"]["L"]["readings"]["haiku"] = _reading("9", 0.45)
-    assert ledger.derive(data)["pages"][-2]["number"] == 9
+    alternative = result["pages"][-2]
+    assert alternative["source"] == "ocr" and alternative["number"] == 9
+    assert not alternative["suspect"] and not alternative["inferred"]
+
+    data["shots"]["0005"]["sides"] = _fixture({"0005": {"L": "2", "R": "10"}})["shots"]["0005"]["sides"]
+    result = ledger.derive(data)
+    assert result["order"][-2:] == ["0005L", "0005R"]
+    assert [page["number"] for page in result["pages"][-2:]] == [9, 10]
+    assert not result["messages"]
 
     result = ledger.derive(_fixture({
         "0001": {"L": "2", "R": "1"}, "0002": {"L": "4", "R": "3"}, "0003": {"L": "6", "R": "5"},
@@ -207,7 +238,9 @@ def test_outlier_and_backwards_number() -> None:
         corrected = result["pages"][1]
         assert corrected["suspect"] and corrected["inferred"] and corrected["number"] == 23
 
-    result = ledger.derive(_fixture({"0012": {"L": "28", "R": "29"}, "0014": {"L": "10", "R": "11"}}))
+    placed = _fixture({"0012": {"L": "28", "R": "29"}, "0014": {"L": "10", "R": "11"}})
+    placed["shots"]["0014"]["after"] = "0012"
+    result = ledger.derive(placed)
     assert result["mismatches"] == [{
         "kind": "mismatch", "page": "0014L", "shot": "0014", "number": 10, "expected": 30,
         "message": "撮影 0014 の p.10 は前後のページ番号と合いません",
@@ -229,7 +262,7 @@ def test_roman_front_matter() -> None:
 def test_failed_reading_is_not_evidence_of_an_unnumbered_page() -> None:
     failed = {"haiku": ledger.make_reading("failed", text="99", confidence=1.0, at=_AT)}
     result = ledger.derive(_fixture({"0012": {"L": "23", "R": failed}, "0013": {"": "24"}}))
-    assert result["pages"][1]["inferred"] and result["pages"][1]["number"] == 24
+    assert result["pages"][1]["number"] is None and not result["pages"][1]["inferred"]
     assert len(result["mismatches"]) == 1 and not result["duplicates"]
     result = ledger.derive(_fixture({"0012": {"": failed}}))
     assert result["pages"][0]["number"] is None and result["pages"][0]["source"] is None
@@ -402,9 +435,38 @@ def test_refresh_from_results() -> None:
         (book / "layout" / "0013.json").write_text("{", encoding="utf-8")
         (book / "layout" / "0012R.json").unlink()
         updated, _ = ledger.refresh_from_results(book)
-        assert updated["shots"]["0012"]["sides"]["L"]["readings"]["haiku"] == left["haiku"]
-        assert updated["shots"]["0012"]["sides"]["R"]["readings"] == right
+        assert set(updated["shots"]["0012"]["sides"]["L"]["readings"]) == {"capture", "ocr"}
+        assert updated["shots"]["0012"]["sides"]["R"]["readings"] == {}
         assert updated["shots"]["0013"]["sides"][""]["readings"]["ocr"] == top
+
+
+def test_refresh_does_not_restore_results_after_concurrent_retake() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        for shot, number in (("0012", "24"), ("0013", "25")):
+            make_page(book, shot, [line("top", number, [2, 1, 20, 10])], [block("page_number", text=number)])
+        ledger.ensure_shot(book, "0012", [""])
+        start = "2026-12-06T10:00:00.100000+09:00"
+        retaken_at = "2026-12-06T01:00:00.200000+00:00"
+        current_time = start
+        original = rebuild._read_saved_response
+
+        def retake_after_read(*args, **kwargs):
+            nonlocal current_time
+            result = original(*args, **kwargs)
+            if args[1] == "0012":
+                current_time = retaken_at
+                ledger.record_retake(book, "0012")
+                ledger.record_reading(book, "0012", "", "capture", _reading("26"))
+            return result
+
+        with (
+            patch.object(ledger, "_now", side_effect=lambda **kwargs: current_time),
+            patch.object(rebuild, "_read_saved_response", side_effect=retake_after_read),
+        ):
+            refreshed, _ = ledger.refresh_from_results(book)
+        assert refreshed["shots"]["0012"]["sides"][""]["readings"] == {"capture": _reading("26")}
+        assert set(refreshed["shots"]["0013"]["sides"][""]["readings"]) == {"ocr", "haiku"}
 
 
 def test_refresh_recovers_broken_ledger() -> None:
@@ -482,8 +544,10 @@ if __name__ == "__main__":
     test_missing_pages_and_double_turn()
     test_skipped_pages_and_read_ranges()
     test_duplicates_are_grouped_in_book_order()
+    test_repeated_number_is_not_an_outlier()
     test_unnumbered_pages_are_inferred()
     test_added_shots_are_moved_with_unnumbered_shots()
+    test_multiple_added_shots_are_sorted()
     test_parity_and_reading_direction()
     test_outlier_and_backwards_number()
     test_roman_front_matter()
@@ -495,6 +559,7 @@ if __name__ == "__main__":
     test_stale_lock_and_saved_derived()
     test_book_order()
     test_refresh_from_results()
+    test_refresh_does_not_restore_results_after_concurrent_retake()
     test_refresh_recovers_broken_ledger()
     test_cli()
     print("ページの台帳のテスト OK")
