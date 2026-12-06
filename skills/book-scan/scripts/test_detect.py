@@ -841,6 +841,32 @@ def test_replay_batch_config_makes_no_candidates() -> None:
         assert summary["captures"] and summary["candidates"] == [] and summary["replacements"] == []
 
 
+def test_replay_rejects_candidate_of_another_spread() -> None:
+    first = page(1)
+    half = first.shape[1] // 2
+    half_turned = np.hstack([first[:, :half], page(2)[:, half:]])
+    for candidate, replaced, rejected in ((first, 1, 0), (half_turned, 0, 1)):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp)
+            (rec / "config.json").write_text(
+                '{"still_s": 0.25, "improve_interval_s": 0.5, "improve_retry_s": 0.5}', encoding="utf-8"
+            )
+            for name, image in (("1.jpg", first), ("c.jpg", candidate)):
+                ok, jpeg = cv2.imencode(".jpg", image)
+                assert ok
+                (rec / name).write_bytes(jpeg.tobytes())
+            rows = [
+                {"i": i, "t": (i - 1) * 0.125, "file": "1.jpg" if i < 7 else "c.jpg", "capture": i == 3}
+                for i in range(1, 13)
+            ]
+            rows.extend({"event": "quality", "i": i, "blur": blur} for i, blur in [(3, 0.4), *((i, 0.0) for i in range(7, 13))])
+            (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            summary = detect.replay(rec)
+            assert summary["candidates"]
+            assert len(summary["replacements"]) == replaced
+            assert summary["candidates_rejected"] == rejected
+
+
 def test_same_spread() -> None:
     config = detect.Config()
     first, second = page(1), page(2)
@@ -896,5 +922,6 @@ if __name__ == "__main__":
     test_replay_recorded_shot_comes_only_from_quality_events()
     test_replay_recorded_shot_not_mapped_from_candidate_frames()
     test_replay_batch_config_makes_no_candidates()
+    test_replay_rejects_candidate_of_another_spread()
     test_same_spread()
     print("OK")

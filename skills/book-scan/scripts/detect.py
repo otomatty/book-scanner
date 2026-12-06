@@ -579,6 +579,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     台帳の候補（set_candidates）と以前の撮影の回の特徴（add_known）は録画にないので使わない。
     ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。
     quality、candidates、matches、replacements の shot は再生内の連番にする。
+    置き換えは撮影中と同じく、候補が現在の画像と見開き全体で一致するときだけ行い、一致しない候補は
+    candidates_rejected に数える。
     録画と再生が同じフレームで新規に撮影し、そのフレームの quality イベントに撮影番号があるときだけ
     recorded_shot に入れ、それ以外（候補のフレームなど）は null にする。
     """
@@ -603,6 +605,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     quality = []
     replacements = []
     current_quality: dict[str, dict] = {}
+    current_small: dict[str, np.ndarray] = {}
+    rejected = 0
     replay_to_recorded: dict[str, str] = {}
     recorded_captures = []
     retakes = 0
@@ -625,6 +629,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
                 if active_shots:
                     removed = active_shots.pop()
                     current_quality.pop(removed)
+                    current_small.pop(removed, None)
                     # 取り消した連番は次の撮影で再利用される。対応はここで確定し、推測で引き継がない。
                     stamp_recorded(removed)
                     replay_to_recorded.pop(removed, None)
@@ -666,14 +671,20 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
             # 候補を見送った場合は、現在の画像の画質と再試行間隔を保つ。
             if decision.capture:
                 current_quality[shot] = measured
+                current_small[shot] = frame
                 detector.set_needs_better(shot, not measured["good"])
             elif better(measured, current_quality[shot], detector.config):
-                replacements.append({
-                    "i": index, "shot": shot, "from": current_quality[shot]["score"], "to": measured["score"],
-                })
-                current_quality[shot] = measured
-                detector.set_needs_better(shot, not measured["good"])
-                detector.replace_features(shot, describe_page(frame, detector.config))
+                if same_spread(frame, current_small[shot], detector.config):
+                    replacements.append({
+                        "i": index, "shot": shot, "from": current_quality[shot]["score"], "to": measured["score"],
+                    })
+                    current_quality[shot] = measured
+                    current_small[shot] = frame
+                    detector.set_needs_better(shot, not measured["good"])
+                    detector.replace_features(shot, describe_page(frame, detector.config))
+                else:
+                    # 撮影中と同じく、見開き全体で一致しない候補は使わない。
+                    rejected += 1
         if row["capture"]:
             recorded_captures.append(index)
         states[decision.state] += 1
@@ -693,6 +704,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
         "matches": matches,
         "quality": quality,
         "replacements": replacements,
+        "candidates_rejected": rejected,
         "recorded_captures": recorded_captures,
         "only_replay": sorted(replay_indices - recorded_indices),
         "only_recorded": sorted(recorded_indices - replay_indices),
