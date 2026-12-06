@@ -265,6 +265,18 @@ def test_dedupe_window() -> None:
         assert (match >= config.same_page_min_inliers) == (expected == "same_page")
 
 
+def test_batch_matches_only_recent_window() -> None:
+    # batch 相当（ledger_candidates=0）では直近 dedupe_window（3）枚より古いページは照合せず撮る。
+    frames = [page(seed) for seed in range(1, 5)]
+    detector = detect.Detector(detect.Config(ledger_candidates=0), improve=False)
+    for i, frame in enumerate(frames, 1):
+        captured, = [d for d in hold(detector, frame, i * 1.25) if d.capture]
+        detector.bind_last(f"{i:04d}")
+    returned = hold(detector, frames[0], 6.25)
+    assert not any(d.state == "same_page" for d in returned)
+    assert returned[-1].state == "captured" and sum(d.capture for d in returned) == 1
+
+
 def test_exposure_change() -> None:
     detector = detect.Detector(detect.Config())
     frame = page()
@@ -795,6 +807,7 @@ if __name__ == "__main__":
     test_page_after_dark_or_no_book()
     test_page_change_and_undo()
     test_dedupe_window()
+    test_batch_matches_only_recent_window()
     test_exposure_change()
     test_min_interval()
     test_load_config()

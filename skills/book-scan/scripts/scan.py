@@ -24,7 +24,7 @@ import time
 import webbrowser
 from collections import Counter, deque
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1292,13 +1292,25 @@ def run(args: argparse.Namespace) -> int:
         return _run_locked(scanner, args)
 
 
+def make_detector(config: detect.Config, mode: str) -> tuple[detect.Detector, detect.Config]:
+    """モードに合う Detector と、それが使う設定を返す。
+
+    batch は直近 dedupe_window 枚との照合と新規撮影だけを行う。追加の照合
+    （台帳の候補、この回の古い撮影）をしないよう ledger_candidates を 0 にし、
+    候補の撮影と置き換えも行わない。記録する設定も実際の値にして replay で再現できるようにする。
+    """
+    if mode == "batch":
+        config = replace(config, ledger_candidates=0)
+    return detect.Detector(config, improve=mode != "batch"), config
+
+
 def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
     started = time.perf_counter()
 
     def read():
         try:
             config = detect.load_config(args.config)
-            detector = detect.Detector(config, improve=args.mode != "batch")
+            detector, config = make_detector(config, args.mode)
         except Exception as exc:
             scanner._fail(exc)
             scanner.done.set()

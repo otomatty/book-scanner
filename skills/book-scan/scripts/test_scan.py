@@ -1633,6 +1633,17 @@ def test_scan_page_hides_ledger():
     assert "previousAttentionCounts" not in html and "playTone(600" not in html
 
 
+def test_make_detector_by_mode() -> None:
+    config = scan.detect.Config(ledger_candidates=6)
+    detector, used = scan.make_detector(config, "batch")
+    assert used.ledger_candidates == 0 and detector.config.ledger_candidates == 0
+    assert detector.improve is False
+    assert config.ledger_candidates == 6
+    detector, used = scan.make_detector(config, "reading")
+    assert used is config and detector.config.ledger_candidates == 6
+    assert detector.improve is True
+
+
 def test_http():
     with tempfile.TemporaryDirectory() as tmp:
         scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
@@ -1818,6 +1829,7 @@ if __name__ == "__main__":
     test_scan_lock()
     test_shot_does_not_overwrite()
     test_scan_page_hides_ledger()
+    test_make_detector_by_mode()
     test_http()
     test_cli_invalid_book_exits()
     test_terminate_flushes_output()
