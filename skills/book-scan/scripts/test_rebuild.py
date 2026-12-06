@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import page_input  # noqa: E402
 import cli  # noqa: E402
+import llm  # noqa: E402
 import rebuild  # noqa: E402
 from test_cli import assert_summary
 
@@ -78,6 +79,7 @@ def test_render_haiku() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 2456, 3720, {6: ("0001L-fig1.jpg", 10.26)}, notes)
     assert '<meta name="page-size-mm" content="209.9 317.9">' in html
     assert '<meta name="rebuild" content="haiku">' in html
+    assert rebuild._parse_rebuild_meta(html).haiku_response is None
     assert 'padding: 0.85mm 201.37mm 311.11mm 0.85mm; font-size: 2.39mm;' in html
     assert "line-height: 1.5;" in html
     assert 'line-height: ' not in html.split('<div class="page" style="', 1)[1].split('">', 1)[0]
@@ -688,7 +690,7 @@ def _rebuild_input(book: Path) -> str:
 def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        status = rebuild.main(["--books-dir", str(book.parent), "--book", book.name, *options])
+        status = rebuild.main(["--books-dir", str(book.parent), "--book", book.name, "--llm", "api", *options])
     assert status == expected_status
     assert str(book.parent) not in out.getvalue()
     summary = json.loads(out.getvalue())
@@ -706,7 +708,7 @@ def test_haiku_response() -> None:
         stop_reason="end_turn",
         usage=SimpleNamespace(input_tokens=100, output_tokens=40),
     )
-    assert rebuild._response_text(response) == ' {"blocks": []}\n'
+    assert llm._response_text(response) == ' {"blocks": []}\n'
     expected_effort = "medium"
 
     def create(**kwargs):
@@ -728,8 +730,8 @@ def test_haiku_response() -> None:
         meta_path = raw_path.with_suffix(".meta.json")
         with (
             patch.object(cli, "load_dotenv", return_value=None),
-            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
-            patch.object(rebuild.anthropic, "Anthropic", return_value=client),
+            patch.object(llm.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(llm.anthropic, "Anthropic", return_value=contextlib.nullcontext(client)),
         ):
             for stop_reason in ("refusal", "max_tokens"):
                 response.stop_reason = stop_reason
@@ -737,7 +739,7 @@ def test_haiku_response() -> None:
                 assert summary["fallback"] == [{"page": "0001L", "reason": stop_reason}]
                 assert summary["input_tokens"] == 100
                 assert summary["output_tokens"] == 40
-                assert summary["cost_usd"] == 0.00003
+                assert summary["cost_usd"] == 0.00003 and summary["llm_backend"] == "api"
                 assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
                 assert not fallback_path.exists()
                 assert not raw_path.exists()
@@ -755,13 +757,15 @@ def test_haiku_response() -> None:
             )
             assert html_path.with_suffix(".fallback.jpg").read_bytes().startswith(b"\xff\xd8")
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
-            assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+            saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            assert saved_meta == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
                 "page_width": 117, "page_height": 234,
-                "model": "claude-haiku-5-5", "effort": "medium",
+                "model": "claude-haiku-5-5", "effort": "medium", "backend": "api",
                 "response_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
                 **_saved_input_hashes(book),
             }
+            assert rebuild._parse_rebuild_meta(html).haiku_response == saved_meta["response_sha256"]
             original_meta = meta_path.read_bytes()
             expected_effort = "high"
             for content, stop_reason, reason in [
@@ -793,9 +797,9 @@ def test_no_haiku_cli() -> None:
         (book / "pages" / "0001R.png").write_bytes((book / "pages" / "0001L.png").read_bytes())
         with (
             patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
-            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(llm.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
             patch.object(
-                rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client"),
+                llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client"),
             ) as anthropic_client,
         ):
             summary = _run(book, "--no-haiku", "--pages", "1", expected_status=1)
@@ -838,7 +842,7 @@ def test_backfill_existing_haiku_page() -> None:
 
         with (
             patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             summary = _run(book, expected_status=1)
             repeated = _run(book, expected_status=1)
@@ -985,13 +989,33 @@ def test_missing_key() -> None:
         book = _make_book(tmp)
         with (
             patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
-            patch.object(rebuild.os, "environ", {}),
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.os, "environ", {}),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             summary = _run(book)
         assert load_dotenv.call_count == 2
         assert summary["fallback"] == [{"page": "0001L", "reason": "API キーがありません"}]
-        assert any("API キーがない" in note for note in summary["warnings"])
+        assert summary["warnings"] == ["Haiku を呼べないため画像のページを作ります（API キーがありません）"]
+
+
+def test_unavailable_cli_stops_calls_after_first_page() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        first, second = "0001L", "0001R"
+        (book / "pages" / f"{second}.png").write_bytes((book / "pages" / f"{first}.png").read_bytes())
+        layout = json.loads((book / "layout" / f"{first}.json").read_text(encoding="utf-8"))
+        layout.update(page=second, image=f"pages/{second}.png")
+        (book / "layout" / f"{second}.json").write_text(json.dumps(layout), encoding="utf-8")
+        with (
+            patch.object(cli, "load_dotenv"),
+            patch.object(llm, "call_json", side_effect=llm.LlmUnavailable(llm.CLAUDE_LOGIN)) as request,
+        ):
+            summary = _run(book, "--llm", "claude-cli")
+        request.assert_called_once()
+        assert request.call_args.kwargs["backend"] == "claude-cli"
+        assert summary["fallback"] == [{"page": page, "reason": llm.CLAUDE_LOGIN} for page in (first, second)]
+        assert summary["warnings"] == [f"Haiku を呼べないため画像のページを作ります（{llm.CLAUDE_LOGIN}）"]
+        assert summary["llm_backend"] is None and summary["cost_usd"] == 0.0
 
 
 def _write_saved_meta(path: Path, **overrides) -> None:
@@ -1022,8 +1046,8 @@ def test_reuse_without_key() -> None:
         )
         with (
             patch.object(cli, "load_dotenv", return_value=None) as load_dotenv,
-            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": ""}),
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.os, "environ", {"ANTHROPIC_API_KEY": ""}),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
             patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
         ):
             summary = _run(book, "--force", "--reuse", "--max-edge", "234")
@@ -1041,6 +1065,8 @@ def test_reuse_without_key() -> None:
         assert json.loads(saved.read_text(encoding="utf-8")) == data
         html = html_path.read_text(encoding="utf-8")
         assert '<meta name="rebuild" content="haiku">' in html
+        saved_meta = json.loads(saved.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        assert rebuild._parse_rebuild_meta(html).haiku_response == saved_meta["response_sha256"]
         assert re.search(r'<p class="li" data-block="\d+" data-orig="[\d.]+ [\d.]+" data-orig-x="[\d.]+">テスト</p>', html)
         assert "padding: 0.85mm" in html
         (figure_path,) = (book / "figures").glob("0001L-fig1-*.jpg")
@@ -1074,8 +1100,8 @@ def test_reuse_rebuilds_response_without_text_and_reports_code_difference() -> N
         client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))
         with (
             patch.object(cli, "load_dotenv", return_value=None),
-            patch.object(rebuild.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
-            patch.object(rebuild.anthropic, "Anthropic", return_value=client) as anthropic_client,
+            patch.object(llm.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(llm.anthropic, "Anthropic", return_value=contextlib.nullcontext(client)) as anthropic_client,
         ):
             summary = _run(book, "--reuse")
             reused = _run(book, "--force", "--reuse")
@@ -1099,8 +1125,8 @@ def test_reuse_rejects_missing_or_invalid_meta() -> None:
         meta_path = html_dir / "0001L.haiku.meta.json"
         with (
             patch.object(cli, "load_dotenv", return_value=None),
-            patch.object(rebuild.os, "environ", {}),
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.os, "environ", {}),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             missing = _run(book, "--force", "--reuse")
             _write_saved_meta(meta_path)
@@ -1138,8 +1164,8 @@ def test_reuse_rejects_changed_response() -> None:
         saved.write_bytes(b'{"blocks": []}\r\n')
         with (
             patch.object(cli, "load_dotenv", return_value=None),
-            patch.object(rebuild.os, "environ", {}),
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.os, "environ", {}),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             summary = _run(book, "--reuse")
         assert summary["reused"] == summary["rebuilt"] == summary["failed"] == []
@@ -1164,8 +1190,8 @@ def test_reuse_rejects_changed_inputs() -> None:
         assert ok
         with (
             patch.object(cli, "load_dotenv", return_value=None),
-            patch.object(rebuild.os, "environ", {}),
-            patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+            patch.object(llm.os, "environ", {}),
+            patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
         ):
             changed_bytes = changed_png.tobytes()
             page_path.write_bytes(changed_bytes)
@@ -1235,8 +1261,8 @@ def _reuse_book(tmp: str, box: list[int]) -> tuple[Path, Path]:
 def _run_reuse(book: Path, *, expected_status: int = 0) -> dict:
     with (
         patch.object(cli, "load_dotenv", return_value=None),
-        patch.object(rebuild.os, "environ", {}),
-        patch.object(rebuild.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
+        patch.object(llm.os, "environ", {}),
+        patch.object(llm.anthropic, "Anthropic", side_effect=AssertionError("unexpected API client")),
     ):
         return _run(book, "--force", "--reuse", "--max-edge", "234", expected_status=expected_status)
 
@@ -1328,6 +1354,7 @@ if __name__ == "__main__":
     test_rebuilds_when_only_orientation_changes()
     test_rejects_unverified_layout_source()
     test_missing_key()
+    test_unavailable_cli_stops_calls_after_first_page()
     test_reuse_without_key()
     test_reuse_rebuilds_response_without_text_and_reports_code_difference()
     test_reuse_rejects_missing_or_invalid_meta()

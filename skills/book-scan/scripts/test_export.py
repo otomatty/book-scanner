@@ -20,6 +20,7 @@ from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import export  # noqa: E402
+import ledger  # noqa: E402
 import page_input  # noqa: E402
 from test_cli import assert_summary  # noqa: E402
 
@@ -69,7 +70,7 @@ def test_check_html_input() -> None:
 
 def test_rebuild_guidance() -> None:
     args = SimpleNamespace(book="sample", books_dir=None)
-    command = "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002 --force"
+    command = "uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0001,0002 --force"
     guidance = export.rebuild_guidance(args, ["0001L", "0001R", "0002"])
     assert command in guidance
     assert "--books-dir" not in guidance
@@ -78,6 +79,12 @@ def test_rebuild_guidance() -> None:
     assert command in guidance
     assert "export と同じ --books-dir を付けてください" in guidance
     assert args.books_dir not in guidance
+
+
+def test_rebuild_guidance_for_book_id_starting_with_hyphen() -> None:
+    args = export.parse_args(["--book=-sample"])
+    guidance = export.rebuild_guidance(args, ["0001L"])
+    assert "uv run skills/book-scan/scripts/rebuild.py --book=-sample --pages 0001 --force" in guidance
 
 
 def test_page_overflow_in_chromium() -> None:
@@ -194,7 +201,7 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
         assert summary["missing"] == []
         assert summary["stale"] == ["0003R"]
         assert summary["unrecorded"] == ["0004"]
-        assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001 --force" in summary["error"]
+        assert "uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0001 --force" in summary["error"]
         assert any(note.startswith("0002:") and "差し替えた" in note for note in summary["warnings"])
 
 
@@ -261,6 +268,25 @@ def test_export_pages_record() -> None:
         assert json.loads(output.getvalue())["stale"] == ["0003L"]
         assert pdf.read_bytes() == original_pdf and record_path.read_bytes() == original_record
 
+        _write_fallback_fixture(book, "0003L", _write_page_inputs(book, "0003L"), replacement=True)
+        ledger.record_readings(book, [
+            (page_id[:4], page_id[4:], "capture", ledger.make_reading("ok", text=number, confidence=0.9))
+            for page_id, number in zip(sources, ("20", "22", "21"), strict=True)
+        ])
+        page.reset_mock()
+        page.evaluate.side_effect = [False, True]
+        output = io.StringIO()
+        with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), redirect_stdout(output):
+            assert export.main(args) == 0, output.getvalue()
+        assert json.loads(output.getvalue())["pages"] == ["0001L", "0003L", "0002R"]
+        reordered = json.loads(record_path.read_text(encoding="utf-8"))
+        assert reordered["pages"] == [expected[0], expected[2], expected[1]]
+        assert len(PdfReader(pdf).pages) == 3
+        assert page.goto.call_args_list == [
+            call((book / "html" / f"{name}.html").resolve().as_uri())
+            for name in ("0001L", "0003L", "0003L.fallback", "0002R")
+        ]
+
 
 def test_fallback_with_missing_jpeg_or_outdated_meta_is_stale() -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -280,7 +306,7 @@ def test_fallback_with_missing_jpeg_or_outdated_meta_is_stale() -> None:
                 assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
             summary = json.loads(output.getvalue())
             assert summary["stale"] == ["0001"]
-            assert "rebuild.py --book sample --pages 0001 --force" in summary["error"]
+            assert "rebuild.py --book=sample --pages 0001 --force" in summary["error"]
             assert not (book / "pdf").exists()
 
 
@@ -322,7 +348,7 @@ def test_invalid_inputs_preserve_existing_pdf() -> None:
             expected_status = "stale" if problem in ("image_changed", "layout_invalid") else problem
             for status in ("missing", "stale", "unrecorded"):
                 assert summary[status] == (["0002"] if status == expected_status else [])
-            assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0002 --force" in summary["error"]
+            assert "uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0002 --force" in summary["error"]
             assert "export と同じ --books-dir を付けてください" in summary["error"]
             assert ("ocr.py" in summary["error"]) == (problem != "unrecorded")
             assert tmp not in output.getvalue()
@@ -464,6 +490,7 @@ if __name__ == "__main__":
     test_overflow_and_exit_code()
     test_check_html_input()
     test_rebuild_guidance()
+    test_rebuild_guidance_for_book_id_starting_with_hyphen()
     test_page_overflow_in_chromium()
     test_clipped_pages_preserve_existing_pdf()
     test_export_pages_record()

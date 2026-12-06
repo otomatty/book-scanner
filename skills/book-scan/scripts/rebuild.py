@@ -10,29 +10,26 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import math
-import os
 import re
 import sys
 import tempfile
 import time
 import unicodedata
-from datetime import datetime
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
 
-import anthropic
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import llm  # noqa: E402
 import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
@@ -47,8 +44,6 @@ FALLBACK_SMOOTH_SIGMA = 1.0
 FALLBACK_BLACK_LEVEL = 40
 FALLBACK_WHITE_LEVEL = 215
 FALLBACK_JPEG_QUALITY = 85
-HAIKU_USD_PER_MTOK_IN = 0.10
-HAIKU_USD_PER_MTOK_OUT = 0.50
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 ALNUM_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
 ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
@@ -220,28 +215,8 @@ OCR_CSS = """\
 """
 
 
-def _response_text(response) -> str:
-    parts = []
-    for block in getattr(response, "content", None) or []:
-        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-        if kind == "text":
-            parts.append(block["text"] if isinstance(block, dict) else block.text)
-    return "".join(parts)
-
-
-def _usage_tokens(response) -> tuple[int, int]:
-    usage = getattr(response, "usage", None)
-
-    def number(name: str) -> int:
-        if isinstance(usage, dict):
-            return int(usage.get(name) or 0)
-        return int(getattr(usage, name, 0) or 0)
-
-    return number("input_tokens"), number("output_tokens")
-
-
 def cost_usd(input_tokens: int, output_tokens: int) -> float:
-    return round((input_tokens * HAIKU_USD_PER_MTOK_IN + output_tokens * HAIKU_USD_PER_MTOK_OUT) / 1_000_000, 6)
+    return llm.cost_usd(input_tokens, output_tokens)
 
 
 def valid_blocks(data: object) -> bool:
@@ -302,71 +277,28 @@ def ocr_prompt(lines: list[dict], width: int, height: int, scale: float) -> str:
 
 
 def request_haiku(
-    client, jpeg: bytes, prompt: str, book: Path, page_id: str, model: str, effort: str,
-    image_meta: dict,
-) -> tuple[dict | None, str, int, int]:
-    started = time.perf_counter()
-    try:
-        response = client.messages.create(
-            model=model,
-            max_tokens=16000,
-            output_config={"effort": effort, "format": {"type": "json_schema", "schema": SCHEMA}},
-            system=SYSTEM_PROMPT,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": base64.standard_b64encode(jpeg).decode("ascii"),
-                    }},
-                    {"type": "text", "text": prompt},
-                ],
-            }],
-        )
-    except anthropic.RateLimitError:
-        return None, "Haiku のレート制限", 0, 0
-    except anthropic.APIStatusError as exc:
-        return None, f"Haiku の API が状態 {exc.status_code} を返しました", 0, 0
-    except anthropic.APIConnectionError:
-        return None, "Haiku に接続できませんでした", 0, 0
+    args: argparse.Namespace, jpeg: bytes, prompt: str, book: Path, page_id: str,
+) -> llm.LlmResult:
+    return llm.call_json(
+        prompt=prompt, images=[jpeg], schema=SCHEMA, system=SYSTEM_PROMPT, purpose="rebuild",
+        backend=args.llm, model=args.model, effort=args.effort, max_output_tokens=16000,
+        timeout_s=600.0, usage_path=book / "usage.jsonl", page=page_id,
+    )
 
-    elapsed = time.perf_counter() - started
-    in_tok, out_tok = _usage_tokens(response)
-    stop_reason = response.stop_reason
-    with (book / "usage.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps({
-            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "stage": "rebuild",
-            "page": page_id,
-            "model": model,
-            "effort": effort,
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
-            "cost_usd": cost_usd(in_tok, out_tok),
-            "elapsed_s": round(elapsed, 3),
-            "stop_reason": stop_reason,
-        }, ensure_ascii=False) + "\n")
-    if stop_reason in ("refusal", "max_tokens"):
-        return None, stop_reason, in_tok, out_tok
-    content = _response_text(response)
-    try:
-        data = json.loads(content)
-    except ValueError:
-        return None, "Haiku の応答を JSON として読めませんでした", in_tok, out_tok
-    if not valid_blocks(data):
-        return None, "Haiku の応答がスキーマに合いませんでした", in_tok, out_tok
-    html_dir = book / "html"
+
+def _save_response(html_dir: Path, page_id: str, result: llm.LlmResult, effort: str, image_meta: dict) -> str:
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    content = result.raw.encode("utf-8")
+    response_sha256 = hashlib.sha256(content).hexdigest()
     meta = json.dumps({
-        **image_meta, "model": model, "effort": effort,
-        "response_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        **image_meta, "model": result.model, "effort": effort, "backend": result.backend,
+        "response_sha256": response_sha256,
     })
-    # Publish metadata last so an interrupted write cannot leave old coordinates in use.
+    # メタデータは最後に書き、中断時に古い座標を使わないようにする。
     meta_path.unlink(missing_ok=True)
-    _write_text(html_dir / f"{page_id}.haiku.json", content)
+    _write_bytes(html_dir / f"{page_id}.haiku.json", content)
     _write_text(meta_path, meta)
-    return data, "", in_tok, out_tok
+    return response_sha256
 
 
 def source_box(box: list[int], scale: float, width: int, height: int) -> tuple[int, int, int, int]:
@@ -692,7 +624,7 @@ def _running_rows(indices: list[int], blocks: list[dict], bounds: list[tuple[int
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
-    rebuild_input: str | None = None,
+    rebuild_input: str | None = None, response_sha256: str | None = None,
 ) -> str:
     lines = {line["id"]: line for line in layout["lines"]}
     placed = set()
@@ -874,7 +806,10 @@ def render_haiku(
     style = _page_style(padding, font_size)
     if measured_pitch is not None:
         style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"
-    return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
+    extra_meta = (("haiku-response", response_sha256),) if response_sha256 is not None else ()
+    return _document(
+        width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input, extra_meta=extra_meta,
+    )
 
 
 def _normalize_code(text: str) -> str:
@@ -1014,6 +949,7 @@ def _write_bytes(path: Path, content: bytes) -> None:
 def _read_saved_response(
     html_dir: Path, page_id: str, width: int, height: int, input_hashes: dict[str, str],
 ) -> tuple[dict | None, float, str]:
+    """第 3 要素は、成功時は読み込んだ応答の SHA-256、失敗時は理由。"""
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
     invalid_meta = "保存済み Haiku 応答のメタデータが壊れています"
     try:
@@ -1045,14 +981,15 @@ def _read_saved_response(
     path = html_dir / f"{page_id}.haiku.json"
     try:
         content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != meta["response_sha256"]:
+        response_sha256 = hashlib.sha256(content).hexdigest()
+        if response_sha256 != meta["response_sha256"]:
             return None, 1.0, "保存済み Haiku 応答の本文のハッシュが一致しません"
         data = json.loads(content.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None, 1.0, "保存済み Haiku 応答を読めませんでした"
     if not valid_blocks(data):
         return None, 1.0, "保存済み Haiku 応答がスキーマに合いませんでした"
-    return data, float(meta["scale"]), ""
+    return data, float(meta["scale"]), response_sha256
 
 
 class RebuildMetaParser(HTMLParser):
@@ -1061,6 +998,7 @@ class RebuildMetaParser(HTMLParser):
         self.haiku = False
         self.rebuild_input: str | None = None
         self.fallback_image: str | None = None
+        self.haiku_response: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta":
@@ -1071,6 +1009,8 @@ class RebuildMetaParser(HTMLParser):
                 self.rebuild_input = meta.get("content")
             if meta.get("name") == "fallback-image":
                 self.fallback_image = meta.get("content")
+            if meta.get("name") == "haiku-response":
+                self.haiku_response = meta.get("content")
 
 
 def _parse_rebuild_meta(html: str) -> RebuildMetaParser:
@@ -1127,9 +1067,9 @@ def run(args: argparse.Namespace) -> int:
     pages = _page_ids(pages_dir, numbers, notes)
     html_dir = book / "html"
     skipped, fallback_written = [], []
-    client = None
-    client_checked = args.no_haiku
-    reason = "--no-haiku"
+    disabled_reason = "--no-haiku" if args.no_haiku else None
+    llm_backend = None
+    costs = []
 
     if pages:
         html_dir.mkdir(parents=True, exist_ok=True)
@@ -1174,32 +1114,42 @@ def run(args: argparse.Namespace) -> int:
         try:
             scale = 1.0
             data = None
+            response_sha256 = None
             if args.reuse and not args.no_haiku:
-                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height, input_hashes)
-                if cache_note:
-                    notes.append(f"{page_id}: {cache_note}")
-            used_saved = data is not None
-            if not used_saved and not client_checked:
-                cli.load_dotenv()
-                if os.environ.get("ANTHROPIC_API_KEY", "").strip():
-                    client = anthropic.Anthropic()
+                data, scale, digest_or_reason = _read_saved_response(html_dir, page_id, width, height, input_hashes)
+                if data is None:
+                    notes.append(f"{page_id}: {digest_or_reason}")
                 else:
-                    reason = "API キーがありません"
-                    notes.append("API キーがないため画像のページを作ります")
-                client_checked = True
-            fallback_reason = reason
-            if not used_saved and client is not None:
+                    response_sha256 = digest_or_reason
+            used_saved = data is not None
+            fallback_reason = disabled_reason
+            if not used_saved and disabled_reason is None:
                 jpeg, sent_width, sent_height, scale = prepare_image(image, args.max_edge)
                 prompt = ocr_prompt(layout["lines"], sent_width, sent_height, scale)
-                data, fallback_reason, in_tok, out_tok = request_haiku(
-                    client, jpeg, prompt, book, page_id, args.model, args.effort,
-                    {
+                try:
+                    result = request_haiku(args, jpeg, prompt, book, page_id)
+                except llm.LlmUnavailable as exc:
+                    disabled_reason = fallback_reason = str(exc)
+                    notes.append(f"Haiku を呼べないため画像のページを作ります（{exc}）")
+                    result = None
+                except llm.LlmError as exc:
+                    fallback_reason = str(exc)
+                    result = exc
+                else:
+                    if valid_blocks(result.data):
+                        data = result.data
+                    else:
+                        fallback_reason = llm.INVALID_SCHEMA
+                if result is not None:
+                    input_tokens += result.usage["input_tokens"] or 0
+                    output_tokens += result.usage["output_tokens"] or 0
+                    costs.append(result.cost_usd or 0)
+                    llm_backend = result.backend or llm_backend
+                if isinstance(result, llm.LlmResult) and data is not None:
+                    response_sha256 = _save_response(html_dir, page_id, result, args.effort, {
                         "sent_width": sent_width, "sent_height": sent_height, "scale": scale,
                         "page_width": width, "page_height": height, **input_hashes,
-                    },
-                )
-                input_tokens += in_tok
-                output_tokens += out_tok
+                    })
             fallback_path = html_path.with_suffix(".fallback.html")
             jpg_path = html_path.with_suffix(".fallback.jpg")
             if data is None:
@@ -1211,6 +1161,7 @@ def run(args: argparse.Namespace) -> int:
                 )
                 html = render_haiku(
                     page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
+                    response_sha256=response_sha256,
                 )
                 _write_fallback(fallback_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
                 _write_text(html_path, html)
@@ -1224,7 +1175,7 @@ def run(args: argparse.Namespace) -> int:
             continue
         if data is None:
             fallback.append({"page": page_id, "reason": fallback_reason})
-            if not args.no_haiku:
+            if disabled_reason is None:
                 notes.append(f"{page_id}: 画像のページを作りました（{fallback_reason}）")
         else:
             rebuilt.append(page_id)
@@ -1237,7 +1188,7 @@ def run(args: argparse.Namespace) -> int:
         "rebuild", args.book, started, pages=pages, rebuilt=rebuilt, reused=reused,
         fallback=fallback, fallback_written=fallback_written, skipped=skipped, failed=failed,
         review=review, figures=figures, input_tokens=input_tokens, output_tokens=output_tokens,
-        cost_usd=cost_usd(input_tokens, output_tokens), warnings=notes,
+        cost_usd=round(math.fsum(costs), 6), llm_backend=llm_backend, warnings=notes,
         error="HTML の再現に失敗したページがあります" if failed else None,
     )
 
@@ -1253,6 +1204,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-edge", type=int, default=2576, help="送信画像の長辺の上限（既定: %(default)s px）")
     parser.add_argument("--effort", default="medium", help="Haiku の effort（既定: %(default)s）")
     parser.add_argument("--no-haiku", action="store_true", help="画像に透明な OCR テキストを重ねる")
+    llm.add_llm_args(parser)
     args = parser.parse_args(argv)
     if args.max_edge < 1:
         parser.invalid("--max-edge には正の整数を指定してください")
