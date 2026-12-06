@@ -1189,3 +1189,139 @@ def test_pending_reads_old_form(tmp_path):
     assert app.read_pending(path) == {"finalize": True, "shots": []}
     library = app.App(tmp_path, book="one")
     assert library.finalize_pending("one") is True and library.pending_shots("one") == []
+
+
+def pending_now(path):
+    file = path / "logs" / "app_pending.json"
+    return read_pending_file(path) if file.exists() else None
+
+
+def test_pending_written_before_start_for_batch_and_finalize(tmp_path, fake_process, monkeypatch):
+    # 始める前に書く: 実行中（プロセスごと落ちても）に shots と finalize が残っている。
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert pending_now(path)["shots"] == ["0001"] and pending_now(path)["finalize"] is False
+    processor.finalize()
+    assert pending_now(path)["finalize"] is True
+    fake_process.gate.touch()
+    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_until(lambda: pending_now(path) is None)
+    processor.close(5)
+
+
+def test_pending_finalize_kept_on_failure_and_cleared_on_success(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    path = tmp_path / "one"
+    make_raw(path, "0005")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    assert pending_now(path)["finalize"] is True and pending_now(path)["shots"] == []
+    assert processor.close(5) == NOTHING_LEFT
+    assert read_pending_file(path)["finalize"] is True
+    # 成功すると finalize だけ外れ、待っている撮影は残る。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    app.Processor("one", tmp_path).update_pending(add=["0005"])
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["done_batches"] == 1)
+    wait_until(lambda: pending_now(path) == {**read_pending_file(path), "finalize": False, "shots": ["0005"]})
+    processor.close(5)
+
+
+def test_pending_finalize_kept_on_oserror_and_no_summary(tmp_path):
+    path = tmp_path / "one"
+    path.mkdir()
+    for name, command in (
+            ("oserror", lambda book, books_dir, pages=None: ["/nonexistent/definitely-missing"]),
+            ("nosummary", lambda book, books_dir, pages=None: [sys.executable, "-c", "print('x')"])):
+        warnings = []
+        processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
+        processor.finalize()
+        wait_until(lambda: processor.status()["failed_batches"] == 1)
+        assert pending_now(path)["finalize"] is True, name
+        assert len(warnings) == 1
+        processor.close(5)
+        assert read_pending_file(path)["finalize"] is True
+
+
+def test_pending_finalize_kept_when_terminated_or_waiting(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"])
+    assert processor.close(0.3) == {"shots": 0, "finalize": True}
+    assert read_pending_file(path)["finalize"] is True
+
+
+def test_pending_batch_oserror_and_no_summary_keep_shots(tmp_path):
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    for command in (lambda book, books_dir, pages=None: ["/nonexistent/definitely-missing"],
+                    lambda book, books_dir, pages=None: [sys.executable, "-c", "print('x')"]):
+        processor = app.Processor("one", tmp_path, command=command, warn=lambda message: None)
+        processor.enqueue(["0001", "0002"])
+        wait_until(lambda: processor.status()["failed_batches"] == 1)
+        assert read_pending_file(path)["shots"] == ["0001", "0002"]
+        processor.close(5)
+
+
+def test_pending_batch_success_removes_only_its_shots(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.update_pending(add=["0003"], finalize=True)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0002"])
+    fake_process.gate.touch()
+    wait_until(lambda: processor.status()["done_batches"] == 2)
+    # 別に待っていた 0003 と finalize は残る。
+    assert read_pending_file(path)["shots"] == ["0003"] and read_pending_file(path)["finalize"] is True
+    processor.close(5)
+
+
+def test_pending_discard_removes_shot(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert read_pending_file(path)["shots"] == ["0001", "0002"]
+    (path / "raw" / "0002.jpg").unlink()
+    processor.discard(["0002"])
+    assert read_pending_file(path)["shots"] == ["0001"]
+    fake_process.gate.touch()
+    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    assert read_pending_file(path)["shots"] == ["0001"]
+    processor.close(5)
+    # 待ち行列の撮影の取り消しは、新しい記録に入らない。
+    processor = app.Processor("one", tmp_path, command=fake_process.command)
+    processor.update_pending(add=["0001"])
+    processor.discard(["0001"])
+    assert pending_now(path) is None
+
+
+def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    make_raw(tmp_path / "one", "0001")
+
+    def broken(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app, "write_json", broken)
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["done_batches"] == 1)
+    assert processor.status()["failed_batches"] == 0 and len(warnings) >= 1
+    assert all(w.startswith("app_pending.json に書けませんでした") for w in warnings)
+    processor.close(5)

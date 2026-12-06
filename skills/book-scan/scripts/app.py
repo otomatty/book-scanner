@@ -338,6 +338,8 @@ class Processor:
             later = self.running and not self.running_full and bool(shots.intersection(self.batch))
             if later:
                 self.purge_after = True
+        # 取り消した撮影は、残りの記録から外す（実行中のバッチにあっても）。
+        self.update_pending(remove=shots)
         if not later:
             self._purge()
 
@@ -374,6 +376,11 @@ class Processor:
             if self.closing or self.full:
                 return
             self.full = True
+        # 待ちに入れた時点で記録する（アプリが落ちても仕上げが残る）。
+        self.update_pending(finalize=True)
+        with self.changed:
+            if self.closing:
+                return
             self._start_thread()
             self.changed.notify_all()
 
@@ -399,8 +406,12 @@ class Processor:
                 self.step = STEPS[0]
                 self.terminated = False
             try:
+                # 始める前に記録し、成功したときだけ外す（プロセスごと落ちても残る）。
                 if shots is None:
+                    self.update_pending(finalize=True)
                     self._purge()
+                else:
+                    self.update_pending(add=shots)
                 self._run(shots)
             finally:
                 purge = False
@@ -469,13 +480,16 @@ class Processor:
                 self.last_error = reason
         if succeeded:
             if shots is None:
-                with suppress(OSError):
-                    self.pending_path().unlink(missing_ok=True)
+                self.update_pending(finalize=False)
             else:
                 self.update_pending(remove=shots)
             return
+        # 失敗しても、始める前に書いた記録（仕上げ・撮影）がそのまま残る。
+        # 取り消された撮影は入れない（update_pending は raw のあるものだけ入れる）。
         if shots is not None:
-            self.update_pending(add=shots)
+            with self.changed:
+                keep = [shot for shot in shots if shot not in self.discarded]
+            self.update_pending(add=keep)
         prefix = f"{step} で止まりました: "
         detail = reason[len(prefix):] if reason.startswith(prefix) else reason
         self.warn(f"裏の処理が {step} で止まりました: {detail}")
