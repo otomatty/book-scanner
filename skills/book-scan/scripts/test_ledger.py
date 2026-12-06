@@ -377,6 +377,22 @@ def test_record_visit_and_remove_shot() -> None:
         assert not ledger.bookmark(book)["visited"]
 
 
+def test_record_retake_clears_only_matching_visit() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        ledger.ensure_shot(book, "0001", ["L"])
+        ledger.ensure_shot(book, "0002", ["L"])
+        visit = ledger.record_visit(book, "0001")["visit"]
+
+        ledger.record_retake(book, "0002")
+        assert ledger.load(book)["visit"] == visit
+        assert ledger.bookmark(book)["visited"] is True
+
+        ledger.record_retake(book, "0001")
+        assert "visit" not in ledger.load(book)
+        assert ledger.bookmark(book)["visited"] is False
+
+
 def test_invalid_visit() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory)
@@ -776,6 +792,7 @@ if __name__ == "__main__":
     test_retake_replaces_page_sides()
     test_sessions_and_bookmark_with_legacy_ledger()
     test_record_visit_and_remove_shot()
+    test_record_retake_clears_only_matching_visit()
     test_invalid_visit()
     test_visit_latest_can_precede_ledger_registration()
     test_clear_visit()

@@ -973,6 +973,51 @@ def test_retake_discards_visits_to_removed_shot():
         assert "visit" not in ledger.load(book)
 
 
+def test_retake_clears_saved_visit():
+    for pagenum in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            reader = FakePagenumReader((22, 23), (24, 25)) if pagenum else None
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=pagenum, pagenum_reader=reader)
+            image = spread()
+            detector = FakeDetector([
+                FakeDecision("captured", True), FakeDecision("captured", True),
+                FakeDecision("same_page", match="0001"),
+            ], small_shape=downscale(image).shape)
+
+            def frames():
+                yield image
+                yield image
+                wait_for_shots(scanner, 2)
+                if pagenum:
+                    with scanner.changed:
+                        assert scanner.changed.wait_for(
+                            lambda: scanner.ledger is not None and "0002" in scanner.ledger["shots"], timeout=5,
+                        )
+                else:
+                    ledger.ensure_shot(book, "0001", ["L"])
+                    scanner._update_ledger(ledger.ensure_shot(book, "0002", ["L"]))
+
+                yield image
+                with scanner.changed:
+                    assert scanner.changed.wait_for(lambda: scanner.visits == ["0001"], timeout=5)
+                assert ledger.load(book)["visit"]["shot"] == "0001"
+                assert ledger.bookmark(book)["visited"] is True
+                assert scanner.retake() == {"retaken": True, "count": 1}
+                assert ledger.load(book)["visit"]["shot"] == "0001"
+                assert scanner.retake() == {"retaken": True, "count": 0}
+
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+            scanner._close_pagenum()
+            assert scanner.error is None, scanner.error
+            assert scanner.summary()["retaken"] == ["0002.jpg", "0001.jpg"]
+            assert (scanner.raw_dir / "_retake" / "0001.jpg").is_file()
+            assert "visit" not in ledger.load(book), pagenum
+            bookmark = ledger.bookmark(book)
+            assert bookmark["visited"] is False
+            assert scanner.status()["ledger"]["bookmark"] == bookmark
+
+
 def test_retake_during_save():
     with tempfile.TemporaryDirectory() as tmp:
         scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
@@ -1356,6 +1401,7 @@ if __name__ == "__main__":
     test_failed_and_evicted_features_can_be_requested_again()
     test_retake_saved()
     test_retake_discards_visits_to_removed_shot()
+    test_retake_clears_saved_visit()
     test_retake_during_save()
     test_recording_retake()
     test_recording_overflow()

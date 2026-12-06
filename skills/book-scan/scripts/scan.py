@@ -362,6 +362,10 @@ class Scanner:
             ]
             self.save_queue.clear()
             self.save_queue.extend(remaining)
+            if (self.pagenum_worker is None and self.ledger is not None
+                    and self.ledger.get("visit", {}).get("shot") == name):
+                self.save_queue.append(ClearVisit())
+                self.changed.notify_all()
             if self.last_visit is not None and self.last_visit.name == name:
                 self.last_visit = None
             if self.visit_pending is not None and self.visit_pending.name == name:

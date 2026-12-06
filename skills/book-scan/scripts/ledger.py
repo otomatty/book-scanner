@@ -789,12 +789,14 @@ def ensure_shot(book_dir: Path, shot: str, sides: list[str], *, session: str | N
 
 
 def record_retake(book_dir: Path, shot: str) -> dict:
-    """撮り直す前の読み取りを履歴に移す。"""
+    """撮り直す前の読み取りを履歴に移し、その撮影への訪問を解除する。"""
     def change(ledger: dict, now: str) -> None:
         entry = _ensure(ledger["shots"], shot, (), now)
         readings = {side: page["readings"] for side, page in entry["sides"].items()}
         entry["retakes"].append({"at": _now(timespec="microseconds"), "readings": readings})
         entry["sides"] = {}
+        if ledger.get("visit", {}).get("shot") == shot:
+            del ledger["visit"]
 
     return _change(book_dir, change)
 
