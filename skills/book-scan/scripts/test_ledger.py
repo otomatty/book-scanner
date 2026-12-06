@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ledger
+import page_input
 import rebuild
 from test_cli import assert_summary
 from test_issues import block, line, make_page
@@ -460,9 +461,44 @@ def test_refresh_from_results() -> None:
         (book / "layout" / "0013.json").write_text("{", encoding="utf-8")
         (book / "layout" / "0012R.json").unlink()
         updated, _ = ledger.refresh_from_results(book)
-        assert set(updated["shots"]["0012"]["sides"]["L"]["readings"]) == {"capture", "ocr"}
+        assert updated["shots"]["0012"]["sides"]["L"]["readings"] == {"capture": capture}
         assert updated["shots"]["0012"]["sides"]["R"]["readings"] == {}
-        assert updated["shots"]["0013"]["sides"][""]["readings"]["ocr"] == top
+        assert updated["shots"]["0013"]["sides"][""]["readings"] == {}
+
+
+def test_refresh_discards_readings_for_unverified_layout() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        shot = "0012"
+        image = book / "pages" / f"{shot}.png"
+        layout_path = book / "layout" / f"{shot}.json"
+        capture = _reading("24", 0.8)
+        ledger.record_reading(book, shot, "", "capture", capture)
+        lines = [line("top", "30", [2, 1, 20, 10], 0.99)]
+        blocks = [block("page_number", text="31")]
+
+        for unverified in ("changed_image", "missing_source", "unreadable_image"):
+            make_page(book, shot, lines, blocks)
+            valid, _ = ledger.refresh_from_results(book)
+            page, = valid["derived"]["pages"]
+            assert (page["number"], page["source"]) == (30, "ocr")
+            assert set(valid["shots"][shot]["sides"][""]["readings"]) == {"capture", "ocr", "haiku"}
+
+            if unverified == "changed_image":
+                image.write_bytes(image.read_bytes() + b"changed")
+            if unverified == "missing_source":
+                layout = json.loads(layout_path.read_text(encoding="utf-8"))
+                del layout["source"]
+                layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            if unverified == "unreadable_image":
+                with patch.object(page_input, "page_sha256", side_effect=PermissionError):
+                    refreshed, _ = ledger.refresh_from_results(book)
+            else:
+                refreshed, _ = ledger.refresh_from_results(book)
+
+            assert refreshed["shots"][shot]["sides"][""]["readings"] == {"capture": capture}
+            page, = refreshed["derived"]["pages"]
+            assert (page["number"], page["source"]) == (24, "capture")
 
 
 def test_refresh_replaces_page_sides_only_for_shots_with_images() -> None:
@@ -611,6 +647,7 @@ if __name__ == "__main__":
     test_stale_lock_and_saved_derived()
     test_book_order()
     test_refresh_from_results()
+    test_refresh_discards_readings_for_unverified_layout()
     test_refresh_replaces_page_sides_only_for_shots_with_images()
     test_refresh_does_not_restore_results_after_concurrent_retake()
     test_refresh_recovers_broken_ledger()
