@@ -28,8 +28,9 @@ const dateLabel = (value, full = false) => {
   return full ? `${date.getFullYear()}/${day}` : day;
 };
 const query = params => new URLSearchParams(params).toString();
-const hash = (scene, book, session, page) => "#" + query({
+const hash = (scene, book, session, page, extra) => "#" + query({
   scene, ...(book ? { book } : {}), ...(session ? { session } : {}), ...(page ? { page } : {}),
+  ...(extra || {}),
 });
 const button = (action, label, kind = "", book = "", extra = "") =>
   `<button type="button" data-action="${action}" data-book="${escape(book)}" class="${kind}" aria-label="${escape(label)}" ${extra}>${escape(label)}</button>`;
@@ -55,6 +56,9 @@ let pendingHash = false;
 let quitting = false;
 let review = null;
 let noteTimer;
+let capture = null;
+let captureIntent = false;
+let returnTimer;
 
 class RequestError extends Error {}
 
@@ -209,11 +213,17 @@ function shelf({ books, default_id }) {
   </section>`, true);
 }
 
+function fillButton(book, after, before) {
+  return button("fill", "今開いて撮り足す", "plain", book,
+    `data-after="${escape(after)}" data-before="${escape(before ?? "")}"`);
+}
+
 function closeView(item) {
   const missing = item.missing.length
     ? `<ul class="missing-list">${item.missing.map(gap =>
       `<li><strong>${escape(gap.label)}</strong><p>${escape(gap.message)}</p>
-      ${gap.cause === "double_turn" && !gap.message?.includes("2 枚同時") ? "<p>2 枚同時にめくった可能性</p>" : ""}</li>`).join("")}</ul>`
+      ${gap.cause === "double_turn" && !gap.message?.includes("2 枚同時") ? "<p>2 枚同時にめくった可能性</p>" : ""}
+      ${gap.after_shot ? fillButton(item.book, gap.after_shot, gap.before_shot) : ""}</li>`).join("")}</ul>`
     : "<strong>なし</strong>";
   return frame(`<section class="close-page">
     ${heading("今日はここまで", `${dateLabel(item.started_at, true)} <span class="divider">／</span> ${escape(item.title)}`,
@@ -285,8 +295,11 @@ function selectPage(index, focus = false) {
   if (cell.duplicate) notes.push("同じ番号を複数撮影");
   const check = cell.review_pages?.length
     ? link(hash("review", data.id, null, cell.review_pages[0]), "確認する", "button plain") : "";
+  const fill = cell.state === "gap" && cell.after_shot
+    ? button("fill", "撮り足す", "plain", data.id,
+      `data-after="${escape(cell.after_shot)}" data-before="${escape(cell.before_shot ?? "")}"`) : "";
   document.querySelector(".page-detail").innerHTML =
-    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>${check}`;
+    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>${check}${fill}`;
   if (focus) target.focus();
 }
 
@@ -322,11 +335,12 @@ function reviewPaper(source, page, size) {
     ${size ? "" : "hidden"}>${circled(index + 1)}</button>` : "").join("");
   const id = encodeURIComponent(data.book);
   const name = encodeURIComponent(page.page);
+  const badge = page.processing ? ' <span class="badge">処理中</span>' : "";
   if (source) {
-    return `<section class="paper-panel"><h2>元ページ</h2><div class="paper paper-source">${page.has_image
+    return `<section class="paper-panel"><h2>元ページ${badge}</h2><div class="paper paper-source">${page.has_image
       ? `<img src="/book/${id}/pages/${name}.png" alt="元ページ ${escape(page.label ?? page.page)}">` : '<p class="paper-empty">元ページの画像がありません</p>'}${marks}</div></section>`;
   }
-  return `<section class="paper-panel"><h2>再現</h2><div class="paper paper-render">${page.has_html
+  return `<section class="paper-panel"><h2>再現${badge}</h2><div class="paper paper-render">${page.has_html
     ? `<iframe sandbox="allow-scripts" src="/book/${id}/html/${name}.html" title="再現 ${escape(page.label ?? page.page)}"></iframe>`
     : '<p class="paper-empty">まだ再現していません（処理中）</p>'}${marks}</div></section>`;
 }
@@ -370,6 +384,13 @@ function reviewView() {
       <span class="review-note" role="status">${escape(review.note)}</span>
       <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
     </div>
+    <dialog id="retake-confirm" aria-labelledby="retake-title"><h2 id="retake-title">撮り直し</h2>
+      <p>見開き ${escape(page.shot)}${page.spread ? `（${escape(page.spread)}）` : ""}を撮り直します。カメラの場面に移ります</p>
+      <div class="actions">
+        <button type="button" class="primary" data-action="retake-go" aria-label="進む" autofocus>進む <kbd>Enter</kbd></button>
+        <button type="button" data-action="retake-cancel" aria-label="戻る">戻る <kbd>Esc</kbd></button>
+      </div>
+    </dialog>
   </section>`);
 }
 
@@ -458,29 +479,45 @@ function reviewSelect(index) {
   }
 }
 
+function reviewRetake() {
+  const dialog = document.querySelector("#retake-confirm");
+  if (dialog && !dialog.open) dialog.showModal();
+}
+
+function reviewGoRetake() {
+  const page = review?.queue[review.index];
+  document.querySelector("#retake-confirm")?.close();
+  if (!page) return;
+  action(async () => {
+    await request("/api/review/decide", { book: data.book, page: page.page, decision: "retake" });
+    page.decision = "retake";
+    review.outcomes[page.page] = "retake";
+    captureIntent = true;
+    go("capture", data.book, null, false, null,
+      { kind: "retake", shot: page.shot, return: hash("review", data.book, null, page.page) });
+  });
+}
+
 function reviewDecide(decision) {
   if (!review || review.finished || !DECISIONS.includes(decision)) return;
+  if (decision === "retake") {
+    reviewRetake();
+    return;
+  }
   const page = review.queue[review.index];
   if (!page) return;
   action(async () => {
     await request("/api/review/decide", { book: data.book, page: page.page, decision });
     page.decision = decision;
     review.outcomes[page.page] = decision;
-    review.note = decision === "retake" ? "撮り直しは次の版で入ります" : "";
+    review.note = "";
     if (review.index + 1 >= review.queue.length) review.finished = true;
     else review.index += 1;
     review.active = 0;
     renderReview();
-    if (review.note) {
-      clearTimeout(noteTimer);
-      noteTimer = setTimeout(() => {
-        review.note = "";
-        const note = document.querySelector(".review-note");
-        if (note) note.textContent = "";
-      }, 3000);
-    }
   });
 }
+
 function readingView(info, opening = false) {
   const batch = info.mode === "batch";
   return `<main class="reading" aria-label="${batch ? "まとめて撮る" : "読書中"}">
@@ -593,23 +630,220 @@ function updateReading(info) {
   }
 }
 
-function locationScene() {
-  const params = new URLSearchParams(location.hash.slice(1));
+const SHOT_ID = /^[0-9]{4}$/;
+const RETURN_SCENE = /^#scene=(shelf|close|book|review)(&|$)/;
+const safeReturn = value => typeof value === "string" && RETURN_SCENE.test(value) ? value : "#scene=shelf";
+
+function parseScene(params) {
   const name = params.get("scene");
-  return {
-    name: ["reading", "close", "book", "review"].includes(name) ? name : "shelf",
+  const found = {
+    name: ["reading", "close", "book", "review", "capture"].includes(name) ? name : "shelf",
     book: params.get("book"), session: params.get("session"), page: params.get("page"),
   };
+  if (found.name !== "capture") return found;
+  const kind = params.get("kind");
+  const shot = params.get("shot");
+  const after = params.get("after");
+  const before = params.get("before");
+  if (!found.book || !((kind === "retake" && SHOT_ID.test(shot ?? ""))
+      || (kind === "fill" && SHOT_ID.test(after ?? "") && (!before || SHOT_ID.test(before))))) {
+    return { ...found, name: "shelf" };
+  }
+  found.extra = kind === "retake"
+    ? { kind, shot, return: safeReturn(params.get("return")) }
+    : { kind, after, ...(before ? { before } : {}), return: safeReturn(params.get("return")) };
+  return found;
 }
 
-function go(name, book, session, replace = false, page = null) {
-  const destination = hash(name, book, session, page);
+function locationScene() {
+  return parseScene(new URLSearchParams(location.hash.slice(1)));
+}
+
+function sceneKey(next) {
+  return hash(next.name, next.book, next.session, next.page, next.extra);
+}
+
+function go(name, book, session, replace = false, page = null, extra = null) {
+  const destination = hash(name, book, session, page, extra);
+  goHash(destination, replace);
+}
+
+function goHash(destination, replace = false) {
   if (destination !== location.hash) {
     if (replace) history.replaceState(null, "", destination);
     else history.pushState(null, "", destination);
   }
   pendingHash = true;
   if (!busy) syncHash();
+}
+
+
+// 撮り直し・撮り足しの場面（8-57、8-58）
+const spreadLabel = labels => !labels.length ? null
+  : labels.length === 1 ? `p.${labels[0]}` : `p.${labels[0]}–${labels[labels.length - 1]}`;
+
+function captureLabels(c, cells, pages) {
+  const labelsOf = shot => cells.filter(cell => cell.shots.includes(shot)).map(cell => String(cell.label));
+  if (c.kind === "retake") {
+    c.spread = spreadLabel(labelsOf(c.shot));
+    const reasons = {};
+    for (const page of pages.filter(row => row.shot === c.shot)) {
+      for (const kind of Object.keys(page.reasons ?? {})) reasons[kind] = true;
+      for (const item of page.items ?? []) reasons[item.kind] = true;
+    }
+    c.reasons = Object.keys(reasons).map(kind => reasonNames[kind] ?? kind);
+    return;
+  }
+  const gap = cells.filter(cell => cell.state === "gap" && cell.after_shot === c.after
+    && (cell.before_shot ?? null) === (c.before ?? null)).map(cell => String(cell.label));
+  c.gap = spreadLabel(gap);
+  const previous = labelsOf(c.after);
+  c.previous = previous.length ? previous[previous.length - 1] : null;
+  c.beforeSpread = c.before ? spreadLabel(labelsOf(c.before)) : null;
+  c.afterSpread = spreadLabel(previous);
+}
+
+async function loadCaptureContext(c) {
+  const [book, reviewed] = await Promise.allSettled([
+    request(`/api/book?${query({ book: c.book })}`), request(`/api/review?${query({ book: c.book })}`),
+  ]);
+  if (capture !== c) return;
+  captureLabels(c, book.status === "fulfilled" ? book.value.bands.flatMap(band => band.cells) : [],
+    reviewed.status === "fulfilled" ? reviewed.value.pages : []);
+  c.ready = true;
+  renderCapture(true);
+}
+
+function captureState(c) {
+  const info = c.info;
+  const result = c.result ?? (info?.result?.kind === c.kind ? info.result : null);
+  const count = c.kind === "fill" ? (result?.shots?.length ?? 0) : (info?.count ?? 0) + (c.result?.done ? 1 : 0);
+  const [title, instruction] = noticeText(info?.attention);
+  return {
+    error: c.error || result?.error || (info?.error ?? null), done: Boolean(c.result?.done),
+    ended: Boolean(c.result), count: c.kind === "retake" ? Math.min(1, count) : count,
+    armed: Boolean(info?.armed) || Boolean(c.result), opening: !c.started || (!c.result && info?.camera !== "ready"),
+    attention: title ? [title, instruction].filter(Boolean).join("　") : "",
+  };
+}
+
+function captureView() {
+  const c = capture;
+  const state = captureState(c);
+  const id = encodeURIComponent(c.book);
+  const picture = (shot, caption, alt) => `<figure><img src="/book/${id}/raw/${encodeURIComponent(shot)}.jpg"
+    alt="${escape(alt)}"><figcaption>${escape(caption)}</figcaption></figure>`;
+  const attention = `<p class="capture-attention" role="status" ${state.attention ? "" : "hidden"}>${escape(state.attention)}</p>`;
+  let text;
+  let pictures;
+  let status;
+  let stop;
+  if (c.kind === "retake") {
+    const label = c.spread ? `（${c.spread}）` : "";
+    const reasons = c.reasons?.length
+      ? `<ul class="reason-tags" aria-label="撮り直す理由">${c.reasons.map(name => `<li>${escape(name)}</li>`).join("")}</ul>` : "";
+    status = state.error ? `撮り直しを反映できませんでした: ${state.error}`
+      : state.done ? "撮れました。補正・OCR・再現をしています…"
+      : state.count ? "撮れました。反映しています…"
+      : !c.started || state.opening ? "カメラを準備しています"
+      : state.armed ? "めくりを確認しました。止まったら撮ります" : "";
+    text = `<h1>撮り直し　見開き ${escape(c.shot)}${escape(label)}</h1>
+      <p class="capture-guide">この見開きを開いてください（いま開いているページは撮りません）</p>
+      <p class="capture-status" role="status">${escape(status)}</p>
+      ${state.done ? '<p class="capture-return" role="status">5 秒後に戻ります</p>' : ""}
+      ${attention}${reasons}`;
+    pictures = `<div class="spread-pair">${picture(c.shot, `前回の撮影　${c.shot}${label}　置くページの目印`, `前回の撮影 ${c.shot}`)}</div>`;
+    stop = state.ended ? button("capture-back", "戻る", "primary") : button("capture-back", "撮り直しをやめる");
+  } else {
+    status = state.error ? `撮り足しできませんでした: ${state.error}`
+      : state.count ? `撮れた枚数 ${state.count} 枚　続けて撮れます。終わったら「戻る」を押してください`
+      : !c.started || state.opening ? "カメラを準備しています"
+      : state.armed ? "めくりを確認しました。止まったら撮ります" : "見開きをマットの中央へ";
+    const previous = c.previous ? `p.${c.previous} の次を開く` : "抜けた見開きを開く";
+    text = `<h1>撮り足し${c.gap ? `　${escape(c.gap)}` : ""}</h1>
+      <h2 class="capture-next" role="status">${state.count ? "撮れました" : escape(previous)}</h2>
+      <p class="capture-guide">${state.count ? "補正・OCR・再現へ" : "いま開いているページは撮りません"}</p>
+      <p class="capture-status" role="status">${escape(status)}</p>${attention}`;
+    pictures = `<div class="spread-pair">
+      ${picture(c.after, `前の見開き${c.afterSpread ? `　${c.afterSpread}` : ""}`, `前の見開き ${c.after}`)}
+      ${c.before ? picture(c.before, `次の見開き${c.beforeSpread ? `　${c.beforeSpread}` : ""}`, `次の見開き ${c.before}`) : ""}
+    </div>`;
+    stop = button("capture-back", "戻る", state.count ? "primary" : "");
+  }
+  return `<section class="capture-scene"><div class="fill-panel">
+    <div class="capture-text">${text}</div>${pictures}<div class="actions">${stop}</div>
+  </div></section>`;
+}
+
+function renderCapture(force = false) {
+  const c = capture;
+  if (!c || scene?.name !== "capture") return;
+  const signature = JSON.stringify([captureState(c), c.ready, c.spread, c.reasons, c.gap, c.previous]);
+  if (!force && signature === c.signature) return;
+  c.signature = signature;
+  app.innerHTML = frame(captureView(), true);
+  const state = captureState(c);
+  if (c.kind === "retake" && state.done && !state.error && !returnTimer) {
+    returnTimer = setTimeout(() => leaveCapture(), 5000);
+  }
+}
+
+function updateCapture(info) {
+  const c = capture;
+  if (!c) return;
+  const mine = info.phase === "reading" && info.kind === c.kind && info.book === c.book;
+  if (mine) {
+    c.started = true;
+    c.info = info;
+  } else if (info.phase !== "reading" && c.started && !c.result) {
+    const result = info.result;
+    const same = result && result.kind === c.kind && result.book === c.book
+      && (c.kind === "fill" || result.shot === c.shot);
+    c.result = same ? result : { kind: c.kind, done: false, error: "撮影が止まりました" };
+  }
+  renderCapture();
+}
+
+function mountCapture(next, begin) {
+  const extra = next.extra;
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  const c = capture = {
+    kind: extra.kind, book: next.book, shot: extra.shot, after: extra.after, before: extra.before ?? null,
+    ret: safeReturn(extra.return), started: !begin, info: null, result: null, error: null, ready: false,
+    signature: "",
+  };
+  document.body.classList.remove("dark");
+  renderCapture(true);
+  loadCaptureContext(c);
+  if (!begin) return;
+  const body = c.kind === "retake" ? { book: c.book, kind: c.kind, shot: c.shot }
+    : { book: c.book, kind: c.kind, after_shot: c.after, before_shot: c.before };
+  request("/api/capture/start", body).then(() => {
+    c.started = true;
+    renderCapture();
+  }, error => {
+    c.error = error instanceof RequestError ? error.message : "カメラの場面を始められませんでした";
+    c.started = true;
+    c.result = { kind: c.kind, done: false, error: c.error };
+    renderCapture();
+  });
+}
+
+function leaveCapture() {
+  const c = capture;
+  if (!c) return;
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  action(async () => {
+    try {
+      await request("/api/capture/stop", {});
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+    }
+    capture = null;
+    goHash(c.ret);
+  });
 }
 
 function preserveView(render) {
@@ -657,7 +891,10 @@ async function poll() {
   const view = scene;
   const { name, book, session } = view;
   try {
-    if (name === "reading") {
+    if (name === "capture") {
+      const info = await request("/api/reading");
+      if (view === scene && !busy) updateCapture(info);
+    } else if (name === "reading") {
       const info = await request("/api/reading");
       if (view !== scene || busy) return;
       if (info.phase !== "reading") {
@@ -675,21 +912,26 @@ async function poll() {
   } catch (error) {
     if (view === scene && !busy) report(error);
   } finally {
-    if (view === scene && !busy) schedule(name === "reading" ? 500 : 5000);
+    if (view === scene && !busy) schedule(name === "reading" || name === "capture" ? 500 : 5000);
   }
 }
 
-function enter(next) {
+function enter(next, begin = false) {
   scene = next;
-  currentKey = hash(next.name, next.book, next.session, next.page);
+  currentKey = sceneKey(next);
   selected = null;
   review = null;
   clearTimeout(noteTimer);
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  if (next.name !== "capture") capture = null;
   data = null;
   dataKey = "";
   clearMessage();
   if (next.name === "reading") {
     mountReading(active);
+  } else if (next.name === "capture") {
+    mountCapture(next, begin);
   } else {
     document.body.classList.remove("dark");
     app.innerHTML = frame("", next.name === "shelf");
@@ -728,13 +970,27 @@ function syncHash() {
       }
       next = locationScene();
     }
+    if (capture && next.name !== "capture") {
+      try {
+        await request("/api/capture/stop", {});
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+      }
+      capture = null;
+    }
+    const begin = captureIntent;
+    captureIntent = false;
+    if (next.name === "capture" && !begin && !(capture && capture.book === next.book)) {
+      // 撮り直し・撮り足しは、画面の入口からだけ始める（再読み込みで二重に始めない）。
+      next = parseScene(new URLSearchParams(safeReturn(next.extra.return).slice(1)));
+    }
     if (next.name === "reading") {
       if (active) next = { name: "reading", book: active.book, session: active.session };
       else next = { name: "shelf" };
     }
-    const canonical = hash(next.name, next.book, next.session, next.page);
+    const canonical = sceneKey(next);
     if (location.hash !== canonical) history.replaceState(null, "", canonical);
-    if (canonical !== currentKey) enter(next);
+    if (canonical !== currentKey) enter(next, begin);
   });
 }
 
@@ -833,6 +1089,22 @@ app.addEventListener("click", event => {
     case "page":
       selectPage(Number(control.dataset.index));
       break;
+    case "fill":
+      captureIntent = true;
+      go("capture", id, null, false, null, {
+        kind: "fill", after: control.dataset.after,
+        ...(control.dataset.before ? { before: control.dataset.before } : {}), return: currentKey,
+      });
+      break;
+    case "capture-back":
+      leaveCapture();
+      break;
+    case "retake-go":
+      reviewGoRetake();
+      break;
+    case "retake-cancel":
+      control.closest("dialog").close();
+      break;
     case "mark":
     case "issue":
       if (review) reviewSelect(Number(control.dataset.index));
@@ -902,7 +1174,19 @@ app.addEventListener("submit", event => {
 async function boot() {
   try {
     const status = await request("/api/status");
-    if (status.phase === "reading") {
+    if (status.phase === "reading" && (status.kind === "retake" || status.kind === "fill")) {
+      const here = locationScene();
+      const target = status.target ?? {};
+      const next = here.name === "capture" && here.book === status.book ? here : {
+        name: "capture", book: status.book,
+        extra: status.kind === "retake" ? { kind: "retake", shot: target.shot, return: "#scene=shelf" }
+          : { kind: "fill", after: target.after_shot, ...(target.before_shot ? { before: target.before_shot } : {}),
+            return: "#scene=shelf" },
+      };
+      history.replaceState(null, "", sceneKey(next));
+      enter(next, false);
+      updateCapture(status);
+    } else if (status.phase === "reading") {
       active = status;
       history.replaceState(null, "", hash("reading", status.book, status.session));
       enter({ name: "reading", book: status.book, session: status.session });

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
@@ -33,8 +34,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import capture
 import cli
+import cv2
 import detect
 import ledger
+import numpy as np
+import pagenum
 import scan
 
 UI_DIR = Path(__file__).with_name("app_ui")
@@ -52,8 +56,13 @@ BOOK_HTML_CSP = (
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
 DECISIONS = ("ok", "later", "retake")
-BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures)/([^/]+)")
+BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw)/([^/]+)")
+SHOT_ID_RE = re.compile(r"[0-9]{4}")
+CAPTURE_KINDS = ("retake", "fill")
+RAW_THUMB_WIDTH = 480
+RAW_THUMB_CACHE_SIZE = 64
 BOOK_FILE_NAMES = {
+    "raw": re.compile(r"[0-9]{4}\.jpg"),
     "pages": re.compile(r"[0-9]{4}[LR]?\.png"),
     "html": re.compile(r"[0-9]{4}[LR]?(\.html|\.fallback\.jpg)"),
     "figures": re.compile(r"[0-9]{4}[LR]?-[A-Za-z0-9_.-]+\.(png|jpg|jpeg|svg)"),
@@ -96,6 +105,31 @@ class Attention:
             elif now - self.since.setdefault(code, now) >= delay and notice is None:
                 notice = {"code": code, "title": title, "instruction": instruction}
         return notice
+
+
+class ArmedDetector:
+    """めくる動き（moving か hand）を一度見るまで、撮影の判定を取り下げる（8-57）。
+
+    場面に入ったときに開いているページを撮らないための包み。中の検知器は撮ったつもりで
+    同じページの記録を持つので、開いていたページを後で二重に撮らない。
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.armed = False
+
+    def update(self, t, small):
+        decision = self.inner.update(t, small)
+        if decision.state in ("moving", "hand"):
+            self.armed = True
+        if not self.armed and decision.capture:
+            return dataclasses.replace(decision, capture=False)
+        return decision
+
+    def __getattr__(self, name):
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
 
 
 class CameraHub:
@@ -461,6 +495,24 @@ def label_range(first, last):
     return f"p.{first}" if first == last else f"p.{first}–{last}"
 
 
+def renamed_summary(summary, names):
+    """撮り直しで番号を差し替えた撮影を、scan_log には差し替えたあとのファイル名で書く。"""
+    def rename(name):
+        return names.get(name, name)
+
+    new = {**summary}
+    new["shots"] = [{**shot, "file": rename(shot["file"])} for shot in summary["shots"]]
+    new["blurry"] = [rename(name) for name in summary["blurry"]]
+    new["retaken"] = list(names.values())
+    warnings = []
+    for text in summary["warnings"]:
+        for before, after in names.items():
+            text = text.replace(f"{Path(before).stem} の撮影画像", f"{Path(after).stem} の撮影画像")
+        warnings.append(text)
+    new["warnings"] = warnings
+    return new
+
+
 @dataclass
 class Book:
     path: Path
@@ -507,6 +559,10 @@ class Book:
     def review_data(self):
         order = ledger.book_order(self.path, self.review_total)
         labels = {row["page"]: row["label"] for row in self.derived["pages"]}
+        spreads = defaultdict(list)
+        for row in self.derived["pages"]:
+            if row["label"] is not None:
+                spreads[row["shot"]].append(row["label"])
         pages = []
         for page in order:
             if page not in self.review:
@@ -515,6 +571,8 @@ class Book:
             reasons = row.get("reasons")
             pages.append({
                 "page": page, "label": labels.get(page), "shot": page[:4], "items": row["items"],
+                "spread": (label_range(spreads[page[:4]][0], spreads[page[:4]][-1])
+                           if spreads.get(page[:4]) else None),
                 "reasons": reasons if isinstance(reasons, dict) else {},
                 "decision": self.decision(page),
                 "has_html": (self.path / "html" / f"{page}.html").is_file(),
@@ -588,8 +646,8 @@ class Book:
         for page in self.derived["pages"]:
             if page["label"] is not None:
                 by_number[page["numbering"], page["number"]].append(page)
-        gaps = {(gap["numbering"], n) for gap in self.derived["missing"]
-                for n in range(gap["first"], gap["last"] + 1)}
+        gap_rows = {(gap["numbering"], n): gap for gap in self.derived["missing"]
+                    for n in range(gap["first"], gap["last"] + 1)}
         bookmark = self.derived["bookmark"] or {}
 
         def cell(kind, n):
@@ -605,7 +663,8 @@ class Book:
             elif rows:
                 state = "read"
             else:
-                state = "gap" if (kind, n) in gaps else "unread"
+                state = "gap" if (kind, n) in gap_rows else "unread"
+            gap = gap_rows.get((kind, n)) if state == "gap" else None
             return {
                 "number": n, "label": rows[0]["label"] if rows else ledger._label(n, kind),
                 "state": state, "today": today, "processing": bool(self.processing & ids),
@@ -613,6 +672,8 @@ class Book:
                 "shots": list(dict.fromkeys(row["shot"] for row in rows)),
                 "inferred": any(row["inferred"] for row in rows), "duplicate": len(rows) > 1,
                 "current": bookmark.get("page") in ids,
+                "after_shot": gap["after_shot"] if gap else None,
+                "before_shot": gap["before_shot"] if gap else None,
             }
 
         def band(kind, first, last, title):
@@ -645,6 +706,15 @@ class Reading:
     status_lock: object = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
     fed: set = field(default_factory=set)
+    kind: str | None = None
+    target: dict | None = None
+    result: dict = field(default_factory=dict)
+    detector: object = None
+    finishing: bool = False
+
+    def __post_init__(self):
+        if self.kind is None:
+            self.kind = self.mode
 
     def status(self):
         with self.status_lock:
@@ -673,6 +743,9 @@ class App:
         self.sessions = []
         self.warnings = []
         self.last_book = None
+        self.last_capture = None
+        self.raw_cache = {}
+        self.raw_cache_lock = threading.Lock()
         self.error = None
         if book is not None:
             path = self.path(book, must_exist=False)
@@ -725,6 +798,144 @@ class App:
         reading.fed = names
         if new:
             self.processor(reading.id).enqueue([Path(name).stem for name in new])
+
+    def watch(self, reading):
+        """撮影が増えたときの処理。読書は裏の処理へ、撮り足しは台帳へ、撮り直しは止める。"""
+        if reading.kind == "fill":
+            self._fill_new(reading)
+        elif reading.kind == "retake":
+            self._retake_ready(reading)
+        else:
+            self.feed(reading)
+
+    def _fill_new(self, reading):
+        """撮り足した撮影を、前の撮影の後ろに並べて裏の処理に入れる。"""
+        scanner, result = reading.scanner, reading.result
+        names = [row["file"] for row in list(scanner.shots)]
+        for name in names:
+            if name in reading.fed:
+                continue
+            reading.fed.add(name)
+            shot = Path(name).stem
+            previous = result["shots"][-1] if result["shots"] else reading.target["after_shot"]
+            try:
+                ledger.ensure_shot(scanner.book_dir, shot, [], session=scanner.session)
+                ledger.set_after(scanner.book_dir, shot, previous)
+            except (OSError, ValueError) as exc:
+                self.warnings.append(f"撮り足した {shot} を台帳に置けませんでした（{cli.safe_message(exc)}）")
+            result["shots"].append(shot)
+            self.processor(reading.id).enqueue([shot])
+
+    def _retake_ready(self, reading):
+        scanner = reading.scanner
+        if reading.finishing:
+            return
+        with scanner.changed:
+            ready = len(scanner.shots) >= 1 and not scanner.pending
+        if not ready:
+            return
+        reading.finishing = True
+        threading.Thread(target=self._auto_stop, args=(reading,), daemon=True).start()
+
+    def _auto_stop(self, reading):
+        """1 枚撮れたら、別のスレッドで止める（停止はスキャナーのスレッドの終わりを待つため）。"""
+        try:
+            if not self.mutations.acquire(timeout=60):
+                self.warnings.append("撮り直しを止められませんでした")
+                return
+            try:
+                if self.active is reading:
+                    self._stop_locked("retake", False, 60)
+            finally:
+                self.mutations.release()
+        except Exception as exc:
+            self.warnings.append(f"撮り直しを止められませんでした（{cli.safe_message(exc)}）")
+
+    def _finish_retake(self, reading):
+        """新しい撮影 N を、撮り直す撮影 S の番号に差し替える。差し替えたら {N.jpg: S.jpg} を返す。"""
+        scanner, result = reading.scanner, reading.result
+        shots = [Path(row["file"]).stem for row in list(scanner.shots)]
+        if not shots:
+            return None
+        path = scanner.book_dir
+        old, new = reading.target["shot"], shots[0]
+        raw = path / "raw"
+        archived = None
+        swapped = False
+        try:
+            archive = raw / "_retake"
+            archive.mkdir(exist_ok=True)
+            destination = archive / f"{old}.jpg"
+            if destination.exists():
+                destination = Path(tempfile.mkdtemp(prefix="retake-", dir=archive)) / destination.name
+            (raw / f"{old}.jpg").rename(destination)
+            archived = destination
+            capture.publish_no_overwrite(raw / f"{new}.jpg", raw / f"{old}.jpg")
+            swapped = True
+            pages = [row["page"] for row in ledger.load(path)["derived"]["pages"] if row["shot"] == old]
+            ledger.remove_shot(path, new)
+            ledger.record_retake(path, old)
+            ledger.ensure_shot(path, old, [], session=scanner.session)
+        except Exception as exc:
+            # 戻せるところまで戻す（撮った新しい画像は元の番号に残す）。
+            try:
+                if swapped:
+                    capture.publish_no_overwrite(raw / f"{old}.jpg", raw / f"{new}.jpg")
+                if archived is not None:
+                    archived.rename(raw / f"{old}.jpg")
+            except OSError:
+                self.warnings.append("撮り直しの差し替えを元に戻せませんでした。raw/_retake を確認してください")
+            reason = cli.safe_message(exc)
+            result.update(error=f"撮り直しを反映できませんでした（{reason}）", done=False)
+            self.warnings.append(result["error"])
+            return None
+        for extra in shots[1:]:
+            try:
+                ledger.ensure_shot(path, extra, [], session=scanner.session)
+            except (OSError, ValueError):
+                pass
+            self.processor(reading.id).enqueue([extra])
+        try:
+            self._forget_decisions(path, old)
+        except OSError as exc:
+            self.warnings.append(f"確認の判定を消せませんでした（{cli.safe_message(exc)}）")
+        self.processor(reading.id).enqueue([old])
+        threading.Thread(target=self._read_page_numbers, args=(path, old), daemon=True).start()
+        result.update(pages=pages or [old], done=True)
+        return {f"{new}.jpg": f"{old}.jpg"}
+
+    def _forget_decisions(self, path, shot):
+        """撮り直した見開きのページの判定を消す（再確認の対象にする）。"""
+        with self.decisions_lock:
+            file = path / "review" / "decisions.json"
+            pages = read_json(file, {}).get("pages")
+            if not isinstance(pages, dict):
+                return
+            kept = {key: value for key, value in pages.items() if not key.startswith(shot)}
+            if len(kept) != len(pages):
+                write_json(file, {"version": 1, "pages": kept})
+
+    def _read_page_numbers(self, path, shot):
+        try:
+            pagenum.read_shot(path, shot, pagenum.LlmReader(usage_path=path / "usage.jsonl"))
+        except pagenum.ReaderUnavailable:
+            self.warnings.append("撮り直した見開きのページ番号の読み取りは使えませんでした。処理のあとで確かめます")
+        except Exception:
+            self.warnings.append("撮り直した見開きのページ番号を読めませんでした")
+
+    def capture_stop(self):
+        """撮り足しを終える（撮り直しの途中でやめる場合も）。結果を返す。"""
+        reading = self.active
+        if reading is not None and reading.kind in CAPTURE_KINDS:
+            try:
+                self.stop("button", timeout=60)
+            except ValueError:
+                # 撮り直しが自動で止まったところだった。
+                pass
+            return self.last_capture if self.last_capture is not None else dict(reading.result)
+        if self.last_capture is not None:
+            return self.last_capture
+        raise ValueError("撮り直し・撮り足しの最中ではありません")
 
     def shelf(self):
         books = []
@@ -792,6 +1003,39 @@ class App:
     def start(self, id, mode):
         if mode not in ("reading", "batch"):
             raise ValueError("読書のモードを指定してください")
+        return self._begin(id, mode)
+
+    def start_capture(self, data):
+        """撮り直し（kind=retake）か撮り足し（kind=fill）のために、読書と同じ準備でカメラを使い始める。"""
+        kind = data.get("kind")
+        if kind not in CAPTURE_KINDS:
+            raise ValueError("kind は retake か fill にしてください")
+        id = data.get("book")
+        path = self.path(id)
+        if kind == "retake":
+            shot = data.get("shot")
+            if not isinstance(shot, str) or not SHOT_ID_RE.fullmatch(shot):
+                raise ValueError("撮影番号は 4 桁の数字で指定してください")
+            if not (path / "raw" / f"{shot}.jpg").is_file():
+                raise ValueError("その撮影の画像がありません")
+            target = {"shot": shot}
+        else:
+            after, before = data.get("after_shot"), data.get("before_shot")
+            if not isinstance(after, str) or not SHOT_ID_RE.fullmatch(after):
+                raise ValueError("前の撮影番号は 4 桁の数字で指定してください")
+            if before is not None and (not isinstance(before, str) or not SHOT_ID_RE.fullmatch(before)):
+                raise ValueError("次の撮影番号は 4 桁の数字で指定してください")
+            if after not in ledger.load(path)["shots"]:
+                raise ValueError("前の撮影が台帳にありません")
+            target = {"after_shot": after, "before_shot": before}
+        return self._begin(id, kind, target)
+
+    def _last_session(self, path):
+        history = self.history(path)
+        return history[-1]["session"] if history else None
+
+    def _begin(self, id, kind, target=None):
+        capturing = kind in CAPTURE_KINDS
         with self.mutations:
             if self.finished.is_set():
                 raise ValueError("画面を終了しています")
@@ -806,13 +1050,28 @@ class App:
             try:
                 config = detect.load_config(self.config)
                 detector = detect.Detector(config)
-                scanner = scan.Scanner(path, record=self.record, sound=False)
-                scanner.session = self.current_sessions.get(id, timestamp())
-                reading = Reading(id, book.title, mode, scanner, guard)
+                if capturing:
+                    # 場面に入ったときに開いているページは撮らない（8-57）。
+                    detector = ArmedDetector(detector)
+                # 撮り直しの撮影は、差し替えたあとの番号でページ番号を読む。
+                options = {"pagenum": False} if kind == "retake" else {}
+                scanner = scan.Scanner(path, record=self.record, sound=False, **options)
+                scanner.session = (self.current_sessions.get(id)
+                                   or (self._last_session(path) if capturing else None) or timestamp())
+                result = {}
+                if kind == "retake":
+                    result = {"kind": kind, "shot": target["shot"], "pages": [], "done": False}
+                elif kind == "fill":
+                    result = {"kind": kind, **target, "shots": [], "done": False}
+                reading = Reading(id, book.title, kind, scanner, guard,
+                                  kind=kind, target=target, result=result, detector=detector)
                 self.active = reading
+                self.last_capture = None
                 self.camera.open(self.finished)
                 history, entry = self._history_entry(path, scanner.session, start=True)
-                entry.update(ended_at=None, closed=False, reading_s=reading_seconds(entry) or 0)
+                entry.update(ended_at=None, reading_s=reading_seconds(entry) or 0)
+                if not capturing:
+                    entry["closed"] = False
                 write_json(path / "reading.json", {"sessions": history})
                 reading.thread = threading.Thread(target=self._run_scanner, args=(reading, detector, config))
                 reading.reading_started = time.perf_counter()
@@ -820,9 +1079,9 @@ class App:
                 self.current_sessions[id] = scanner.session
                 self.last_book = id
                 left = sorted({name[:4] for name in book.processing if name[:4].isdigit()})
-                if left:
+                if left and not capturing:
                     self.processor(id).enqueue(left)
-                return {"book": id, "session": scanner.session, "mode": mode}
+                return {"book": id, "session": scanner.session, "mode": kind, "kind": kind, "target": target}
             except BaseException:
                 self.active = None
                 guard.__exit__(None, None, None)
@@ -838,7 +1097,7 @@ class App:
                     for frame in frames:
                         yield frame
                         reading.status()
-                        self.feed(reading)
+                        self.watch(reading)
 
                 yield observed()
 
@@ -850,7 +1109,8 @@ class App:
             return {"phase": "shelf", "book": None, "session": None, "mode": None, "scanner": None,
                     "attention": None, "today_pages": 0, "state": None, "count": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
-                    "processing": None}
+                    "processing": None, "kind": None, "target": None, "armed": None,
+                    "result": self.last_capture}
         status, attention = active.status()
         session = active.scanner.session
         derived = status.get("ledger") or {}
@@ -864,10 +1124,19 @@ class App:
             "note": status.get("note"), "latest": next(iter(status.get("shots") or []), None),
             "error": cli.safe_message(error) if error is not None else None,
             "processing": self.processing(active.id),
+            "kind": active.kind, "target": active.target,
+            "result": active.result or None,
+            "armed": getattr(active.detector, "armed", None) if active.kind in CAPTURE_KINDS else None,
         }
 
     def review(self, id):
-        return self.book(id).review_data()
+        data = self.book(id).review_data()
+        status = self.processing(id)
+        # 撮り直しなどで裏の処理に入っている見開きは、まだ処理中として見せる。
+        waiting = set(status["queued"]) | set(status["batch"]) if status else set()
+        for page in data["pages"]:
+            page["processing"] = page["processing"] or page["shot"] in waiting
+        return data
 
     def review_decide(self, data):
         page, decision = data.get("page"), data.get("decision")
@@ -891,8 +1160,8 @@ class App:
             write_json(file, {"version": 1, "pages": pages})
         return {"page": page, "decision": decision}
 
-    def book_file(self, id, kind, name):
-        """本のフォルダの中の読み取り専用のファイル。なければ None。"""
+    def _book_path(self, id, kind, name):
+        """本のフォルダの中の読み取り専用のファイルの実体。なければ None。"""
         try:
             book = self.path(id)
         except ValueError:
@@ -906,10 +1175,47 @@ class App:
             return None
         if not file.is_relative_to(root) or not file.is_file():
             return None
+        return file
+
+    def book_file(self, id, kind, name):
+        """本のフォルダの中の読み取り専用のファイル。なければ None。"""
+        file = self._book_path(id, kind, name)
+        if file is None:
+            return None
         try:
             return file.read_bytes(), BOOK_FILE_TYPES[file.suffix.lower()]
         except OSError:
             return None
+
+    def raw_thumbnail(self, id, name):
+        """撮影画像の縮小（幅 480px の JPEG）。ファイルが変わったら作り直す。"""
+        file = self._book_path(id, "raw", name)
+        if file is None:
+            return None
+        try:
+            stat = file.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+            key = (id, name)
+            with self.raw_cache_lock:
+                cached = self.raw_cache.get(key)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            data = np.fromfile(file, dtype=np.uint8)
+            image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+            if image is None:
+                return None
+            height, width = image.shape[:2]
+            small = cv2.resize(image, (RAW_THUMB_WIDTH, max(1, round(RAW_THUMB_WIDTH * height / width))),
+                               interpolation=cv2.INTER_AREA)
+            body = scan.jpeg_bytes(small, 80)
+        except (OSError, cv2.error):
+            return None
+        with self.raw_cache_lock:
+            self.raw_cache.pop(key, None)
+            self.raw_cache[key] = (signature, body)
+            while len(self.raw_cache) > RAW_THUMB_CACHE_SIZE:
+                del self.raw_cache[next(iter(self.raw_cache))]
+        return body
 
     def close_data(self, id, session=None):
         book = self.book(id)
@@ -969,10 +1275,19 @@ class App:
                 raise RuntimeError(_SAVE_UNFINISHED)
             if reading.thread is not None:
                 reading.thread.join()
-            self.feed(reading)
+            renamed = None
+            if reading.kind == "retake":
+                renamed = self._finish_retake(reading)
+            elif reading.kind == "fill":
+                self._fill_new(reading)
+                reading.result["done"] = True
+            else:
+                self.feed(reading)
             ended_at = timestamp()
             scanner._close_pagenum()
             summary = scanner.summary()
+            if renamed:
+                summary = renamed_summary(summary, renamed)
             self.warnings.extend(summary["warnings"])
             log = {
                 "step": "scan", "ok": scanner.error is None, "failed": [],
@@ -988,7 +1303,8 @@ class App:
             except OSError as exc:
                 self.warnings.append(f"scan_log.jsonl に書けませんでした（{cli.safe_message(exc)}）")
             history, entry = self._history_entry(path, scanner.session)
-            entry["reading_s"] = (reading_seconds(entry) or 0) + elapsed_reading
+            if reading.kind not in CAPTURE_KINDS:
+                entry["reading_s"] = (reading_seconds(entry) or 0) + elapsed_reading
             entry["ended_at"] = ended_at
             write_json(path / "reading.json", {"sessions": history})
             book = Book(path, history)
@@ -998,6 +1314,8 @@ class App:
             row.update(shots=summary["count"],
                        missing=[gap["label"] for gap in book.derived["missing"]])
             self.sessions.append(row)
+            if reading.kind in CAPTURE_KINDS:
+                self.last_capture = {**reading.result, "book": reading.id}
             return data
         finally:
             thread = reading.thread
@@ -1124,6 +1442,13 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 self._json(200, app.review(book))
             elif BOOK_FILE_ROUTE.fullmatch(path):
                 id, kind, name = (unquote(part) for part in BOOK_FILE_ROUTE.fullmatch(path).groups())
+                if kind == "raw":
+                    thumbnail = app.raw_thumbnail(id, name)
+                    if thumbnail is None:
+                        self.send_error(404)
+                    else:
+                        self._send(200, "image/jpeg", thumbnail, {"X-Content-Type-Options": "nosniff"})
+                    return
                 found = app.book_file(id, kind, name)
                 if found is None:
                     self.send_error(404)
@@ -1194,6 +1519,10 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.start(data.get("book"), data.get("mode"))
             elif path == "/api/reading/stop":
                 result = app.stop(timeout=60)
+            elif path == "/api/capture/start":
+                result = app.start_capture(data)
+            elif path == "/api/capture/stop":
+                result = app.capture_stop()
             elif path == "/api/close/done":
                 result = app.close_done(data.get("book"), data.get("session"))
             elif path == "/api/review/decide":
