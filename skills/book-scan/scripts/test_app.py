@@ -646,6 +646,29 @@ def wait_until(condition, timeout=10):
         time.sleep(0.01)
 
 
+def wait_idle(processor, done=None, failed=None, timeout=10):
+    """期待する最終状態（running が False、待ち行列が空、回数）まで待つ。"""
+    def settled():
+        status = processor.status()
+        return (not status["running"] and not status["queued"] and not processor.full
+                and (done is None or status["done_batches"] == done)
+                and (failed is None or status["failed_batches"] == failed))
+    wait_until(settled, timeout)
+
+
+def wait_pending(path, shots=None, finalize=None, gone=False, timeout=10):
+    """保留ファイルが期待する中身（または消えた状態）になるまで待つ。"""
+    def settled():
+        file = path / "logs" / "app_pending.json"
+        if gone:
+            return not file.exists()
+        if not file.exists():
+            return False
+        data = read_pending_file(path)
+        return (shots is None or data["shots"] == shots) and (finalize is None or data["finalize"] is finalize)
+    wait_until(settled, timeout)
+
+
 def make_processor(tmp_path, fake, warnings=None):
     warnings = [] if warnings is None else warnings
     return app.Processor("one", tmp_path, command=fake.command, warn=warnings.append), warnings
@@ -661,7 +684,7 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     processor.enqueue(["0003", "0002", "0003"])
     assert processor.status()["queued"] == ["0003", "0002"]
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     first, second = fake_process.calls()
     assert first[:4] == ["--book", "one", "--books-dir", str(tmp_path)]
     assert first[4:] == ["--pages", "0001,0002", "--no-export"]
@@ -687,7 +710,7 @@ def test_processor_failure_is_not_repeated(tmp_path, fake_process, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "fail")
     processor, warnings = make_processor(tmp_path, fake_process)
     processor.enqueue(["0001", "0002"])
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     time.sleep(0.2)
     status = processor.status()
     assert status["last_error"] == "rebuild で止まりました: 失敗しました" and status["queued"] == []
@@ -702,7 +725,7 @@ def test_processor_failure_without_summary(tmp_path, monkeypatch):
     warnings = []
     processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
     processor.enqueue(["0001"])
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     assert "終了コード 3" in processor.status()["last_error"] and len(warnings) == 1
     processor.close(5)
 
@@ -715,7 +738,7 @@ def test_processor_finalize_once(tmp_path, fake_process, monkeypatch):
     processor.finalize()
     processor.finalize()
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     time.sleep(0.2)
     first, full = fake_process.calls()
     assert "--pages" in first and full == ["--book", "one", "--books-dir", str(tmp_path)]
@@ -773,6 +796,37 @@ def test_processor_close_kills_grandchildren(tmp_path):
     try:
         assert processor.close(0.3) == {"shots": 1, "finalize": False}
         wait_until(lambda: _gone(pid), 5)
+    finally:
+        with suppress_all():
+            os.kill(pid, signal.SIGKILL)
+
+
+STUBBORN = r"""
+import signal, subprocess, sys, time
+code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+child.stdout.readline()
+with open(sys.argv[1], "w") as f:
+    f.write(str(child.pid))
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のプロセスグループ")
+def test_processor_close_kills_sigterm_ignoring_grandchild(tmp_path, monkeypatch):
+    script = tmp_path / "stubborn.py"
+    script.write_text(STUBBORN, encoding="utf-8")
+    pid_file = tmp_path / "pid"
+    command = lambda book, books_dir, pages=None: [sys.executable, str(script), str(pid_file)]
+    monkeypatch.setattr(app.time, "sleep", time.sleep)
+    processor = app.Processor("one", tmp_path, command=command)
+    processor.enqueue(["0001"])
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    pid = int(pid_file.read_text())
+    try:
+        assert not _gone(pid)
+        processor.close(0.3)
+        wait_until(lambda: _gone(pid), 10)
     finally:
         with suppress_all():
             os.kill(pid, signal.SIGKILL)
@@ -1131,7 +1185,7 @@ def test_pending_shots_after_late_failure(tmp_path, fake_process, monkeypatch):
     make_raw(path, "0001", "0002")
     processor, warnings = make_processor(tmp_path, fake_process)
     processor.enqueue(["0001", "0002", "0003"])
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     wait_until(lambda: (path / "logs" / "app_pending.json").exists())
     data = read_pending_file(path)
     # raw にない 0003 は入れない。
@@ -1141,7 +1195,7 @@ def test_pending_shots_after_late_failure(tmp_path, fake_process, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "ok")
     processor, _ = make_processor(tmp_path, fake_process)
     processor.enqueue(["0001"])
-    wait_until(lambda: processor.status()["done_batches"] == 1)
+    wait_idle(processor, done=1)
     wait_until(lambda: read_pending_file(path)["shots"] == ["0002"])
     processor.enqueue(["0002"])
     wait_until(lambda: not (path / "logs" / "app_pending.json").exists())
@@ -1208,7 +1262,7 @@ def test_pending_written_before_start_for_batch_and_finalize(tmp_path, fake_proc
     processor.finalize()
     assert pending_now(path)["finalize"] is True
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     wait_until(lambda: pending_now(path) is None)
     processor.close(5)
 
@@ -1219,7 +1273,7 @@ def test_pending_finalize_kept_on_failure_and_cleared_on_success(tmp_path, fake_
     make_raw(path, "0005")
     processor, _ = make_processor(tmp_path, fake_process)
     processor.finalize()
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     assert pending_now(path)["finalize"] is True and pending_now(path)["shots"] == []
     assert processor.close(5) == NOTHING_LEFT
     assert read_pending_file(path)["finalize"] is True
@@ -1228,7 +1282,7 @@ def test_pending_finalize_kept_on_failure_and_cleared_on_success(tmp_path, fake_
     app.Processor("one", tmp_path).update_pending(add=["0005"])
     processor, _ = make_processor(tmp_path, fake_process)
     processor.finalize()
-    wait_until(lambda: processor.status()["done_batches"] == 1)
+    wait_idle(processor, done=1)
     wait_until(lambda: pending_now(path) == {**read_pending_file(path), "finalize": False, "shots": ["0005"]})
     processor.close(5)
 
@@ -1242,7 +1296,7 @@ def test_pending_finalize_kept_on_oserror_and_no_summary(tmp_path):
         warnings = []
         processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
         processor.finalize()
-        wait_until(lambda: processor.status()["failed_batches"] == 1)
+        wait_idle(processor, failed=1)
         assert pending_now(path)["finalize"] is True, name
         assert len(warnings) == 1
         processor.close(5)
@@ -1267,7 +1321,7 @@ def test_pending_batch_oserror_and_no_summary_keep_shots(tmp_path):
                     lambda book, books_dir, pages=None: [sys.executable, "-c", "print('x')"]):
         processor = app.Processor("one", tmp_path, command=command, warn=lambda message: None)
         processor.enqueue(["0001", "0002"])
-        wait_until(lambda: processor.status()["failed_batches"] == 1)
+        wait_idle(processor, failed=1)
         assert read_pending_file(path)["shots"] == ["0001", "0002"]
         processor.close(5)
 
@@ -1282,9 +1336,9 @@ def test_pending_batch_success_removes_only_its_shots(tmp_path, fake_process, mo
     wait_until(lambda: processor.status()["running"] and fake_process.calls())
     processor.enqueue(["0002"])
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["done_batches"] == 2)
+    wait_idle(processor, done=2)
     # 別に待っていた 0003 と finalize は残る。
-    assert read_pending_file(path)["shots"] == ["0003"] and read_pending_file(path)["finalize"] is True
+    wait_pending(path, shots=["0003"], finalize=True)
     processor.close(5)
 
 
@@ -1301,7 +1355,7 @@ def test_pending_discard_removes_shot(tmp_path, fake_process, monkeypatch):
     processor.discard(["0002"])
     assert read_pending_file(path)["shots"] == ["0001"]
     fake_process.gate.touch()
-    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_idle(processor, failed=1)
     assert read_pending_file(path)["shots"] == ["0001"]
     processor.close(5)
     # 待ち行列の撮影の取り消しは、新しい記録に入らない。
@@ -1309,6 +1363,98 @@ def test_pending_discard_removes_shot(tmp_path, fake_process, monkeypatch):
     processor.update_pending(add=["0001"])
     processor.discard(["0001"])
     assert pending_now(path) is None
+
+
+def test_finalize_requested_during_run_survives_success(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"] and len(fake_process.calls()) == 1)
+    processor.finalize()  # A の実行中に B を要求
+    assert processor.finalize_requested == 2
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    assert len(fake_process.calls()) == 2 and processor.finalize_done == 2
+    wait_pending(path, gone=True)
+    processor.close(5)
+
+
+def test_finalize_pending_stays_after_first_success_until_second_runs(tmp_path, fake_process, monkeypatch):
+    # A が成功した直後（B はまだ走っていない）の記録を、B の開始を止めて確かめる。
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.finalize()
+    seen = []
+    original = processor.update_pending
+
+    def spy(*args, **kwargs):
+        original(*args, **kwargs)
+        if kwargs.get("finalize") is not None or args:
+            seen.append((kwargs.get("finalize"), read_pending_file(path)["finalize"]
+                         if (path / "logs" / "app_pending.json").exists() else None))
+
+    processor.update_pending = spy
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    # A の成功の書き込みは finalize=True のまま、B の成功で消える。
+    assert (True, True) in seen and seen[-1] == (False, None)
+    processor.close(5)
+
+
+def test_finalize_and_worker_completion_interleaved(tmp_path, fake_process, monkeypatch):
+    # finalize() の公開（full=True）と記録の間にワーカーが仕上げを取り、完了しても、成功済みが保留に戻らない。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    path = tmp_path / "one"
+    path.mkdir()
+    processor, _ = make_processor(tmp_path, fake_process)
+    original = processor.update_pending
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow(*args, **kwargs):
+        if kwargs.get("finalize") is True and not inside.is_set():
+            inside.set()
+            release.wait(5)  # 記録の途中で止める（ロックを持ったまま）
+        return original(*args, **kwargs)
+
+    processor.update_pending = slow
+    caller = threading.Thread(target=processor.finalize)
+    caller.start()
+    assert inside.wait(5)
+    # ワーカーは full を見るはずだが、ロックが解けるまで取れない。
+    time.sleep(0.2)
+    assert not fake_process.calls()
+    release.set()
+    caller.join(5)
+    wait_idle(processor, done=1)
+    wait_pending(path, gone=True)
+    assert processor.finalize_done == processor.finalize_requested == 1
+    processor.close(5)
+
+
+def test_shelf_pending_shots_excludes_running_and_queued(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003", "0004")
+    processor = library.processor("one")
+    processor.update_pending(add=["0004"])  # 中断で残った分
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0003"])
+    assert library.pending_shots("one") == ["0001", "0002", "0004"]  # 待ち行列の分は始めるまで記録されない
+    assert library.interrupted_shots("one") == ["0004"]
+    assert library.shelf()["books"][0]["pending_shots"] == 1
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    assert library.shelf()["books"][0]["pending_shots"] == 1
+    processor.close(5)
 
 
 def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, monkeypatch):
@@ -1321,7 +1467,7 @@ def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, mo
     monkeypatch.setattr(app, "write_json", broken)
     processor, warnings = make_processor(tmp_path, fake_process)
     processor.enqueue(["0001"])
-    wait_until(lambda: processor.status()["done_batches"] == 1)
+    wait_idle(processor, done=1)
     assert processor.status()["failed_batches"] == 0 and len(warnings) >= 1
     assert all(w.startswith("app_pending.json に書けませんでした") for w in warnings)
     processor.close(5)

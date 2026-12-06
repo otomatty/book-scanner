@@ -146,10 +146,12 @@ const stepNames = {
 
 function processingNote(processing) {
   if (!processing) return "";
-  if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
   if (processing.running) {
-    return `<p class="processing-note">いま: ${escape(stepNames[processing.step] ?? processing.step ?? "準備")}</p>`;
+    const previous = processing.last_error
+      ? ` <small title="${escape(processing.last_error)}">（前回: 止まりました）</small>` : "";
+    return `<p class="processing-note">いま: ${escape(stepNames[processing.step] ?? processing.step ?? "準備")}${previous}</p>`;
   }
+  if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
   return "";
 }
 
