@@ -6,6 +6,8 @@ import itertools
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -724,6 +726,142 @@ def test_processor_close_terminates(tmp_path, fake_process, monkeypatch):
     assert warnings == [] and processor.status()["failed_batches"] == 0
     processor.enqueue(["0004"])
     assert processor.status()["queued"] == ["0003"] or processor.status()["queued"] == []
+
+
+GRANDCHILD = r"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+with open(sys.argv[1], "w") as f:
+    f.write(str(child.pid))
+time.sleep(60)
+"""
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+            return any(line.startswith("State:") and "Z" in line.split()[1] for line in status)
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のプロセスグループ")
+def test_processor_close_kills_grandchildren(tmp_path):
+    script = tmp_path / "grand.py"
+    script.write_text(GRANDCHILD, encoding="utf-8")
+    pid_file = tmp_path / "pid"
+    command = lambda book, books_dir, pages=None: [sys.executable, str(script), str(pid_file)]
+    processor = app.Processor("one", tmp_path, command=command)
+    processor.enqueue(["0001"])
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    pid = int(pid_file.read_text())
+    assert not _gone(pid)
+    try:
+        assert processor.close(0.3) == {"shots": 1, "finalize": False}
+        wait_until(lambda: _gone(pid), 5)
+    finally:
+        with suppress_all():
+            os.kill(pid, signal.SIGKILL)
+
+
+class suppress_all:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return True
+
+
+class FakeProc:
+    pid = 4321
+
+    def __init__(self):
+        self.calls = []
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_stop_tree_windows_uses_taskkill(monkeypatch, force):
+    monkeypatch.setattr(os, "name", "nt")
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append((cmd, kw)) or SimpleNamespace(returncode=0))
+    proc = FakeProc()
+    app._stop_tree(proc, force=force)
+    expected = ["taskkill", "/PID", "4321", "/T"] + (["/F"] if force else [])
+    assert seen[0][0] == expected and seen[0][1]["capture_output"] and seen[0][1]["timeout"] == 10
+    assert seen[0][1]["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert proc.calls == []
+
+
+@pytest.mark.parametrize("failure", ["code", "missing", "timeout"])
+@pytest.mark.parametrize("force", [False, True])
+def test_stop_tree_windows_falls_back(monkeypatch, force, failure):
+    monkeypatch.setattr(os, "name", "nt")
+
+    def run(cmd, **kw):
+        if failure == "missing":
+            raise FileNotFoundError
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return SimpleNamespace(returncode=128)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    proc = FakeProc()
+    app._stop_tree(proc, force=force)
+    assert proc.calls == ["kill" if force else "terminate"]
+
+
+def test_run_windows_creationflags(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    seen = {}
+
+    def popen(*args, **kwargs):
+        seen.update(kwargs)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    processor = app.Processor("one", tmp_path, command=lambda *a: ["x"], warn=lambda m: None)
+    processor._run(["0001"])
+    flags = seen["creationflags"]
+    for name, default in [("BELOW_NORMAL_PRIORITY_CLASS", 0x4000), ("CREATE_NO_WINDOW", 0x08000000),
+                          ("CREATE_NEW_PROCESS_GROUP", 0x200)]:
+        assert flags & getattr(subprocess, name, default)
+    assert "start_new_session" not in seen
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX のみ")
+def test_stop_tree_posix_signals_and_fallback(monkeypatch):
+    sent = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: 99)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: sent.append((group, sig)))
+    proc = FakeProc()
+    app._stop_tree(proc, force=False)
+    app._stop_tree(proc, force=True)
+    assert sent == [(99, signal.SIGTERM), (99, signal.SIGKILL)] and proc.calls == []
+
+    def gone(group, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", gone)
+    app._stop_tree(proc, force=False)
+    assert proc.calls == []
+
+    def no_group(pid):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "getpgid", no_group)
+    app._stop_tree(proc, force=False)
+    app._stop_tree(proc, force=True)
+    assert proc.calls == ["terminate", "kill"]
 
 
 def test_app_feeds_processor(tmp_path, fake_process, monkeypatch):

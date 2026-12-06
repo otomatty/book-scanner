@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -232,6 +233,36 @@ def purge_orphans(book_dir):
     return sorted(removed)
 
 
+def _win_flag(name, default):
+    return getattr(subprocess, name, default)
+
+
+def _stop_tree(proc, *, force):
+    """裏の処理を、その子孫ごと止める（穏やかに、force なら強制で）。"""
+    if os.name == "nt":
+        command = ["taskkill", "/PID", str(proc.pid), "/T"] + (["/F"] if force else [])
+        try:
+            done = subprocess.run(command, capture_output=True, timeout=10,
+                                  creationflags=_win_flag("CREATE_NO_WINDOW", 0x08000000))
+            if done.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            group = os.getpgid(proc.pid)
+        except OSError:
+            group = None
+        if group is not None:
+            try:
+                os.killpg(group, signal.SIGKILL if force else signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            return
+    with suppress(OSError):
+        proc.kill() if force else proc.terminate()
+
+
 class Processor:
     """撮れた見開きを、撮影を待たせずに別のプロセスで処理する（1 冊につき 1 つ）。"""
 
@@ -347,7 +378,11 @@ class Processor:
         build = self.command or build_command
         options = {}
         if os.name == "nt":
-            options["creationflags"] = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
+            options["creationflags"] = (_win_flag("BELOW_NORMAL_PRIORITY_CLASS", 0x4000)
+                                        | _win_flag("CREATE_NO_WINDOW", 0x08000000)
+                                        | _win_flag("CREATE_NEW_PROCESS_GROUP", 0x200))
+        else:
+            options["start_new_session"] = True
         reason = None
         summary = None
         try:
@@ -362,7 +397,7 @@ class Processor:
             with self.changed:
                 self.proc = proc
                 if self.terminated:
-                    proc.terminate()
+                    _stop_tree(proc, force=False)
             errors = threading.Thread(target=self._read_errors, args=(proc, order), daemon=True)
             errors.start()
             output = proc.stdout.read()
@@ -412,9 +447,9 @@ class Processor:
                 self.terminated = True
                 proc = self.proc
                 if proc is not None:
-                    proc.terminate()
+                    _stop_tree(proc, force=False)
                     if not self.changed.wait_for(lambda: not self.running, 5):
-                        proc.kill()
+                        _stop_tree(proc, force=True)
                         self.changed.wait_for(lambda: not self.running, 5)
             left = len(self.queue) + (len(self.batch) if self.terminated else 0)
             unfinished = self.full or (self.terminated and self.running_full)
