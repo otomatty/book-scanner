@@ -18,12 +18,14 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
-from typing import TYPE_CHECKING, Literal, Sequence
+from typing import TYPE_CHECKING, Literal, NamedTuple, Sequence
 
 if TYPE_CHECKING:
+    from playwright.sync_api import Page
     from pypdf import PageObject
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -33,6 +35,10 @@ import ledger  # noqa: E402
 import page_input  # noqa: E402
 
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
+PRINT_BATCH_SIZE = 100
+PAGE_READY_TIMEOUT_MS = 15_000
+MM_PER_POINT = 25.4 / 72
+PRINT_MARGIN = dict.fromkeys(("top", "right", "bottom", "left"), "0mm")
 PAGE_OVERFLOW_JS = """\
 () => {
   if (document.querySelector('meta[name="rebuild"][content="fallback"]')) return false;
@@ -49,6 +55,12 @@ INSTALL_NOTE = (
     "Chromium を起動できませんでした。"
     "uv run --with playwright python -m playwright install chromium を実行してください"
 )
+
+
+class PrintPage(NamedTuple):
+    page_id: str
+    path: Path
+    size_mm: tuple[float, float]
 
 
 class MetaContentParser(HTMLParser):
@@ -150,35 +162,124 @@ def read_page_size_mm(html_text: str) -> tuple[float, float] | None:
     return width, height
 
 
-def normalize_page_sizes(pages: Sequence[tuple[str, PageObject]]) -> dict:
+def _page_scale(page_size: tuple[float, float], paper_size: tuple[float, float], tolerance: float) -> float:
+    page_width, page_height = page_size
+    width, height = paper_size
+    if page_width > width + tolerance or page_height > height + tolerance:
+        return min(width / page_width, height / page_height)
+    return 1.0
+
+
+def _set_page_boxes(page: PageObject, width: float, height: float) -> None:
+    from pypdf.generic import NameObject, RectangleObject
+
+    for name in ("/MediaBox", "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox"):
+        if name in page:
+            page[NameObject(name)] = RectangleObject((0, 0, width, height))
+
+
+def normalize_page_sizes(
+    pages: Sequence[tuple[str, PageObject]], *, paper_size_mm: tuple[float, float] | None = None,
+) -> dict:
     """ページの内容と用紙枠をその場で調整し、要約を返す。"""
     from pypdf import Transformation
-    from pypdf.generic import NameObject, RectangleObject
 
     if not pages:
         return {"page_size_mm": None, "scaled_pages": []}
 
-    width = median(float(page.mediabox.width) for _, page in pages)
-    height = median(float(page.mediabox.height) for _, page in pages)
+    if paper_size_mm is None:
+        width = median(float(page.mediabox.width) for _, page in pages)
+        height = median(float(page.mediabox.height) for _, page in pages)
+    else:
+        width, height = (size / MM_PER_POINT for size in paper_size_mm)
     scaled_pages = []
     for page_id, page in pages:
         box = page.mediabox
         page_width, page_height = float(box.width), float(box.height)
-        scale = 1.0
-        if page_width > width + 0.5 or page_height > height + 0.5:
-            scale = min(width / page_width, height / page_height)
+        scale = _page_scale((page_width, page_height), (width, height), 0.5)
+        if scale < 1:
             scaled_pages.append({"page_id": page_id, "scale": round(scale, 3)})
         x = (width - page_width * scale) / 2 - float(box.left) * scale
         y = (height - page_height * scale) / 2 - float(box.bottom) * scale
         page.add_transformation(Transformation().scale(scale).translate(x, y))
-        for name in ("/MediaBox", "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox"):
-            if name in page:
-                page[NameObject(name)] = RectangleObject((0, 0, width, height))
+        _set_page_boxes(page, width, height)
 
     return {
         "page_size_mm": [round(size * 25.4 / 72, 1) for size in (width, height)],
         "scaled_pages": scaled_pages,
     }
+
+
+def _batch_html(pages: Sequence[PrintPage], paper_size: tuple[float, float] | None) -> str:
+    styles = [
+        "@page { margin: 0; }",
+        "body { margin: 0; }",
+        "section { position: relative; overflow: hidden; }",
+        "section + section { break-before: page; }",
+        "iframe { position: absolute; border: 0; transform-origin: top left; }",
+    ]
+    if paper_size is not None:
+        styles.append(f"@page {{ size: {paper_size[0]}mm {paper_size[1]}mm; }}")
+    sheets = []
+    for index, (_, path, size) in enumerate(pages):
+        width, height = paper_size or size
+        page_width, page_height = size
+        sheet_style = f"width:{width}mm;height:{height}mm"
+        if paper_size is None:
+            name = f"sheet{index}"
+            styles.append(f"@page {name} {{ size: {width}mm {height}mm; }}")
+            sheet_style += f";page:{name}"
+        scale = _page_scale(size, (width, height), 0.5 * MM_PER_POINT)
+        x = (width - page_width * scale) / 2
+        y = (height - page_height * scale) / 2
+        sheets.append(
+            f'<section style="{sheet_style}">'
+            f'<iframe src="{escape(path.name)}" style="width:{page_width}mm;height:{page_height}mm;'
+            f'left:{x:.8f}mm;top:{y:.8f}mm;transform:scale({scale})"></iframe></section>'
+        )
+    return '<!doctype html><meta charset="utf-8"><style>\n' + "\n".join(styles) + "</style>\n" + "\n".join(sheets)
+
+
+def _print_batch(
+    page: Page, pages: Sequence[PrintPage], paper_size: tuple[float, float] | None,
+) -> bytes:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    html = _batch_html(pages, paper_size)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=pages[0].path.parent,
+        prefix="_book_print_", suffix=".html", delete=False,
+    )
+    path = Path(handle.name)
+    try:
+        with handle:
+            handle.write(html)
+        timeout = PAGE_READY_TIMEOUT_MS * len(pages)
+        deadline = time.monotonic() + timeout / 1000
+        page.goto(path.resolve().as_uri(), timeout=timeout)
+        frames = page.main_frame.child_frames
+        if len(frames) != len(pages):
+            raise PlaywrightTimeoutError("組み立てた文書の iframe を読み込めませんでした")
+        for frame in frames:
+            # file:// の iframe は親から参照せず、各フレーム内で準備を確認する。
+            remaining = max(1, (deadline - time.monotonic()) * 1000)
+            frame.wait_for_function("window.__pageReady === true", timeout=remaining)
+        width, height = paper_size or pages[0].size_mm
+        return page.pdf(
+            width=f"{width}mm", height=f"{height}mm",
+            prefer_css_page_size=True, print_background=True, margin=PRINT_MARGIN,
+        )
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _matches_paper_size(page: PageObject, size_mm: tuple[float, float]) -> bool:
+    box = page.mediabox
+    # Chromium が用紙寸法をピクセルに丸める際の差を許容する。
+    return all(
+        abs(float(points) * MM_PER_POINT - expected) <= 0.5
+        for points, expected in zip((box.width, box.height), size_mm, strict=True)
+    )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -294,6 +395,8 @@ def run(args: argparse.Namespace) -> int:
     from pypdf import PdfReader, PdfWriter
 
     writer = PdfWriter()
+    print_pages = []
+    page_size_summary = {"page_size_mm": None, "scaled_pages": []}
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch(headless=True)
@@ -306,7 +409,7 @@ def run(args: argparse.Namespace) -> int:
             def open_page(path: Path) -> None:
                 page.goto(path.resolve().as_uri())
                 try:
-                    page.wait_for_function("window.__pageReady === true", timeout=15_000)
+                    page.wait_for_function("window.__pageReady === true", timeout=PAGE_READY_TIMEOUT_MS)
                 except PlaywrightTimeoutError:
                     notes.append(f"{args.book}/html/{path.name} の準備が 15 秒以内に完了しませんでした")
 
@@ -341,23 +444,71 @@ def run(args: argparse.Namespace) -> int:
                 if size is None:
                     size = (148.0, 210.0)
                     notes.append(f"{relative} の用紙寸法を読めなかったため A5 で印刷しました")
-                width, height = size
-                pdf = page.pdf(
-                    width=f"{width}mm",
-                    height=f"{height}mm",
-                    print_background=True,
-                    margin={"top": "0mm", "right": "0mm", "bottom": "0mm", "left": "0mm"},
-                    prefer_css_page_size=False,
-                )
-                printed = PdfReader(io.BytesIO(pdf)).pages
-                count = len(printed)
-                if count == 0:
-                    return emit_error(
-                        f"{relative} を印刷しましたがページがありません", page=page_id,
+                print_pages.append(PrintPage(page_id, path, size))
+
+            if can_write_pdf(missing, clipped, stale, unrecorded):
+                paper_size = None
+                if not args.keep_page_size:
+                    paper_size = (
+                        median(item.size_mm[0] for item in print_pages),
+                        median(item.size_mm[1] for item in print_pages),
                     )
-                if count > 1:
-                    notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
-                writer.add_page(printed[0])
+                    scaled_pages = []
+                    for item in print_pages:
+                        scale = _page_scale(item.size_mm, paper_size, 0.5 * MM_PER_POINT)
+                        if scale < 1:
+                            scaled_pages.append({"page_id": item.page_id, "scale": round(scale, 3)})
+                    page_size_summary = {
+                        "page_size_mm": [round(size, 1) for size in paper_size],
+                        "scaled_pages": scaled_pages,
+                    }
+
+                named_sizes_supported = True
+                for start in range(0, len(print_pages), PRINT_BATCH_SIZE):
+                    batch = print_pages[start:start + PRINT_BATCH_SIZE]
+                    if named_sizes_supported:
+                        label = f"{batch[0].page_id}〜{batch[-1].page_id}"
+                        try:
+                            pdf = _print_batch(page, batch, paper_size)
+                        except PlaywrightTimeoutError:
+                            notes.append(f"{label}: iframe の準備が時間内に完了しなかったため個別に印刷しました")
+                        else:
+                            printed = PdfReader(io.BytesIO(pdf)).pages
+                            count = len(printed)
+                            if count != len(batch):
+                                notes.append(
+                                    f"{label}: 一括印刷で {len(batch)} ページが {count} ページになったため"
+                                    "個別に印刷しました",
+                                )
+                            elif args.keep_page_size and not all(
+                                _matches_paper_size(pdf_page, item.size_mm)
+                                for pdf_page, item in zip(printed, batch, strict=True)
+                            ):
+                                named_sizes_supported = False
+                                notes.append("Chromium がページごとの用紙寸法を維持できなかったため個別に印刷しました")
+                            else:
+                                for pdf_page in printed:
+                                    if paper_size is not None:
+                                        _set_page_boxes(pdf_page, *(size / MM_PER_POINT for size in paper_size))
+                                    writer.add_page(pdf_page)
+                                continue
+
+                    for page_id, path, (width, height) in batch:
+                        open_page(path)
+                        pdf = page.pdf(
+                            width=f"{width}mm", height=f"{height}mm",
+                            prefer_css_page_size=False, print_background=True, margin=PRINT_MARGIN,
+                        )
+                        printed = PdfReader(io.BytesIO(pdf)).pages
+                        relative = f"{args.book}/html/{path.name}"
+                        count = len(printed)
+                        if count == 0:
+                            return emit_error(f"{relative} を印刷しましたがページがありません", page=page_id)
+                        if count > 1:
+                            notes.append(f"{relative} は {count} ページに分かれたため先頭だけ使いました")
+                        pdf_page = writer.add_page(printed[0])
+                        if paper_size is not None:
+                            normalize_page_sizes([(page_id, pdf_page)], paper_size_mm=paper_size)
         finally:
             browser.close()
 
@@ -367,10 +518,6 @@ def run(args: argparse.Namespace) -> int:
         return emit_error(
             f"有効な差し替え用の画像ページがないため PDF を書き出せません。{guidance}{input_guidance()}",
         )
-
-    page_size_summary = {"page_size_mm": None, "scaled_pages": []}
-    if not args.keep_page_size:
-        page_size_summary = normalize_page_sizes(list(zip(page_ids, writer.pages, strict=True)))
 
     output = book / "pdf" / args.output
     record_path = page_input.pages_record_path(output)

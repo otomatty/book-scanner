@@ -10,10 +10,10 @@ import tempfile
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from datetime import datetime
 from pathlib import Path
-from statistics import mean
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
 
@@ -226,11 +226,13 @@ def test_export_pages_record() -> None:
             })
 
         printed = PdfWriter()
-        printed.add_blank_page(width=400, height=600)
+        for _ in sources:
+            printed.add_blank_page(width=400, height=600)
         buffer = io.BytesIO()
         printed.write(buffer)
         page = Mock()
         page.evaluate.side_effect = [False, True]
+        page.main_frame.child_frames = [Mock() for _ in sources]
         page.pdf.return_value = buffer.getvalue()
         browser = Mock()
         browser.new_page.return_value = page
@@ -255,10 +257,13 @@ def test_export_pages_record() -> None:
         pdf = book / record["pdf"]
         assert len(PdfReader(pdf).pages) == 3
         original_pdf, original_record = pdf.read_bytes(), record_path.read_bytes()
-        assert page.goto.call_args_list == [
+        assert page.goto.call_args_list[:-1] == [
             call((book / "html" / f"{name}.html").resolve().as_uri())
             for name in ("0001L", "0002R", "0003L", "0003L.fallback")
         ]
+        assert "/_book_print_" in page.goto.call_args.args[0]
+        page.pdf.assert_called_once()
+        assert not list((book / "html").glob("_book_print_*.html"))
 
         (book / "html" / "0003L.fallback.jpg").unlink()
         page.evaluate.side_effect = [False, True]
@@ -282,10 +287,11 @@ def test_export_pages_record() -> None:
         reordered = json.loads(record_path.read_text(encoding="utf-8"))
         assert reordered["pages"] == [expected[0], expected[2], expected[1]]
         assert len(PdfReader(pdf).pages) == 3
-        assert page.goto.call_args_list == [
+        assert page.goto.call_args_list[:-1] == [
             call((book / "html" / f"{name}.html").resolve().as_uri())
             for name in ("0001L", "0003L", "0003L.fallback", "0002R")
         ]
+        assert "/_book_print_" in page.goto.call_args.args[0]
 
 
 def test_fallback_with_missing_jpeg_or_outdated_meta_is_stale() -> None:
@@ -443,12 +449,14 @@ def test_export_page_sizes_in_chromium() -> None:
         book = Path(tmp) / "sample"
         for name in ("html", "pages", "layout"):
             (book / name).mkdir(parents=True)
-        page_ids = ("0001", "0002")
-        for page_id, width in zip(page_ids, (100, 120), strict=True):
+        page_ids = ("0001", "0002", "0003")
+        widths = (100, 140, 120)
+        heights = (160, 180, 160)
+        for page_id, width, height in zip(page_ids, widths, heights, strict=True):
             meta = _write_page_inputs(book, page_id)
             (book / "html" / f"{page_id}.html").write_text(
                 f'<!doctype html><meta charset="utf-8"><meta name="rebuild" content="haiku">{meta}'
-                f'<meta name="page-size-mm" content="{width} 160">'
+                f'<meta name="page-size-mm" content="{width} {height}">'
                 f'<p>Page text {page_id}</p><script>window.__pageReady = true;</script>',
                 encoding="utf-8",
             )
@@ -465,23 +473,163 @@ def test_export_page_sizes_in_chromium() -> None:
         assert original_summary["page_size_mm"] is None
         assert original_summary["scaled_pages"] == []
         original_pages = PdfReader(book / "pdf" / "original.pdf").pages
-        sizes = [(float(page.mediabox.width), float(page.mediabox.height)) for page in original_pages]
-        assert len(sizes) == 2 and sizes[0] != sizes[1]
+        assert len(original_pages) == len(page_ids)
+        for page, width, height in zip(original_pages, widths, heights, strict=True):
+            assert float(page.mediabox.width) * export.MM_PER_POINT == pytest.approx(width, abs=0.5)
+            assert float(page.mediabox.height) * export.MM_PER_POINT == pytest.approx(height, abs=0.5)
 
         output = io.StringIO()
         with redirect_stdout(output):
             result = export.main(args)
         summary = json.loads(output.getvalue())
         assert result == 0, summary
-        width, height = map(mean, zip(*sizes, strict=True))
-        assert summary["page_size_mm"] == [round(size * 25.4 / 72, 1) for size in (width, height)]
-        assert summary["scaled_pages"] == [{"page_id": "0002", "scale": round(width / sizes[1][0], 3)}]
+        assert summary["page_size_mm"] == [120.0, 160.0]
+        assert summary["scaled_pages"] == [{"page_id": "0002", "scale": round(120 / 140, 3)}]
         normalized = PdfReader(book / "pdf" / "book.pdf").pages
-        assert tuple(normalized[0].mediabox) == tuple(normalized[1].mediabox)
         for page_id, page in zip(page_ids, normalized, strict=True):
-            assert abs(float(page.mediabox.width) - width) < 0.0001
-            assert abs(float(page.mediabox.height) - height) < 0.0001
+            assert float(page.mediabox.width) * export.MM_PER_POINT == pytest.approx(120, abs=0.001)
+            assert float(page.mediabox.height) * export.MM_PER_POINT == pytest.approx(160, abs=0.001)
             assert f"Page text {page_id}" in page.extract_text()
+
+
+def test_batch_pdf_order_fallback_and_font_sharing(tmp_path: Path, capsys) -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    book = tmp_path / "sample"
+    for folder in ("html", "pages", "layout", "figures"):
+        (book / folder).mkdir(parents=True)
+    (book / "figures" / "ready.js").write_text("window.__pageReady = true;", encoding="utf-8")
+    selected = []
+    labels = []
+    for number in range(1, 11):
+        page_id = f"{number:04d}"
+        meta = _write_page_inputs(book, page_id)
+        path = book / "html" / f"{page_id}.html"
+        fallback = number == 5
+        label = f"{'Replacement' if fallback else 'Page'} {page_id}"
+        content = (
+            '<meta name="page-size-mm" content="148 210">'
+            '<style>body { font-family: sans-serif; }</style>'
+            f'<p>{label}</p><p>The quick brown fox jumps over the lazy dog 0123456789.</p>'
+            '<script src="../figures/ready.js"></script>'
+        )
+        if fallback:
+            path.write_text(
+                f'<!doctype html><meta name="rebuild" content="haiku">{meta}'
+                '<body data-overflow="1">Original text<script src="../figures/ready.js"></script>',
+                encoding="utf-8",
+            )
+            path = _write_fallback_fixture(book, page_id, meta, replacement=True)
+            path.write_text("<!doctype html>" + path.read_text(encoding="utf-8") + content, encoding="utf-8")
+        else:
+            path.write_text(
+                f'<!doctype html><meta name="rebuild" content="haiku">{meta}{content}', encoding="utf-8",
+            )
+        selected.append(path)
+        labels.append(label)
+
+    result = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    summary = json.loads(capsys.readouterr().out)
+    if summary.get("error") == export.INSTALL_NOTE:
+        pytest.skip("Chromium を起動できません")
+    assert result == 0, summary
+    book_pdf = book / summary["pdf"]
+    assert summary["overflow"] == ["0005"]
+    assert summary["pdf_bytes"] == book_pdf.stat().st_size
+    assert len(summary["warnings"]) == 1 and "画像のページに差し替えた" in summary["warnings"][0]
+    assert not list((book / "html").glob("_book_print_*.html"))
+    for label, page in zip(labels, PdfReader(book_pdf).pages, strict=True):
+        assert page.extract_text().splitlines()[0] == label
+
+    writer = PdfWriter()
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            for path in selected:
+                page.goto(path.as_uri())
+                page.wait_for_function("window.__pageReady === true")
+                pdf = page.pdf(width="148mm", height="210mm", margin=export.PRINT_MARGIN, print_background=True)
+                writer.add_page(PdfReader(io.BytesIO(pdf)).pages[0])
+        finally:
+            browser.close()
+    individual = io.BytesIO()
+    writer.write(individual)
+    assert summary["pdf_bytes"] < individual.tell()
+
+
+@pytest.mark.parametrize("problem", ["count", "size", "print"])
+def test_batch_retries_or_cleans_up_on_failure(tmp_path: Path, capsys, problem: str) -> None:
+    import app
+
+    book = tmp_path / "sample"
+    for folder in ("html", "pages", "layout", "pdf"):
+        (book / folder).mkdir(parents=True)
+    paths = []
+    for page_id in ("0001", "0002", "0003"):
+        meta = _write_page_inputs(book, page_id)
+        path = book / "html" / f"{page_id}.html"
+        path.write_text(
+            f'<meta name="rebuild" content="haiku">{meta}<meta name="page-size-mm" content="148 210">',
+            encoding="utf-8",
+        )
+        paths.append(path)
+    original = book / "pdf" / "book.pdf"
+    original.write_bytes(b"original PDF")
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=420, height=595)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    if problem == "size":
+        writer.add_blank_page(width=200, height=300)
+        wrong_size = io.BytesIO()
+        writer.write(wrong_size)
+    page = Mock()
+    page.evaluate.return_value = False
+    page.main_frame.child_frames = [Mock(), Mock()]
+    browser = Mock()
+    browser.new_page.return_value = page
+    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+    sync_api = SimpleNamespace(
+        Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=lambda: nullcontext(playwright),
+    )
+    batch_files = []
+
+    def print_pdf(**kwargs) -> bytes:
+        if kwargs["prefer_css_page_size"]:
+            active = list((book / "html").glob("_book_print_*.html"))
+            assert len(active) == 1
+            batch_files.extend(active)
+            assert not app.BOOK_FILE_NAMES["html"].fullmatch(active[0].name)
+            assert all(frame.wait_for_function.called for frame in page.main_frame.child_frames)
+            if problem == "print":
+                raise RuntimeError("print failed")
+            if problem == "size":
+                return wrong_size.getvalue()
+            page.main_frame.child_frames = [Mock()]
+        return buffer.getvalue()
+
+    page.pdf.side_effect = print_pdf
+    args = ["--books-dir", str(tmp_path), "--book", book.name]
+    if problem == "size":
+        args.append("--keep-page-size")
+    with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), patch.object(export, "PRINT_BATCH_SIZE", 2):
+        result = export.main(args)
+    summary = json.loads(capsys.readouterr().out)
+    assert result == int(problem == "print"), summary
+    assert batch_files and not any(path.exists() for path in batch_files)
+    assert not list((book / "html").glob("_book_print_*.html"))
+    assert [entry.args[0] for entry in page.goto.call_args_list[:3]] == [path.as_uri() for path in paths]
+    if problem == "print":
+        assert "print failed" in summary["error"]
+        assert original.read_bytes() == b"original PDF"
+    else:
+        assert len(PdfReader(original).pages) == 3
+        warning = "一括印刷" if problem == "count" else "ページごとの用紙寸法を維持できなかった"
+        assert sum(warning in note for note in summary["warnings"]) == 1
+        assert [entry.kwargs["prefer_css_page_size"] for entry in page.pdf.call_args_list] == [
+            True, False, False, problem == "count",
+        ]
 
 
 if __name__ == "__main__":
