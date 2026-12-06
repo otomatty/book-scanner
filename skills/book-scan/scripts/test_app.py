@@ -2812,6 +2812,15 @@ def test_no_process_sends_no_page_bands(tmp_path, monkeypatch):
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
     library.start_capture({"book": "one", "kind": "retake", "shot": "0002"})
     wait_until(lambda: library.active is None and library.last_capture is not None)
+    # 撮り足し（fill）も、何も送らない読み取り役で撮る。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    fill_reader = library.active.scanner.pagenum_reader
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 1)
+    fill = library.capture_stop()
+    assert isinstance(fill_reader, app.NoSendReader)
+    assert fill["kind"] == "fill" and len(fill["shots"]) == 1 and fill["shots"][0] in ledger.load(path)["shots"]
     library.shutdown()
     assert calls == [] and all(isinstance(r, app.NoSendReader) for r in reads)
     assert reads and not any(w == app.SCANNER_UNAVAILABLE_WARNING for w in library.warnings)
