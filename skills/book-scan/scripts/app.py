@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -28,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import capture
 import cli
@@ -40,8 +41,27 @@ UI_DIR = Path(__file__).with_name("app_ui")
 MAX_JSON_BYTES = 64 * 1024
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+# 再現の HTML（rebuild.py）は KaTeX を cdn.jsdelivr.net から読み、../figures/ の画像を参照する。
+BOOK_HTML_CSP = (
+    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "font-src https://cdn.jsdelivr.net data:; script-src https://cdn.jsdelivr.net 'unsafe-inline'; "
+    "frame-ancestors 'self'"
+)
+SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
+DECISIONS = ("ok", "later", "retake")
+BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures)/([^/]+)")
+BOOK_FILE_NAMES = {
+    "pages": re.compile(r"[0-9]{4}[LR]?\.png"),
+    "html": re.compile(r"[0-9]{4}[LR]?(\.html|\.fallback\.jpg)"),
+    "figures": re.compile(r"[0-9]{4}[LR]?-[A-Za-z0-9_.-]+\.(png|jpg|jpeg|svg)"),
+}
+BOOK_FILE_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
+    ".html": "text/html; charset=utf-8",
+}
 ATTENTION = {
     "edge": (10, "本が画面の端にかかっています", "本をマットの中央に寄せてください"),
     "dark": (10, "照明が暗い", "本に照明を当ててください"),
@@ -393,6 +413,14 @@ def mtime(path):
         return None
 
 
+def items_signature(items):
+    """判定したときの確認箇所を表す署名（kind と box の並び）。"""
+    pairs = [[item.get("kind"), item.get("box")] if isinstance(item, dict) else [None, None]
+             for item in items]
+    text = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def session_time(value):
     if not isinstance(value, str):
         return None
@@ -447,10 +475,15 @@ class Book:
         self.derived = ledger.load(self.path)["derived"]
         report = read_json(self.path / "review" / "issues.json", {})
         pages = report.get("pages")
-        self.review = {
-            row["page"] for row in (pages if isinstance(pages, list) else [])
-            if isinstance(row, dict) and isinstance(row.get("page"), str) and row.get("items")
+        self.issue_pages = {
+            row["page"]: row for row in (pages if isinstance(pages, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("page"), str)
         }
+        decisions = read_json(self.path / "review" / "decisions.json", {}).get("pages")
+        self.decisions = decisions if isinstance(decisions, dict) else {}
+        # 確認が必要なページ（判定が ok で、箇所が変わっていないページは除く）。
+        self.review_total = {page for page, row in self.issue_pages.items() if row.get("items")}
+        self.review = {page for page in self.review_total if not self.reviewed(page)}
         self.processing = set()
         for page in self.derived["pages"]:
             name = page["page"]
@@ -458,6 +491,38 @@ class Book:
             png = mtime(self.path / "pages" / f"{name}.png")
             if html is None or (png is not None and html < png):
                 self.processing.add(name)
+
+    def decision(self, page):
+        row = self.decisions.get(page)
+        value = row.get("decision") if isinstance(row, dict) else None
+        return value if value in DECISIONS else None
+
+    def reviewed(self, page):
+        """判定が ok で、そのときと確認箇所が同じなら True。"""
+        row = self.decisions.get(page)
+        items = self.issue_pages.get(page, {}).get("items")
+        return (self.decision(page) == "ok" and isinstance(items, list)
+                and row.get("items_sig") == items_signature(items))
+
+    def review_data(self):
+        order = ledger.book_order(self.path, self.review_total)
+        labels = {row["page"]: row["label"] for row in self.derived["pages"]}
+        pages = []
+        for page in order:
+            if page not in self.review:
+                continue
+            row = self.issue_pages[page]
+            reasons = row.get("reasons")
+            pages.append({
+                "page": page, "label": labels.get(page), "shot": page[:4], "items": row["items"],
+                "reasons": reasons if isinstance(reasons, dict) else {},
+                "decision": self.decision(page),
+                "has_html": (self.path / "html" / f"{page}.html").is_file(),
+                "has_image": (self.path / "pages" / f"{page}.png").is_file(),
+                "processing": page in self.processing,
+            })
+        return {"book": self.path.name, "title": self.title, "pages": pages,
+                "done": len(self.review_total) - len(self.review), "total": len(self.review_total)}
 
     @property
     def title(self):
@@ -544,7 +609,7 @@ class Book:
             return {
                 "number": n, "label": rows[0]["label"] if rows else ledger._label(n, kind),
                 "state": state, "today": today, "processing": bool(self.processing & ids),
-                "review": bool(self.review & ids),
+                "review": bool(self.review & ids), "review_pages": sorted(self.review & ids),
                 "shots": list(dict.fromkeys(row["shot"] for row in rows)),
                 "inferred": any(row["inferred"] for row in rows), "duplicate": len(rows) > 1,
                 "current": bookmark.get("page") in ids,
@@ -599,6 +664,7 @@ class App:
         self.record = record
         self.camera = CameraHub(camera_factory)
         self.mutations = threading.Lock()
+        self.decisions_lock = threading.Lock()
         self.finished = threading.Event()
         self.stopped_by = None
         self.active = None
@@ -800,6 +866,51 @@ class App:
             "processing": self.processing(active.id),
         }
 
+    def review(self, id):
+        return self.book(id).review_data()
+
+    def review_decide(self, data):
+        page, decision = data.get("page"), data.get("decision")
+        if not isinstance(page, str) or not REVIEW_PAGE_RE.fullmatch(page):
+            raise ValueError("ページ ID は 4 桁の数字に L か R を付けた形で指定してください")
+        if decision not in DECISIONS:
+            raise ValueError("判定は ok、later、retake のどれかにしてください")
+        path = self.path(data.get("book"))
+        # 読書の停止（mutations）を待たせないよう、判定は別の鍵で書く。
+        with self.decisions_lock:
+            row = Book(path, []).issue_pages.get(page)
+            if row is None:
+                raise ValueError("そのページは確認の一覧にありません")
+            items = row.get("items")
+            file = path / "review" / "decisions.json"
+            pages = read_json(file, {}).get("pages")
+            pages = dict(pages) if isinstance(pages, dict) else {}
+            pages[page] = {"decision": decision, "at": timestamp(),
+                           "items_sig": items_signature(items if isinstance(items, list) else [])}
+            file.parent.mkdir(exist_ok=True)
+            write_json(file, {"version": 1, "pages": pages})
+        return {"page": page, "decision": decision}
+
+    def book_file(self, id, kind, name):
+        """本のフォルダの中の読み取り専用のファイル。なければ None。"""
+        try:
+            book = self.path(id)
+        except ValueError:
+            return None
+        if not BOOK_FILE_NAMES[kind].fullmatch(name):
+            return None
+        try:
+            root = book.resolve(strict=True)
+            file = (root / kind / name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if not file.is_relative_to(root) or not file.is_file():
+            return None
+        try:
+            return file.read_bytes(), BOOK_FILE_TYPES[file.suffix.lower()]
+        except OSError:
+            return None
+
     def close_data(self, id, session=None):
         book = self.book(id)
         if session is None:
@@ -960,12 +1071,15 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                         503: "カメラの映像を準備しています"}
             self._json(code, {"error": messages.get(code, "このリクエストには対応していません")})
 
-        def _send(self, code, content_type, body):
+        def _send(self, code, content_type, body, headers=None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if content_type.startswith("text/html"):
+            if headers is not None:
+                for key, value in headers.items():
+                    self.send_header(key, value)
+            elif content_type.startswith("text/html"):
                 self.send_header("Content-Security-Policy", CSP)
             self.end_headers()
             if self.command != "HEAD":
@@ -1006,6 +1120,21 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                                  "processing": app.processing(book)})
             elif path == "/api/close":
                 self._json(200, app.close_data(book, query.get("session", [None])[0]))
+            elif path == "/api/review":
+                self._json(200, app.review(book))
+            elif BOOK_FILE_ROUTE.fullmatch(path):
+                id, kind, name = (unquote(part) for part in BOOK_FILE_ROUTE.fullmatch(path).groups())
+                found = app.book_file(id, kind, name)
+                if found is None:
+                    self.send_error(404)
+                    return
+                body, content_type = found
+                headers = {"X-Content-Type-Options": "nosniff"}
+                if content_type.startswith("text/html"):
+                    headers["Content-Security-Policy"] = BOOK_HTML_CSP
+                elif content_type == "image/svg+xml":
+                    headers["Content-Security-Policy"] = SVG_CSP
+                self._send(200, content_type, body, headers)
             elif path == "/preview.jpg":
                 active = app.active
                 frame = active.scanner.preview if active else None
@@ -1067,6 +1196,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.stop(timeout=60)
             elif path == "/api/close/done":
                 result = app.close_done(data.get("book"), data.get("session"))
+            elif path == "/api/review/decide":
+                result = app.review_decide(data)
             elif path == "/api/quit":
                 try:
                     self._json(200, {"ok": True})

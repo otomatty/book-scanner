@@ -807,3 +807,199 @@ def test_shutdown_closes_processors(tmp_path):
     assert seen == [60]
     assert library.warnings == ["裏の処理が 4 枚分残りました。次に開いたときか process.py で処理できます"]
     assert library.processing_summary() == {"one": {"running": False}}
+
+
+@pytest.fixture
+def review_app(tmp_path):
+    library = app.App(tmp_path)
+    library.create({"title": "確認の本", "id": "rev", "total_pages": 10})
+    path = tmp_path / "rev"
+    for index, label in enumerate(("1", "2", "3", "4"), 1):
+        add_page(path, f"{index:04d}", label, TODAY)
+        rendered(path, f"{index:04d}")
+    (path / "review").mkdir()
+    box = {"kind": "equation_latex", "box": [10, 20, 110, 70], "latex": "x", "ocr_text": "y"}
+    # issues.json は本の順でなくてもよい（返すときに台帳の順に並べる）。
+    app.write_json(path / "review" / "issues.json", {"pages": [
+        {"page": "0003", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]},
+        {"page": "0001", "reasons": {"equation_latex": 1}, "items": [box]},
+        {"page": "0002", "reasons": {"stale": 1}, "items": [{"kind": "stale", "box": None}]},
+        {"page": "0004", "reasons": {}, "items": [], "info": [{"kind": "code_text_minor", "box": None}]},
+    ]})
+    app.write_json(path / "reading.json", {"sessions": [
+        {"session": TODAY, "started_at": TODAY, "ended_at": "2026-12-06T08:45:20+00:00", "closed": False},
+    ]})
+    return library
+
+
+def review_numbers(library):
+    shelf = next(row for row in library.shelf()["books"] if row["id"] == "rev")
+    return shelf["review"], library.close_data("rev", TODAY)["review"]
+
+
+def test_review_queue_and_decisions(review_app, tmp_path):
+    library = review_app
+    path = tmp_path / "rev"
+    queue = library.review("rev")
+    assert [row["page"] for row in queue["pages"]] == ["0001", "0002", "0003"]
+    assert queue["book"] == "rev" and queue["title"] == "確認の本" and queue["done"] == 0 and queue["total"] == 3
+    first = queue["pages"][0]
+    assert first["label"] == "1" and first["shot"] == "0001" and first["decision"] is None
+    assert first["items"][0]["box"] == [10, 20, 110, 70] and first["reasons"] == {"equation_latex": 1}
+    assert first["has_html"] and first["has_image"] and not first["processing"]
+    assert review_numbers(library) == (3, 3)
+
+    assert library.review_decide({"book": "rev", "page": "0001", "decision": "ok"}) == {
+        "page": "0001", "decision": "ok"}
+    saved = app.read_json(path / "review" / "decisions.json", {})
+    assert saved["version"] == 1 and set(saved["pages"]["0001"]) == {"decision", "at", "items_sig"}
+    assert not list((path / "review").glob("*.tmp"))
+    queue = library.review("rev")
+    assert [row["page"] for row in queue["pages"]] == ["0002", "0003"]
+    assert queue["done"] == 1 and queue["total"] == 3
+    assert review_numbers(library) == (2, 2)
+
+    # later と retake は列に残り、decision に出る。
+    library.review_decide({"book": "rev", "page": "0002", "decision": "later"})
+    library.review_decide({"book": "rev", "page": "0003", "decision": "retake"})
+    queue = library.review("rev")
+    assert [(row["page"], row["decision"]) for row in queue["pages"]] == [
+        ("0002", "later"), ("0003", "retake")]
+    assert review_numbers(library) == (2, 2)
+    # ok から later に変えると、列に戻る。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "later"})
+    assert [row["page"] for row in library.review("rev")["pages"]] == ["0001", "0002", "0003"]
+
+    # ok のあとに items が変わると列に戻る。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "ok"})
+    assert "0001" not in {row["page"] for row in library.review("rev")["pages"]}
+    report = app.read_json(path / "review" / "issues.json", {})
+    report["pages"][1]["items"][0]["box"] = [10, 20, 110, 80]
+    app.write_json(path / "review" / "issues.json", report)
+    assert "0001" in {row["page"] for row in library.review("rev")["pages"]}
+    assert library.review("rev")["done"] == 0
+    # items の中身（kind と box 以外）が変わっても、判定は有効のまま。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "ok"})
+    report["pages"][1]["items"][0]["latex"] = "z"
+    app.write_json(path / "review" / "issues.json", report)
+    assert "0001" not in {row["page"] for row in library.review("rev")["pages"]}
+    cell = next(cell for band in library.book("rev").page_map(TODAY)["bands"] for cell in band["cells"]
+                if cell["number"] == 1)
+    assert cell["state"] != "review" and cell["review_pages"] == []
+
+
+def test_review_decide_validation(review_app, tmp_path):
+    library = review_app
+    for data in [
+        {"book": "rev", "page": "1", "decision": "ok"},
+        {"book": "rev", "page": "../0001", "decision": "ok"},
+        {"book": "rev", "page": "0001X", "decision": "ok"},
+        {"book": "rev", "page": 1, "decision": "ok"},
+        {"book": "rev", "page": "0009", "decision": "ok"},
+        {"book": "rev", "page": "0001", "decision": "skip"},
+        {"book": "rev", "page": "0001", "decision": None},
+        {"book": "../rev", "page": "0001", "decision": "ok"},
+        {"book": "none", "page": "0001", "decision": "ok"},
+        {"page": "0001", "decision": "ok"},
+    ]:
+        with pytest.raises(ValueError):
+            library.review_decide(data)
+    assert not (tmp_path / "rev" / "review" / "decisions.json").exists()
+    # issues.json に対応する L / R の ID も受け付ける。
+    report = app.read_json(tmp_path / "rev" / "review" / "issues.json", {})
+    report["pages"].append({"page": "0005L", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]})
+    app.write_json(tmp_path / "rev" / "review" / "issues.json", report)
+    assert library.review_decide({"book": "rev", "page": "0005L", "decision": "later"})["page"] == "0005L"
+
+
+def test_review_with_broken_files(tmp_path):
+    library = app.App(tmp_path, book="empty")
+    assert library.review("empty") == {"book": "empty", "title": "empty", "pages": [], "done": 0, "total": 0}
+    (tmp_path / "empty" / "review").mkdir()
+    (tmp_path / "empty" / "review" / "decisions.json").write_text("{broken", encoding="utf-8")
+    app.write_json(tmp_path / "empty" / "review" / "issues.json", {"pages": [
+        {"page": "0001", "items": [{"kind": "blur", "box": None}]}]})
+    assert [row["page"] for row in library.review("empty")["pages"]] == ["0001"]
+    library.review_decide({"book": "empty", "page": "0001", "decision": "ok"})
+    assert library.review("empty")["pages"] == []
+
+
+def test_review_http_and_files(review_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    server = app.make_server(review_app, 8767)
+    send = server.send
+    path = tmp_path / "rev"
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    index = send("GET", "/")[1]["Content-Security-Policy"]
+    assert "frame-src 'self'" in index and "img-src 'self' data:" in index
+
+    assert [row["page"] for row in json.loads(send("GET", "/api/review?book=rev")[2])["pages"]] == [
+        "0001", "0002", "0003"]
+    assert send("GET", "/api/review?book=" + "..%2Frev")[0] == 400
+    body = json.dumps({"book": "rev", "page": "0001", "decision": "ok"})
+    assert send("POST", "/api/review/decide", body=body, headers={"Content-Type": "application/json"})[0] == 403
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    assert send("POST", "/api/review/decide", body=body, headers={"X-Scan-Token": "x", "Content-Type": "application/json"})[0] == 403
+    assert send("POST", "/api/review/decide", headers=headers, body=body)[0] == 200
+    assert send("POST", "/api/review/decide", headers=headers,
+                body=json.dumps({"book": "rev", "page": "0001", "decision": "no"}))[0] == 400
+    assert json.loads(send("GET", "/api/review?book=rev")[2])["done"] == 1
+
+    (path / "pages" / "0001.png").write_bytes(b"\x89PNG-data")
+    (path / "html" / "0001.html").write_text("<p>再現</p>", encoding="utf-8")
+    (path / "html" / "0001.fallback.jpg").write_bytes(b"\xff\xd8jpeg")
+    (path / "figures").mkdir()
+    (path / "figures" / "0001-fig1-abc123.jpg").write_bytes(b"\xff\xd8fig")
+    (path / "figures" / "0001-fig2-abc123.svg").write_text("<svg/>", encoding="utf-8")
+
+    status, headers, content = send("GET", "/book/rev/pages/0001.png")
+    assert status == 200 and content == b"\x89PNG-data" and headers["Content-Type"] == "image/png"
+    assert headers["Cache-Control"] == "no-store" and headers["X-Content-Type-Options"] == "nosniff"
+    status, headers, content = send("GET", "/book/rev/html/0001.html")
+    assert status == 200 and content == "<p>再現</p>".encode()
+    assert headers["Content-Type"] == "text/html; charset=utf-8" and headers["X-Content-Type-Options"] == "nosniff"
+    policy = headers["Content-Security-Policy"]
+    assert policy == app.BOOK_HTML_CSP and "https://cdn.jsdelivr.net" in policy and "frame-ancestors 'self'" in policy
+    assert send("GET", "/book/rev/html/0001.fallback.jpg")[1]["Content-Type"] == "image/jpeg"
+    assert send("GET", "/book/rev/figures/0001-fig1-abc123.jpg")[1]["Content-Type"] == "image/jpeg"
+    status, headers, _ = send("GET", "/book/rev/figures/0001-fig2-abc123.svg")
+    assert status == 200 and headers["Content-Type"] == "image/svg+xml" and "sandbox" in headers["Content-Security-Policy"]
+
+    for url in [
+        "/book/rev/pages/0009.png",  # ファイルがない
+        "/book/rev/pages/..%2Fraw%2F0001.jpg", "/book/rev/pages/../0001.png", "/book/rev/pages/0001.png/x",
+        "/book/rev/pages/0001.jpg", "/book/rev/pages/1.png", "/book/rev/html/0001.fallback.html",
+        "/book/rev/html/0001L.html", "/book/rev/figures/0001.jpg", "/book/rev/figures/fig.jpg",
+        "/book/rev/figures/0001-fig1-abc123.gif", "/book/rev/raw/0001.jpg", "/book/rev/review/issues.json",
+        "/book/..%2Frev/pages/0001.png", "/book/none/pages/0001.png", "/book/rev/pages/",
+        "/book/rev/pages/0001.png%00",
+    ]:
+        assert send("GET", url)[0] == 404, url
+    assert send("POST", "/book/rev/pages/0001.png", headers={"X-Scan-Token": token, "Content-Type": "application/json"},
+                body="{}")[0] == 404
+
+
+def test_book_files_do_not_follow_links_out(review_app, tmp_path):
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"secret")
+    path = tmp_path / "rev"
+    (path / "figures").mkdir()
+    try:
+        (path / "pages" / "0002.png").unlink()
+        (path / "pages" / "0002.png").symlink_to(outside)
+        (path / "figures" / "0001-fig1-x.png").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("シンボリックリンクを作れない")
+    assert review_app.book_file("rev", "pages", "0002.png") is None
+    assert review_app.book_file("rev", "figures", "0001-fig1-x.png") is None
+    assert review_app.book_file("rev", "pages", "0001.png") is not None
+    # フォルダごと外を指す場合も出ない。
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "0003.png").write_bytes(b"x")
+    (path / "pages" / "0003.png").unlink()
+    for child in (path / "pages").iterdir():
+        child.unlink()
+    (path / "pages").rmdir()
+    (path / "pages").symlink_to(other, target_is_directory=True)
+    assert review_app.book_file("rev", "pages", "0003.png") is None

@@ -28,8 +28,8 @@ const dateLabel = (value, full = false) => {
   return full ? `${date.getFullYear()}/${day}` : day;
 };
 const query = params => new URLSearchParams(params).toString();
-const hash = (scene, book, session) => "#" + query({
-  scene, ...(book ? { book } : {}), ...(session ? { session } : {}),
+const hash = (scene, book, session, page) => "#" + query({
+  scene, ...(book ? { book } : {}), ...(session ? { session } : {}), ...(page ? { page } : {}),
 });
 const button = (action, label, kind = "", book = "", extra = "") =>
   `<button type="button" data-action="${action}" data-book="${escape(book)}" class="${kind}" aria-label="${escape(label)}" ${extra}>${escape(label)}</button>`;
@@ -53,6 +53,8 @@ let audio;
 let busy = false;
 let pendingHash = false;
 let quitting = false;
+let review = null;
+let noteTimer;
 
 class RequestError extends Error {}
 
@@ -172,7 +174,9 @@ function shelfCard(item) {
         ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>
-    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}${label === "処理の残り" && item.processing?.running
+    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${label === "確認が必要" && value >= 1
+      ? `<a href="${escape(hash("review", item.id))}" class="button plain count-button" aria-label="確認が必要 ${value} ページを確認する">${value}</a>`
+      : value}${label === "処理の残り" && item.processing?.running
       ? ' <small class="running">処理中</small>' : ""}</dd></div>`).join("")}</dl>
     ${unclosed ? link(hash("close", item.id, unclosed.session),
       `前回（${dateLabel(unclosed.ended_at || unclosed.started_at)}）の読み終えをまだ見ていません`, "button plain unclosed") : ""}
@@ -222,7 +226,8 @@ function closeView(item) {
     <div class="close-rows">
       <div class="close-row ${item.missing.length ? "gap-row" : ""}"><h2>抜けの疑い</h2><div>${missing}</div></div>
       <div class="close-row"><h2>未読</h2><div><strong>${escape(item.skipped.join("、") || "なし")}</strong><p>拾い読みで飛ばした範囲。読んだときに撮れる</p></div></div>
-      <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p></div></div>
+      <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p>
+        ${item.review >= 1 ? link(hash("review", item.book), "今確認する", "button plain") : ""}</div></div>
       <div class="close-row"><h2>処理の残り</h2><div><strong>${item.processing_left} ページ</strong>${processingNote(item.processing)}</div></div>
     </div>
     <footer class="close-footer"><div><b>エージェントへの要約</b><p>${escape(item.summary)}</p></div>
@@ -278,11 +283,204 @@ function selectPage(index, focus = false) {
   if (cell.processing && cell.state !== "processing") notes.push(states.processing);
   if (cell.inferred) notes.push("前後のページから推定");
   if (cell.duplicate) notes.push("同じ番号を複数撮影");
+  const check = cell.review_pages?.length
+    ? link(hash("review", data.id, null, cell.review_pages[0]), "確認する", "button plain") : "";
   document.querySelector(".page-detail").innerHTML =
-    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>`;
+    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>${check}`;
   if (focus) target.focus();
 }
 
+const reasonNames = {
+  blur: "ぼけ", fallback: "再現できず画像のページ", not_rebuilt: "再現がない", stale: "再現が古い",
+  haiku_response_unreadable: "Haiku の応答が読めない", low_confidence: "信頼度の低い行",
+  unplaced_lines: "領域に入らなかった行", equation_latex: "数式（Haiku の書き起こし）",
+  code_text_differs: "コードの食い違い", code_text_missing: "コードの文字がない（Haiku が空）",
+  table_text_differs: "表の食い違い", page_number_gap: "ページ番号の飛び",
+  page_number_duplicate: "ページ番号の重複", page_number_mismatch: "ページ番号の食い違い",
+  unknown_line_ids: "不明な行",
+};
+const DECISIONS = ["ok", "later", "retake"];
+const circled = number => number <= 20 ? String.fromCodePoint(0x2460 + number - 1) : String(number);
+const clip = (value, length = 60) => {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > length ? `${text.slice(0, length)}…` : text;
+};
+
+function itemDetail(item) {
+  const haiku = item.haiku_text ?? item.latex;
+  if (item.ocr_text !== undefined || haiku !== undefined) {
+    return `OCR『${clip(item.ocr_text)}』→ Haiku『${clip(haiku)}』`;
+  }
+  if (typeof item.text === "string") return `『${clip(item.text)}』`;
+  const note = item.message ?? item.reason;
+  return typeof note === "string" ? clip(note, 100) : "";
+}
+
+function reviewPaper(source, page, size) {
+  const marks = page.items.map((item, index) => item.box ? `<button type="button" class="mark" data-action="mark"
+    data-index="${index}" aria-pressed="${review.active === index}" aria-label="${circled(index + 1)} ${escape(reasonNames[item.kind] ?? item.kind)}"
+    ${size ? "" : "hidden"}>${circled(index + 1)}</button>` : "").join("");
+  const id = encodeURIComponent(data.book);
+  const name = encodeURIComponent(page.page);
+  if (source) {
+    return `<section class="paper-panel"><h2>元ページ</h2><div class="paper paper-source">${page.has_image
+      ? `<img src="/book/${id}/pages/${name}.png" alt="元ページ ${escape(page.label ?? page.page)}">` : '<p class="paper-empty">元ページの画像がありません</p>'}${marks}</div></section>`;
+  }
+  return `<section class="paper-panel"><h2>再現</h2><div class="paper paper-render">${page.has_html
+    ? `<iframe sandbox="allow-scripts" src="/book/${id}/html/${name}.html" title="再現 ${escape(page.label ?? page.page)}"></iframe>`
+    : '<p class="paper-empty">まだ再現していません（処理中）</p>'}${marks}</div></section>`;
+}
+
+function reviewSummary() {
+  const outcomes = Object.values(review.outcomes);
+  const count = key => outcomes.filter(value => value === key).length;
+  const text = review.queue.length
+    ? `確認 ${outcomes.length} ページ: OK ${count("ok")}、あとで ${count("later")}、撮り直し ${count("retake")}`
+    : "確認が必要なページはありません";
+  return frame(`<section class="review review-summary">
+    ${heading("確認", escape(data.title))}
+    <p class="review-result" role="status">${escape(text)}</p>
+    <div class="actions">${link(hash("shelf"), "本棚へ", "button primary")}${link(hash("book", data.book), "1 冊の全体", "button plain")}</div>
+  </section>`);
+}
+
+function reviewView() {
+  const { queue, index } = review;
+  if (!queue.length || review.finished) return reviewSummary();
+  const page = queue[index];
+  const size = review.sizes[page.page];
+  const list = page.items.map((item, number) => `<li><button type="button" data-action="issue" data-index="${number}"
+    aria-pressed="${review.active === number}"><b>${circled(number + 1)}</b>
+    <span class="issue-kind">${escape(reasonNames[item.kind] ?? item.kind)}</span>
+    ${item.box ? "" : '<em class="whole">ページ全体</em>'}
+    <span class="issue-detail">${escape(itemDetail(item))}</span></button></li>`).join("");
+  return frame(`<section class="review">
+    ${heading(`確認 <span>p.${escape(page.label ?? page.page)}</span>`,
+      `${escape(data.title)} <span class="divider">／</span> 後で確認できる`,
+      `<div class="review-progress"><span>${index + 1} / ${queue.length} ページ</span><progress value="${index + 1}" max="${queue.length}" aria-label="確認の進み具合"></progress></div>`)}
+    <div class="paper-comparison">${reviewPaper(true, page, size)}${reviewPaper(false, page, size)}</div>
+    <ol class="issue-list" aria-label="確認が必要な箇所">${list}</ol>
+    <div class="review-actions">
+      <button type="button" data-action="review-prev" aria-label="前のページ" ${index === 0 ? "disabled" : ""}>← 前</button>
+      <div class="actions">
+        <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK">OK <kbd>Enter</kbd></button>
+        <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す">撮り直す <kbd>R</kbd></button>
+        <button type="button" data-action="decide" data-decision="later" aria-label="あとで">あとで <kbd>S</kbd></button>
+      </div>
+      <span class="review-note" role="status">${escape(review.note)}</span>
+      <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
+    </div>
+  </section>`);
+}
+
+function layoutReview() {
+  if (!review || review.finished) return;
+  const page = review.queue[review.index];
+  const source = document.querySelector(".paper-source");
+  const render = document.querySelector(".paper-render");
+  const image = source?.querySelector("img");
+  const size = page && review.sizes[page.page];
+  if (!size || !image || !image.clientWidth) return;
+  for (const mark of document.querySelectorAll(".mark")) {
+    const box = page.items[Number(mark.dataset.index)]?.box;
+    if (!Array.isArray(box) || box.length !== 4) continue;
+    const [x0, y0, x1, y1] = box;
+    const percent = (value, whole) => Math.min(100, Math.max(0, 100 * value / whole));
+    const left = percent(Math.min(x0, x1), size.w);
+    const top = percent(Math.min(y0, y1), size.h);
+    mark.style.cssText = `left:${left}%;top:${top}%;width:${Math.max(0, percent(Math.max(x0, x1), size.w) - left)}%;`
+      + `height:${Math.max(0, percent(Math.max(y0, y1), size.h) - top)}%`;
+    mark.hidden = false;
+  }
+  render.style.width = `${image.clientWidth}px`;
+  render.style.height = `${image.clientHeight}px`;
+  const frameElement = render.querySelector("iframe");
+  if (frameElement) {
+    // 再現の HTML はページ画像の画素を 11.7 画素/mm の mm に換えた大きさ。縦横比は元ページと同じ。
+    const width = size.w / 11.7 * 96 / 25.4;
+    const height = size.h / 11.7 * 96 / 25.4;
+    frameElement.style.cssText = `width:${width}px;height:${height}px;transform:scale(${image.clientWidth / width})`;
+  }
+}
+
+function renderReview() {
+  app.innerHTML = reviewView();
+  const page = review.queue[review.index];
+  const image = document.querySelector(".paper-source img");
+  if (!image || !page || review.finished) return;
+  const ready = () => {
+    if (!image.naturalWidth) return;
+    review.sizes[page.page] = { w: image.naturalWidth, h: image.naturalHeight };
+    layoutReview();
+  };
+  if (image.complete) ready();
+  else image.addEventListener("load", ready, { once: true });
+}
+
+window.addEventListener("resize", () => layoutReview());
+
+function initReview(result, wanted) {
+  const queue = result.pages.map(page => ({ ...page }));
+  const found = queue.findIndex(page => page.page === wanted);
+  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, finished: false, note: "" };
+}
+
+function updateReview(result) {
+  if (!review) {
+    initReview(result, scene.page);
+    renderReview();
+    return;
+  }
+  const shown = review.queue[review.index];
+  const before = JSON.stringify([shown, review.queue.length]);
+  for (const fresh of result.pages) {
+    const known = review.queue.findIndex(page => page.page === fresh.page);
+    if (known >= 0) review.queue[known] = { ...fresh, decision: review.outcomes[fresh.page] ?? fresh.decision };
+    else if (!review.finished) review.queue.push({ ...fresh });
+  }
+  if (JSON.stringify([review.queue[review.index], review.queue.length]) !== before) renderReview();
+}
+
+function reviewMove(delta) {
+  if (!review || review.finished) return;
+  const index = review.index + delta;
+  if (index < 0 || index >= review.queue.length) return;
+  review.index = index;
+  review.active = 0;
+  review.note = "";
+  renderReview();
+}
+
+function reviewSelect(index) {
+  review.active = review.active === index ? null : index;
+  for (const control of document.querySelectorAll(".mark, .issue-list button")) {
+    control.setAttribute("aria-pressed", String(Number(control.dataset.index) === review.active));
+  }
+}
+
+function reviewDecide(decision) {
+  if (!review || review.finished || !DECISIONS.includes(decision)) return;
+  const page = review.queue[review.index];
+  if (!page) return;
+  action(async () => {
+    await request("/api/review/decide", { book: data.book, page: page.page, decision });
+    page.decision = decision;
+    review.outcomes[page.page] = decision;
+    review.note = decision === "retake" ? "撮り直しは次の版で入ります" : "";
+    if (review.index + 1 >= review.queue.length) review.finished = true;
+    else review.index += 1;
+    review.active = 0;
+    renderReview();
+    if (review.note) {
+      clearTimeout(noteTimer);
+      noteTimer = setTimeout(() => {
+        review.note = "";
+        const note = document.querySelector(".review-note");
+        if (note) note.textContent = "";
+      }, 3000);
+    }
+  });
+}
 function readingView(info, opening = false) {
   const batch = info.mode === "batch";
   return `<main class="reading" aria-label="${batch ? "まとめて撮る" : "読書中"}">
@@ -399,13 +597,13 @@ function locationScene() {
   const params = new URLSearchParams(location.hash.slice(1));
   const name = params.get("scene");
   return {
-    name: ["reading", "close", "book"].includes(name) ? name : "shelf",
-    book: params.get("book"), session: params.get("session"),
+    name: ["reading", "close", "book", "review"].includes(name) ? name : "shelf",
+    book: params.get("book"), session: params.get("session"), page: params.get("page"),
   };
 }
 
-function go(name, book, session, replace = false) {
-  const destination = hash(name, book, session);
+function go(name, book, session, replace = false, page = null) {
+  const destination = hash(name, book, session, page);
   if (destination !== location.hash) {
     if (replace) history.replaceState(null, "", destination);
     else history.pushState(null, "", destination);
@@ -438,6 +636,7 @@ function updatePage(result) {
   dataKey = key;
   if (scene.name === "shelf") preserveView(shelf);
   if (scene.name === "close") preserveView(closeView);
+  if (scene.name === "review") updateReview(result);
   if (scene.name === "book") {
     const cells = data.bands.flatMap(band => band.cells);
     if (selected === null || !cells[selected]) {
@@ -482,8 +681,10 @@ async function poll() {
 
 function enter(next) {
   scene = next;
-  currentKey = hash(next.name, next.book, next.session);
+  currentKey = hash(next.name, next.book, next.session, next.page);
   selected = null;
+  review = null;
+  clearTimeout(noteTimer);
   data = null;
   dataKey = "";
   clearMessage();
@@ -531,7 +732,7 @@ function syncHash() {
       if (active) next = { name: "reading", book: active.book, session: active.session };
       else next = { name: "shelf" };
     }
-    const canonical = hash(next.name, next.book, next.session);
+    const canonical = hash(next.name, next.book, next.session, next.page);
     if (location.hash !== canonical) history.replaceState(null, "", canonical);
     if (canonical !== currentKey) enter(next);
   });
@@ -632,6 +833,19 @@ app.addEventListener("click", event => {
     case "page":
       selectPage(Number(control.dataset.index));
       break;
+    case "mark":
+    case "issue":
+      if (review) reviewSelect(Number(control.dataset.index));
+      break;
+    case "decide":
+      reviewDecide(control.dataset.decision);
+      break;
+    case "review-prev":
+      reviewMove(-1);
+      break;
+    case "review-next":
+      reviewMove(1);
+      break;
   }
 });
 
@@ -643,6 +857,20 @@ app.addEventListener("keydown", event => {
   if (delta === undefined) return;
   event.preventDefault();
   selectPage(Number(page.dataset.index) + delta, true);
+});
+
+document.addEventListener("keydown", event => {
+  if (scene?.name !== "review" || !review || review.finished || !review.queue.length) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.defaultPrevented) return;
+  if (event.target.closest("input, textarea, select, dialog")) return;
+  const key = event.key.toLowerCase();
+  if (key === "enter" && event.target.closest("a, button, summary")) return;
+  const name = { arrowleft: "previous", arrowright: "next", enter: "ok", r: "retake", s: "later" }[key];
+  if (!name) return;
+  event.preventDefault();
+  if (name === "previous") reviewMove(-1);
+  else if (name === "next") reviewMove(1);
+  else reviewDecide(name);
 });
 
 app.addEventListener("change", event => {

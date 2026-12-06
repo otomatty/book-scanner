@@ -79,6 +79,9 @@
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
 | `pdf/book.pdf` | 全ページをまとめた PDF。`pdf/book.pages.json` にページごとの印刷方式を記録する |
 | `review/issues.json` | 要確認の理由と箇所 |
+| `review/decisions.json` | 画面の確認での判定。`pages` にページ ID ごとの `decision`（`ok`、`later`、`retake`）、`at`、`items_sig`（判定したときの確認箇所の署名）を持つ。`ok` で、箇所が変わっていないページは確認の列から外れる |
+| `reading.json` | 読書の回の記録（開始、終了、読書時間、読み終えを見たか） |
+| `book.json` | 書名、総ページ数、作成日時 |
 | `md/book.md` | 全ページをまとめた Markdown。図は `md/figures/` の画像を `![](figures/...)` の形で参照する |
 | `logs/process.jsonl` | `process.py` 1 回につき 1 行。全体の要約と各工程の要約を記録する |
 | `scan_log.jsonl` | 撮影の要約。撮影画像ごとのぶれの記録を含む |
