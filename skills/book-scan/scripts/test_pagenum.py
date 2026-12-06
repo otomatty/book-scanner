@@ -117,7 +117,7 @@ def test_llm_reader() -> None:
             result = pagenum.LlmReader().read(bands)
             call.assert_called_once()
             args = call.call_args.kwargs
-            assert args["purpose"] == "pagenum" and args["max_output_tokens"] == 512 and args["timeout_s"] == 60.0
+            assert args["purpose"] == "pagenum" and args["timeout_s"] == 60.0
             assert "L の上、L の下、R の上、R の下" in args["prompt"]
             assert len(args["images"]) == 4
             for encoded, band in zip(args["images"], bands):
@@ -142,6 +142,21 @@ def test_llm_reader() -> None:
         _assert_unavailable(bands, "llm.py がありません")
 
 
+def test_llm_reader_passes_usage_and_token_settings() -> None:
+    usage_path = Path("books/fixture/usage.jsonl")
+    bands = [pagenum.Band("", "top", np.zeros((8, 8), dtype=np.uint8))]
+    llm = types.ModuleType("llm")
+    with (
+        patch.dict(sys.modules, {"llm": llm}),
+        patch.object(llm, "call_json", create=True, return_value=types.SimpleNamespace(data={"pages": []})) as call,
+    ):
+        pagenum.LlmReader(usage_path=usage_path).read(bands)
+    call.assert_called_once()
+    assert call.call_args.kwargs["usage_path"] == usage_path
+    assert call.call_args.kwargs["effort"] == "low"
+    assert call.call_args.kwargs["max_output_tokens"] == 2048
+
+
 def _assert_unavailable(bands: list[pagenum.Band], reason: str) -> None:
     try:
         pagenum.LlmReader().read(bands)
@@ -149,6 +164,17 @@ def _assert_unavailable(bands: list[pagenum.Band], reason: str) -> None:
         assert reason in str(exc)
     else:
         raise AssertionError("ReaderUnavailable が発生しませんでした")
+
+
+def test_worker_default_reader_uses_book_usage_path() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        reader = FakeReader()
+        with patch.object(pagenum, "LlmReader", return_value=reader) as make_reader:
+            worker = pagenum.PagenumWorker(book)
+            assert worker.close(5) == 0
+        make_reader.assert_called_once_with(usage_path=book / "usage.jsonl")
+        assert worker.reader is reader
 
 
 def test_worker_records_and_retakes() -> None:
@@ -291,8 +317,12 @@ def test_cli() -> None:
         assert all(summary[key] == [] for key in ("missing", "duplicates", "mismatches", "failed"))
 
         reader = FakeReader()
-        with patch.object(pagenum, "LlmReader", return_value=reader), redirect_stdout(io.StringIO()) as output:
+        with (
+            patch.object(pagenum, "LlmReader", return_value=reader) as make_reader,
+            redirect_stdout(io.StringIO()) as output,
+        ):
             code = pagenum.main(args)
+        make_reader.assert_called_once_with(usage_path=book / "usage.jsonl")
         assert code == 0
         summary = json.loads(output.getvalue())
         assert_summary(summary, "pagenum", book.name, code)
@@ -306,6 +336,8 @@ if __name__ == "__main__":
     test_edge_bands()
     test_read_shot()
     test_llm_reader()
+    test_llm_reader_passes_usage_and_token_settings()
+    test_worker_default_reader_uses_book_usage_path()
     test_worker_records_and_retakes()
     test_worker_unavailable()
     test_worker_submit_timeout_and_pending_retakes()
