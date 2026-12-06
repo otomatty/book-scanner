@@ -700,13 +700,15 @@
     camera = "captured";
     flash();
     const gap = gapSpecs.find(item => item.threshold === naturalCount);
-    if (gap) {
-      gaps.push(gap);
-      selectedGap = gap.first;
-      toast = gap;
-      ribbonPopover = null;
-      if (audio?.state === "running") window.setTimeout(() => sound("warning"), 170);
-    }
+    if (!gap || gaps.some(item => item.first === gap.first)) return;
+    const pages = Array.from({ length: gap.last - gap.first + 1 }, (_, offset) => gap.first + offset);
+    if (pages.every(page => pageShot(page))) return;
+
+    gaps.push(gap);
+    selectedGap = gap.first;
+    toast = gap;
+    ribbonPopover = null;
+    if (audio?.state === "running") window.setTimeout(() => sound("warning"), 170);
   }
 
   function beginJob(kind, target, origin, shot = null, reason = "") {
