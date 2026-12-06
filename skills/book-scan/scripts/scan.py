@@ -49,6 +49,8 @@ except ImportError:
 SHOT_NAME = re.compile(r"[0-9]{4}\.jpg")
 RECORD_QUEUE_SIZE = 32
 PAGENUM_WAIT_S = 15
+# 再開時、前の回の撮影の特徴が読み込まれるのを撮影開始前に待つ上限（秒）。
+INITIAL_FEATURE_WAIT_S = 10
 
 
 def json_text(value) -> str:
@@ -119,6 +121,9 @@ class Scanner:
         self.ledger_candidates = []
         self.feature_queue = deque()
         self.feature_requested = set()
+        # 再開時に最初に読み込む前の回の撮影。空になるか終了したら initial_features を立てる。
+        self.initial_feature_names = set()
+        self.initial_features = threading.Event()
         self.pagenum_unread = 0
         self.stop_event = threading.Event()
         self.done = threading.Event()
@@ -239,23 +244,39 @@ class Scanner:
             return None
 
     def _load_features(self, names) -> None:
-        for name in names:
-            image = self._read_shot(name)
-            if image is None:
-                with self.changed:
-                    self.feature_requested.discard(name)
-                continue
-            small = detect.downscale(image)
-            features = detect.describe_page(small, self.config)
-            metrics, _, _ = detect.frame_features(small, self.config)
-            quality = detect.shot_quality(detect.blur_score(image), metrics, self.config)
+        try:
+            for name in names:
+                try:
+                    self._load_feature(name)
+                finally:
+                    self._finish_initial(name)
+        finally:
+            # 停止などで抜けても、撮影開始を待つ側が待ちっぱなしにならないようにする。
+            self.initial_features.set()
+
+    def _finish_initial(self, name: str) -> None:
+        with self.changed:
+            self.initial_feature_names.discard(name)
+            if not self.initial_feature_names:
+                self.initial_features.set()
+
+    def _load_feature(self, name: str) -> None:
+        image = self._read_shot(name)
+        if image is None:
             with self.changed:
-                discarded = self.detector.add_known(name, features)
-                if discarded is not None:
-                    self.feature_requested.discard(discarded)
-                if name not in self.quality:
-                    self.quality[name] = quality
-                    self.detector.set_needs_better(name, not quality["good"])
+                self.feature_requested.discard(name)
+            return
+        small = detect.downscale(image)
+        features = detect.describe_page(small, self.config)
+        metrics, _, _ = detect.frame_features(small, self.config)
+        quality = detect.shot_quality(detect.blur_score(image), metrics, self.config)
+        with self.changed:
+            discarded = self.detector.add_known(name, features)
+            if discarded is not None:
+                self.feature_requested.discard(discarded)
+            if name not in self.quality:
+                self.quality[name] = quality
+                self.detector.set_needs_better(name, not quality["good"])
 
     def _ledger_status(self) -> dict:
         worker = self.pagenum_worker
@@ -413,6 +434,10 @@ class Scanner:
             with self.changed:
                 self.detector = detector
                 self.detector.set_candidates(self.ledger_candidates)
+                # この時点で積まれている名前が、撮影前に待つ最初の読み込み。
+                self.initial_feature_names = set(self.feature_queue)
+                if not self.initial_feature_names:
+                    self.initial_features.set()
             self.next_index = capture.next_index(self.raw_dir)
             if self.pagenum_enabled:
                 worker = pagenum.PagenumWorker(
@@ -439,6 +464,7 @@ class Scanner:
                         if not self.stop_event.is_set():
                             self.started = time.monotonic()
                             self.phase = "running"
+                    self._wait_initial_features()
                     frames = iter(frames)
                     while not self.stop_event.is_set():
                         try:
@@ -465,6 +491,21 @@ class Scanner:
             if recorder is not None and recorder.ident is not None:
                 recorder.join()
             self.done.set()
+
+    def _wait_initial_features(self) -> None:
+        # カメラを開く間に読み込みが進むので、最初の判定の前に残りだけ待つ。
+        deadline = time.monotonic() + INITIAL_FEATURE_WAIT_S
+        while not self.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with self.changed:
+                    self.notes.append(
+                        "前の回の撮影の照合の準備が間に合わないまま撮影を始めました。"
+                        "同じ見開きをもう一度撮った場合は撮り直しで取り消してください"
+                    )
+                return
+            if self.initial_features.wait(min(0.1, remaining)):
+                return
 
     def _update_attention(self, t: float) -> None:
         active = set(self.warnings) & {"edge", "dark"}

@@ -61,8 +61,10 @@ class FakeDetector:
         self.known = []
         self.needs_better = []
         self.replaced_features = []
+        self.order = []
 
     def update(self, t, small):
+        self.order.append("update")
         assert t >= 0
         assert small.shape == self.small_shape
         return next(self.decisions)
@@ -80,6 +82,7 @@ class FakeDetector:
         self.candidate_lists.append(list(names))
 
     def add_known(self, name, features):
+        self.order.append(("add_known", name))
         self.known.append((name, features))
 
     def set_needs_better(self, name, flag):
@@ -714,6 +717,71 @@ def test_batch_does_not_use_ledger_candidates():
             assert detector.candidate_lists
             assert all(names == expected for names in detector.candidate_lists)
             assert [name for name, _ in detector.known] == expected
+
+
+def make_resumed_book(book, mode_session="2026-12-05T10:00:00+09:00"):
+    raw = book / "raw"
+    raw.mkdir()
+    scan.capture.save_jpeg(frame(80), raw / "0001.jpg")
+    ledger.ensure_shot(book, "0001", ["L"], session=mode_session)
+    ledger.record_reading(
+        book, "0001", "L", "capture",
+        ledger.make_reading("ok", text="24", confidence=0.9, position="bottom"),
+    )
+
+
+def slow_read_shot(delay):
+    original = scan.Scanner._read_shot
+
+    def read(self, name):
+        time.sleep(delay)
+        return original(self, name)
+
+    return read
+
+
+def test_resume_waits_for_initial_features():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        make_resumed_book(book)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        detector = FakeDetector([FakeDecision("no_book"), FakeDecision("no_book")])
+        with patch.object(scan.Scanner, "_read_shot", slow_read_shot(0.5)):
+            scanner.run(nullcontext([frame(0)] * 2), detector, downscale, FakeConfig())
+        assert scanner.error is None, scanner.error
+        assert detector.order[0] == ("add_known", "0001"), detector.order
+        assert detector.order[1:] == ["update", "update"]
+        assert not scanner.notes
+
+
+def test_resume_proceeds_when_initial_features_are_late():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        make_resumed_book(book)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        detector = FakeDetector([FakeDecision("no_book")])
+        started = time.monotonic()
+        with patch.object(scan, "INITIAL_FEATURE_WAIT_S", 0.2), \
+                patch.object(scan.Scanner, "_read_shot", slow_read_shot(1.0)):
+            scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig())
+            assert detector.order[0] == "update", detector.order
+        assert scanner.error is None, scanner.error
+        assert any("間に合わないまま" in note for note in scanner.notes)
+        assert any("間に合わないまま" in w for w in scanner.summary()["warnings"])
+
+
+def test_batch_does_not_wait_for_features():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        make_resumed_book(book)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False, mode="batch")
+        detector = FakeDetector([FakeDecision("no_book")])
+        with patch.object(scan, "INITIAL_FEATURE_WAIT_S", 0.2):
+            scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig())
+        assert scanner.initial_features.is_set()
+        assert scanner.error is None, scanner.error
+        assert not scanner.notes
+        assert detector.known == []
 
 
 def test_ledger_update_reads_newer_visit():
@@ -1721,6 +1789,9 @@ if __name__ == "__main__":
     test_visits_and_ledger_candidates()
     test_ledger_candidates_keep_a_previous_shot_outside_the_recent_window()
     test_batch_does_not_use_ledger_candidates()
+    test_resume_waits_for_initial_features()
+    test_resume_proceeds_when_initial_features_are_late()
+    test_batch_does_not_wait_for_features()
     test_batch_does_not_replace_with_candidates()
     test_ledger_update_reads_newer_visit()
     test_ledger_update_retries_after_load_failure()
