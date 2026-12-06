@@ -16,7 +16,6 @@ import math
 import re
 import sys
 import time
-import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -27,13 +26,15 @@ import cv2
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import ledger  # noqa: E402
 import page_input  # noqa: E402
 import rebuild  # noqa: E402
 
+PAGE_NUMBER_KINDS = ("page_number_gap", "page_number_duplicate", "page_number_mismatch")
 KINDS = (
     "not_rebuilt", "stale", "fallback", "haiku_response_unreadable",
     "code_text_differs", "code_text_missing", "table_text_differs", "equation_latex",
-    "unplaced_lines", "unknown_line_ids", "low_confidence", "blur", "page_number_gap",
+    "unplaced_lines", "unknown_line_ids", "low_confidence", "blur", *PAGE_NUMBER_KINDS,
 )
 INFO_KINDS = ("code_text_minor", "table_text_minor")
 TEXT_DIFF_MIN_RUN = 8
@@ -155,21 +156,9 @@ def _haiku_items(
     return items, info, ocr_text_ids | unplaced
 
 
-def _page_number(blocks: list[dict]) -> int | None:
-    for block in blocks:
-        if block["kind"] == "page_number":
-            text = unicodedata.normalize("NFKC", block["text"]).strip()
-            if text.isdecimal():
-                try:
-                    return int(text)
-                except ValueError:
-                    continue
-    return None
-
-
 def _page_issues(
-    book: Path, page: str, selected: bool, min_confidence: float, overflow_html_sha256: str | None,
-) -> tuple[list[dict], list[dict], int | None]:
+    book: Path, page: str, min_confidence: float, overflow_html_sha256: str | None,
+) -> tuple[list[dict], list[dict]]:
     html_dir = book / "html"
     items, info = [], []
     try:
@@ -187,10 +176,6 @@ def _page_issues(
         elif overflow_html_sha256 is not None and hashlib.sha256(html).hexdigest() == overflow_html_sha256:
             items.append({"kind": "fallback", "box": None, "cause": "overflow"})
 
-    haiku = meta is not None and meta.haiku
-    has_response = haiku or (html_dir / f"{page}.haiku.meta.json").is_file()
-    if not selected and not has_response:
-        return [], [], None
     try:
         layout, image, read_hash = rebuild._read_page(book, page)
         page_hash = page_input.page_sha256(book / "pages" / f"{page}.png")
@@ -207,37 +192,29 @@ def _page_issues(
             items.append({"kind": "not_rebuilt", "box": None, "reason": reason})
         else:
             existing["reason"] += f"。{reason}"
-        return items, info, None
+        return items, info
 
     if meta is not None and meta.rebuild_input != rebuild_input:
         items.append({"kind": "stale", "box": None})
-    data, number, ocr_text_ids = None, None, None
-    if has_response:
+    ocr_text_ids = None
+    if meta is not None and meta.haiku:
         height, width = image.shape[:2]
         hashes = {"page_sha256": page_hash, "layout_sha256": page_input.layout_sha256(lines)}
         try:
             data, scale, reason = rebuild._read_saved_response(html_dir, page, width, height, hashes)
-        except (ValueError, OverflowError, RecursionError) as exc:
-            reason = cli.safe_message(exc)
-        if data is not None:
-            number = _page_number(data["blocks"])
-        if selected and haiku:
             if data is not None:
-                try:
-                    found, info, ocr_text_ids = _haiku_items(layout, data["blocks"], scale, width, height)
-                except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                    data = None
-                    reason = cli.safe_message(exc)
-                else:
-                    items.extend(found)
-            if data is None:
-                items.append({"kind": "haiku_response_unreadable", "box": None, "reason": reason})
-    if selected:
-        items.extend(
-            _line_item("low_confidence", line) for line in lines
-            if line["confidence"] < min_confidence and (ocr_text_ids is None or line["id"] in ocr_text_ids)
-        )
-    return items, info, number
+                found, info, ocr_text_ids = _haiku_items(layout, data["blocks"], scale, width, height)
+                items.extend(found)
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            data = None
+            reason = cli.safe_message(exc)
+        if data is None:
+            items.append({"kind": "haiku_response_unreadable", "box": None, "reason": reason})
+    items.extend(
+        _line_item("low_confidence", line) for line in lines
+        if line["confidence"] < min_confidence and (ocr_text_ids is None or line["id"] in ocr_text_ids)
+    )
+    return items, info
 
 
 def _read_shots(path: Path, notes: list[str]) -> dict[str, dict]:
@@ -263,21 +240,28 @@ def _read_shots(path: Path, notes: list[str]) -> dict[str, dict]:
     return shots
 
 
-def _number_gaps(numbers: list[tuple[int, str, int]]) -> dict[str, list[dict]]:
-    gaps = defaultdict(list)
-    for (a_index, a_page, a), (b_index, b_page, b) in zip(numbers, numbers[1:]):
-        distance = b_index - a_index
-        if b - a == distance:
-            continue
-        gaps[a_page].append({
-            "kind": "page_number_gap", "box": None, "other_page": b_page,
-            "page_number": a, "other_page_number": b, "expected_page_number": b - distance,
+def _page_number_items(derived: dict) -> dict[str, list[dict]]:
+    items = defaultdict(list)
+    for gap in derived["missing"]:
+        after, before = gap["after_page"], gap["before_page"]
+        for page, other in ((after, before), (before, after)):
+            items[page].append({
+                "kind": "page_number_gap", "box": None, "other_page": other,
+                **{key: gap[key] for key in ("first", "last", "label", "count", "cause", "message")},
+            })
+    for duplicate in derived["duplicates"]:
+        for page in duplicate["pages"]:
+            items[page].append({
+                "kind": "page_number_duplicate", "box": None,
+                "other_pages": [other for other in duplicate["pages"] if other != page],
+                **{key: duplicate[key] for key in ("number", "label", "message")},
+            })
+    for mismatch in derived["mismatches"]:
+        items[mismatch["page"]].append({
+            "kind": "page_number_mismatch", "box": None,
+            **{key: mismatch[key] for key in ("number", "expected", "message")},
         })
-        gaps[b_page].append({
-            "kind": "page_number_gap", "box": None, "other_page": a_page,
-            "page_number": b, "other_page_number": a, "expected_page_number": a + distance,
-        })
-    return gaps
+    return items
 
 
 def _is_page_id(value: object) -> bool:
@@ -343,8 +327,8 @@ def _valid_row(row: dict, checked: bool) -> bool:
             if box is not None and (not rebuild._array_of(box, int) or len(box) != 4):
                 return False
     reasons = Counter(item["kind"] for item in items)
-    # 部分更新では未確認ページにもページ番号の飛びを記録する。
-    if not checked and (info or reasons.keys() != {"page_number_gap"}):
+    # 部分更新では未確認ページにもページ番号の項目を記録する。
+    if not checked and (info or any(kind not in PAGE_NUMBER_KINDS for kind in reasons)):
         return False
     return row.get("reasons") == reasons
 
@@ -398,31 +382,36 @@ def run(args: argparse.Namespace) -> int:
     selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
     shots = _read_shots(book / "scan_log.jsonl", notes)
     overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
-    findings_by_page, page_numbers = {}, []
-    for position, page in enumerate(all_pages):
-        items, info, number = _page_issues(
-            book, page, page in selected, args.min_confidence, overflow_pages.get(page) if page in selected else None,
+    ledger_summary = {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}
+    try:
+        data, ledger_notes = ledger.refresh_from_results(book)
+    except Exception as exc:
+        notes.append(f"ページの台帳を更新できませんでした（{cli.safe_message(exc)}）")
+    else:
+        notes.extend(ledger_notes)
+        ledger_summary = {key: data["derived"][key] for key in ledger_summary}
+    number_items = _page_number_items(ledger_summary)
+    findings_by_page = {}
+    for page in sorted(selected):
+        items, info = _page_issues(
+            book, page, args.min_confidence, overflow_pages.get(page),
         )
-        if number is not None:
-            page_numbers.append((position, page, number))
-        if page in selected:
-            filename = f"{page[:4]}.jpg"
-            shot = shots.get(filename, {})
-            if shot.get("blurry") is True:
-                blur = shot.get("blur")
-                if type(blur) not in (int, float) or (type(blur) is float and not math.isfinite(blur)):
-                    blur = None
-                items.append({"kind": "blur", "box": None, "blur": blur, "file": filename})
-            findings_by_page[page] = items, info
-    gaps = _number_gaps(page_numbers)
-    for page in rows.keys() | findings_by_page.keys() | gaps.keys():
+        filename = f"{page[:4]}.jpg"
+        shot = shots.get(filename, {})
+        if shot.get("blurry") is True:
+            blur = shot.get("blur")
+            if type(blur) not in (int, float) or (type(blur) is float and not math.isfinite(blur)):
+                blur = None
+            items.append({"kind": "blur", "box": None, "blur": blur, "file": filename})
+        findings_by_page[page] = items, info
+    for page in rows.keys() | findings_by_page.keys() | (number_items.keys() & set(all_pages)):
         if page in selected:
             items, info = findings_by_page[page]
         else:
             previous_row = rows.get(page, {})
-            items = [item for item in previous_row.get("items", []) if item["kind"] != "page_number_gap"]
+            items = [item for item in previous_row.get("items", []) if item["kind"] not in PAGE_NUMBER_KINDS]
             info = previous_row.get("info", [])
-        items.extend(gaps.get(page, []))
+        items.extend(number_items.get(page, []))
         if items or info:
             rows[page] = {
                 "page": page, "reasons": dict(Counter(item["kind"] for item in items)),
@@ -434,7 +423,7 @@ def run(args: argparse.Namespace) -> int:
 
     counts = dict.fromkeys(KINDS, 0)
     info_counts = dict.fromkeys(INFO_KINDS, 0)
-    pages = [rows[page] for page in sorted(rows)]
+    pages = [rows[page] for page in ledger.book_order(book, rows)]
     for row in pages:
         for kind in row["reasons"]:
             counts[kind] += 1
@@ -450,7 +439,8 @@ def run(args: argparse.Namespace) -> int:
     return cli.emit_summary(
         "issues", args.book, started, pages=sorted(selected),
         review_pages=[row["page"] for row in pages if row["items"]],
-        counts=counts, info_counts=info_counts, output=OUTPUT, warnings=notes,
+        counts=counts, info_counts=info_counts, output=OUTPUT,
+        ledger=ledger_summary, warnings=notes + ledger_summary["messages"],
     )
 
 

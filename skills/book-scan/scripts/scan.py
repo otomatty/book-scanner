@@ -36,6 +36,7 @@ import capture  # noqa: E402
 import cv2  # noqa: E402
 import detect  # noqa: E402
 import numpy as np  # noqa: E402
+import pagenum  # noqa: E402
 
 try:
     import winsound
@@ -45,6 +46,7 @@ except ImportError:
 
 SHOT_NAME = re.compile(r"[0-9]{4}\.jpg")
 RECORD_QUEUE_SIZE = 32
+PAGENUM_WAIT_S = 15
 
 
 def json_text(value) -> str:
@@ -74,12 +76,22 @@ class PendingShot:
 
 
 class Scanner:
-    def __init__(self, book_dir: Path, *, record: bool = True, sound: bool = True):
+    def __init__(
+        self, book_dir: Path, *, record: bool = True, sound: bool = True,
+        pagenum_reader: pagenum.Reader | None = None, pagenum: bool = True,
+    ):
         self.book_dir = book_dir
         self.raw_dir = book_dir / "raw"
         self.record = record
         self.sound = sound
         self.changed = threading.Condition()
+        # 保存時の submit と撮り直しを、同じ番号の再利用も含めて直列化する。
+        self.shot_lock = threading.Lock()
+        self.pagenum_enabled = pagenum
+        self.pagenum_reader = pagenum_reader
+        self.pagenum_worker = None
+        self.ledger_view = {"missing": [], "duplicates": [], "mismatches": [], "messages": []}
+        self.pagenum_unread = 0
         self.stop_event = threading.Event()
         self.done = threading.Event()
         self.stopped_by = None
@@ -129,6 +141,24 @@ class Scanner:
         end = self.ended if self.ended is not None else time.monotonic()
         return max(0.0, end - self.started)
 
+    def _update_ledger(self, ledger: dict) -> None:
+        derived = ledger["derived"]
+        with self.changed:
+            self.ledger_view = {key: derived[key] for key in self.ledger_view}
+            self.changed.notify_all()
+
+    def _ledger_status(self) -> dict:
+        worker = self.pagenum_worker
+        status = worker.status() if worker is not None else {"pending": 0, "unavailable": None}
+        return {**self.ledger_view, "pending": status["pending"], "unavailable": status["unavailable"]}
+
+    def _close_pagenum(self) -> None:
+        with self.shot_lock:
+            if self.pagenum_worker is not None:
+                unread = self.pagenum_worker.close(timeout=PAGENUM_WAIT_S)
+                with self.changed:
+                    self.pagenum_unread = unread
+
     def status(self) -> dict:
         with self.changed:
             elapsed = self._elapsed()
@@ -149,6 +179,7 @@ class Scanner:
                 "fps": round(fps, 2),
                 "features": self.features,
                 "elapsed_s": round(elapsed, 3),
+                "ledger": self._ledger_status(),
             }
 
     def summary(self) -> dict:
@@ -156,13 +187,20 @@ class Scanner:
             elapsed = self._elapsed()
             blurry = [shot["file"] for shot in self.shots if shot["blurry"]]
             blur_notes = [f"{Path(name).stem} の撮影画像にぶれがあります" for name in blurry]
+            ledger = {**self._ledger_status(), "unread": self.pagenum_unread}
+            warnings = [*self.notes, *blur_notes]
+            if ledger["unavailable"] is not None:
+                warnings.append("撮影時のページ番号の読み取りは使えませんでした。抜けは処理のあと（process.py）で確かめます")
+            if ledger["unread"]:
+                warnings.append(f"{ledger['unread']} 枚のページ番号を撮影中に読み終えませんでした。処理のあとで確かめます")
             return {
                 "book": self.book_dir.name,
                 "shots": list(self.shots),
                 "blurry": blurry,
                 "count": len(self.shots),
                 "retaken": list(self.retaken),
-                "warnings": [*self.notes, *blur_notes],
+                "warnings": [*warnings, *ledger["messages"]],
+                "ledger": ledger,
                 "states": dict(self.states),
                 "warning_counts": dict(self.warning_counts),
                 "frames": self.frames,
@@ -174,9 +212,17 @@ class Scanner:
             }
 
     def retake(self) -> dict:
+        with self.shot_lock:
+            result, saved = self._retake_shot()
+            if saved is not None and self.pagenum_worker is not None:
+                self.pagenum_worker.retake(Path(saved).stem)
+            return result
+
+    def _retake_shot(self) -> tuple[dict, str | None]:
+        saved = None
         with self.changed:
             if self.phase != "running" or not (self.pending or self.shots):
-                return {"retaken": False, "count": len(self.shots)}
+                return {"retaken": False, "count": len(self.shots)}, saved
             # Detector.undo_last() refers to the latest decision, including a pending save.
             if self.pending:
                 index = next(reversed(self.pending))
@@ -193,6 +239,7 @@ class Scanner:
                 (self.raw_dir / filename).rename(destination)
                 self.shots.pop()
                 del self.thumbs[filename]
+                saved = filename
             self.detector.undo_last()
             self.next_index = index
             self.retaken.append(filename)
@@ -201,7 +248,7 @@ class Scanner:
                     "event": "retake", "before_i": self.frames + 1, "t": self._elapsed(),
                 }))
                 self.changed.notify_all()
-            return {"retaken": True, "count": len(self.shots)}
+            return {"retaken": True, "count": len(self.shots)}, saved
 
     def run(self, source, detector, downscale, config) -> None:
         """Read from a context manager yielding an iterable of BGR frames."""
@@ -209,6 +256,12 @@ class Scanner:
         try:
             self.detector = detector
             self.next_index = capture.next_index(self.raw_dir)
+            if self.pagenum_enabled:
+                worker = pagenum.PagenumWorker(
+                    self.book_dir, reader=self.pagenum_reader, on_update=self._update_ledger,
+                )
+                with self.changed:
+                    self.pagenum_worker = worker
             jobs = [(self.save_queue, lambda items: self._save_shots(items, config))]
             if self.record:
                 jobs.append((self.record_queue, lambda items: self._save_recording(items, config)))
@@ -328,33 +381,36 @@ class Scanner:
                 thumb = cv2.resize(shot.small, (240, max(1, round(240 * height / width))),
                                    interpolation=cv2.INTER_AREA)
                 thumbnail = jpeg_bytes(thumb, 80)
-                with self.changed:
-                    if self.pending.get(shot.index) is not shot:
-                        continue
-                    index = shot.index
-                    if self.shots:
-                        index = max(index, int(Path(self.shots[-1]["file"]).stem) + 1)
-                    while True:
-                        if index > 9999:
-                            raise RuntimeError("撮影番号が 9999 を超えました")
-                        filename = f"{index:04d}.jpg"
-                        destination = self.raw_dir / filename
-                        try:
-                            capture.publish_no_overwrite(temporary, destination)
-                        except FileExistsError:
-                            index += 1
-                        else:
-                            break
-                    if filename != shot.info["file"]:
-                        self.notes.append(
-                            f"撮影番号が重複したため {shot.info['file']} を {filename} に変更しました"
-                        )
-                        shot.info["file"] = filename
-                    self.next_index = max(self.next_index, index + 1)
-                    del self.pending[shot.index]
-                    self.shots.append(shot.info)
-                    self.thumbs[filename] = thumbnail
-                    self.changed.notify_all()
+                with self.shot_lock:
+                    with self.changed:
+                        if self.pending.get(shot.index) is not shot:
+                            continue
+                        index = shot.index
+                        if self.shots:
+                            index = max(index, int(Path(self.shots[-1]["file"]).stem) + 1)
+                        while True:
+                            if index > 9999:
+                                raise RuntimeError("撮影番号が 9999 を超えました")
+                            filename = f"{index:04d}.jpg"
+                            destination = self.raw_dir / filename
+                            try:
+                                capture.publish_no_overwrite(temporary, destination)
+                            except FileExistsError:
+                                index += 1
+                            else:
+                                break
+                        if filename != shot.info["file"]:
+                            self.notes.append(
+                                f"撮影番号が重複したため {shot.info['file']} を {filename} に変更しました"
+                            )
+                            shot.info["file"] = filename
+                        self.next_index = max(self.next_index, index + 1)
+                        del self.pending[shot.index]
+                        self.shots.append(shot.info)
+                        self.thumbs[filename] = thumbnail
+                        self.changed.notify_all()
+                    if self.pagenum_worker is not None:
+                        self.pagenum_worker.submit(Path(filename).stem)
                 if self.sound and winsound is not None:
                     threading.Thread(target=beep, daemon=True).start()
             finally:
@@ -503,7 +559,9 @@ PAGE_HTML = """<!doctype html>
   #state[data-state="captured"] { color: #97f0bb; }
   #state[data-state="same_page"] { color: #96d5ff; }
   #fps { color: #b7c0ca; }
-  #warnings, #error, figcaption.blurry { color: #ffcb91; }
+  #warnings, #ledger, #error, figcaption.blurry { color: #ffcb91; }
+  #ledger { flex-basis: 100%; white-space: pre-line; }
+  #ledger-unavailable { font-size: .8rem; }
   #thumbs { display: flex; gap: .75rem; overflow-x: auto; padding-bottom: .5rem; }
   figure { margin: 0; flex: 0 0 8rem; }
   figure img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain;
@@ -530,6 +588,8 @@ PAGE_HTML = """<!doctype html>
     <span id="count">0 枚</span>
     <span id="fps"></span>
     <span id="warnings" role="status"></span>
+    <span id="ledger" role="status" hidden></span>
+    <small id="ledger-unavailable" hidden>ページ番号は処理のあとで確かめます</small>
   </div>
   <p id="error" role="alert" hidden></p>
   <h2>撮影したページ</h2>
@@ -549,6 +609,7 @@ const el = id => document.getElementById(id);
 const view = el("view"), placeholder = el("placeholder");
 let preview = el("preview"), previewPending = false;
 const state = el("state"), count = el("count"), fps = el("fps"), warnings = el("warnings");
+const ledger = el("ledger"), ledgerUnavailable = el("ledger-unavailable");
 const thumbs = el("thumbs"), stop = el("stop"), retake = el("retake"), audio = el("audio");
 const error = el("error");
 let sound, previousCount = 0, previousShots = "", stopped = false;
@@ -629,6 +690,11 @@ async function poll() {
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
     updateThumbnails(status.shots, status.blurry);
+    const messages = status.ledger.messages;
+    const ledgerText = messages.length ? "⚠ 抜け・重複: " + messages.join("\\n") : "";
+    if (ledger.textContent !== ledgerText) ledger.textContent = ledgerText;
+    ledger.hidden = !ledgerText;
+    ledgerUnavailable.hidden = status.ledger.unavailable === null;
     if (status.phase === "stopping") {
       finish();
       return;
@@ -766,6 +832,7 @@ def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
                     scanner.stop("error")
                 scanner.done.wait()
                 reader.join()
+                scanner._close_pagenum()
             server.shutdown()
             http_thread.join()
     summary = scanner.summary()

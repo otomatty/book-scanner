@@ -32,13 +32,16 @@ class ProcessTest(unittest.TestCase):
         self.calls = []
         self.results = {}
         step_mocks = self.enterContext(ExitStack())
-        for module in (process.correct, process.ocr, process.rebuild, process.refine, process.export, process.issues):
+        for module in (process.correct, process.ocr, process.rebuild, process.refine, process.ledger, process.export, process.issues):
             step = module.__name__
             self.results[step] = (0, {
                 "step": step, "book": "fixture", "ok": True, "elapsed_s": 0.25,
                 "pages": ["0001L"], "skipped": ["0001L"], "failed": [], "warnings": [],
             })
             step_mocks.enter_context(patch.object(module, "main", self.fake_main(step)))
+        ledger_result = self.results["ledger"][1]
+        ledger_result["order"] = ledger_result.pop("pages")
+        del ledger_result["skipped"]
         self.results["rebuild"][1].update(
             fallback=[{"page": "0001L", "reason": "画像を使用"}], cost_usd=0.012345, warnings=["画像を使用"],
         )
@@ -88,6 +91,7 @@ class ProcessTest(unittest.TestCase):
             ("ocr", work_args),
             ("rebuild", work_args + ["--no-haiku"]),
             ("refine", work_args + ["--max-rounds", "0"]),
+            ("ledger", self.base_args + ["check"]),
             ("export", self.base_args + ["--output", "custom.pdf"]),
             ("issues", page_args + ["--pdf-name", "custom.pdf"]),
         ])
@@ -97,6 +101,7 @@ class ProcessTest(unittest.TestCase):
             "[process] ocr: 1 ページ（済み 1）",
             "[process] rebuild: 1 ページ（済み 1）",
             "[process] refine: 1 ページ（済み 1）",
+            "[process] ledger: 1 ページ（済み 0）",
             "[process] export: 2 ページ（済み 1）",
             "[process] issues: 2 ページ（済み 1）",
         ])
@@ -108,11 +113,13 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(summary["review"], "review.json")
         self.assertEqual(summary["review_pages"], ["0001L"])
         self.assertEqual(summary["counts"], {"fallback": 1})
+        self.assertEqual(summary["ledger"], {key: [] for key in ("missing", "duplicates", "mismatches", "messages")})
         self.assertEqual(summary["fallback_pages"], ["0002L"])
         self.assertEqual(summary["cost_usd"], 0.0186)
         self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ"])
         self.assertEqual(summary["steps"], [
-            {"step": step, "ok": True, "elapsed_s": 0.25, "pages": len(result["pages"]), "skipped": 1, "failed": 0}
+            {"step": step, "ok": True, "elapsed_s": 0.25, "pages": len(result.get("pages", result.get("order", []))),
+             "skipped": len(result.get("skipped", [])), "failed": 0}
             for step, (_, result) in self.results.items()
         ])
         self.assertEqual(summary["log"], "logs/process.jsonl")
@@ -134,6 +141,18 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(first, record)
         self.assertEqual(second["argv"], ["--book", "fixture"])
         self.assertEqual(second["summary"], summary)
+
+    def test_missing_pages_do_not_stop_processing(self):
+        message = "p.21 が抜けています（撮影 0001 と 0002 のあいだ）"
+        missing = [{"first": 21, "last": 21, "message": message}]
+        ledger_summary = {"missing": missing, "duplicates": [], "mismatches": [], "messages": [message]}
+        self.results["ledger"][1].update(missing=missing, warnings=[message])
+        self.results["issues"][1].update(ledger=ledger_summary, warnings=[message])
+        code, summary, _ = self.invoke(self.base_args)
+        self.assertEqual(code, 0)
+        self.assertIsNone(summary["stopped_at"])
+        self.assertEqual([step for step, _ in self.calls][-3:], ["ledger", "export", "issues"])
+        self.assertEqual(summary["ledger"], ledger_summary)
 
     def test_fallback_pages_follow_print_record_order(self):
         self.results["rebuild"][1]["fallback"] = []
@@ -198,7 +217,7 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["pdf"], "pdf/custom.pdf")
-        self.assertEqual(len(summary["steps"]), 6)
+        self.assertEqual(len(summary["steps"]), 7)
         self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ", warning])
         self.assertIsNone(summary["log"])
 

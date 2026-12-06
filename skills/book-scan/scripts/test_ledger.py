@@ -1,6 +1,10 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "anthropic",
+# ]
 # ///
 """ページの台帳と CLI のテスト。"""
 import json
@@ -16,6 +20,7 @@ from pathlib import Path
 
 import ledger
 from test_cli import assert_summary
+from test_issues import block, line, make_page
 
 _AT = "2026-12-06T10:00:00+09:00"
 
@@ -281,6 +286,62 @@ def test_book_order() -> None:
             raise AssertionError("壊れた台帳を読み込めました")
 
 
+def test_refresh_from_results() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        capture = _reading("24")
+        ledger.record_reading(book, "0012", "L", "capture", capture)
+        make_page(book, "0012L", [
+            line("top", "10", [2, 5, 20, 10], 0.96),
+            line("body", "88", [2, 45, 20, 50], 1.5),
+            line("bottom", "24", [2, 90, 20, 96], 1.1),
+        ], [block("page_number", text="p.24")])
+        make_page(book, "0012R", [line("body", "55", [2, 11, 20, 89], 0.99)], [])
+        make_page(book, "0013", [line("top", "26", [2, 1, 20, 10], -0.1)])
+        (book / "raw").mkdir()
+        (book / "raw" / "0051.jpg").touch()
+        (book / "pages" / "ignored.png").touch()
+
+        refreshed, notes = ledger.refresh_from_results(book)
+        assert notes == [] and ledger.load(book) == refreshed
+        shots = refreshed["shots"]
+        assert set(shots) == {"0012", "0013", "0051"}
+        assert shots["0051"]["sides"] == {}
+        left = shots["0012"]["sides"]["L"]["readings"]
+        assert left["capture"] == capture
+        assert left["ocr"] == ledger.make_reading("ok", text="24", confidence=1.0, position="bottom", at=left["ocr"]["at"])
+        assert left["haiku"] == ledger.make_reading("ok", text="p.24", confidence=0.9, at=left["haiku"]["at"])
+        right = shots["0012"]["sides"]["R"]["readings"]
+        for source, confidence in (("ocr", 0.2), ("haiku", 0.5)):
+            assert right[source] == ledger.make_reading("none", confidence=confidence, at=right[source]["at"])
+        top = shots["0013"]["sides"][""]["readings"]["ocr"]
+        assert (top["value"], top["confidence"], top["position"]) == (26, 0.0, "top")
+
+        left["haiku"]["at"] = _AT
+        ledger.record_reading(book, "0012", "L", "haiku", left["haiku"])
+        (book / "pages" / "0012L.png").write_bytes(b"changed")
+        (book / "layout" / "0013.json").write_text("{", encoding="utf-8")
+        (book / "layout" / "0012R.json").unlink()
+        updated, _ = ledger.refresh_from_results(book)
+        assert updated["shots"]["0012"]["sides"]["L"]["readings"]["haiku"] == left["haiku"]
+        assert updated["shots"]["0012"]["sides"]["R"]["readings"] == right
+        assert updated["shots"]["0013"]["sides"][""]["readings"]["ocr"] == top
+
+
+def test_refresh_recovers_broken_ledger() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        make_page(book, "0012L", [], [block("page_number", text="24")])
+        path = book / ledger.LEDGER_FILE
+        path.write_text("{", encoding="utf-8")
+        data, notes = ledger.refresh_from_results(book)
+        assert notes == ["ledger.json が壊れていたため作り直しました（撮影時の読み取りは失われました）"]
+        backup, = book.glob("ledger.broken-????????-??????.json")
+        assert backup.read_text(encoding="utf-8") == "{"
+        assert ledger.load(book) == data
+        assert data["shots"]["0012"]["sides"]["L"]["readings"]["haiku"]["value"] == 24
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "fixture"
@@ -293,23 +354,29 @@ def test_cli() -> None:
             assert result.returncode == code, result.stdout + result.stderr
             summary = json.loads(result.stdout)
             assert_summary(summary, "ledger", book.name, code)
+            assert "pages" not in summary
             return summary
 
+        assert call("check", code=1)["error"] == "本のフォルダがありません"
+        assert not book.exists()
+        book.mkdir()
         summary = call("check")
-        assert all(summary[key] == [] for key in ("pages", "missing", "duplicates", "mismatches", "warnings", "unread"))
+        assert all(summary[key] == [] for key in ("order", "missing", "duplicates", "mismatches", "warnings", "unread"))
         ledger.ensure_shot(book, "0012", [""])
         ledger.ensure_shot(book, "0013", [""])
         ledger.ensure_shot(book, "0051", [""])
         summary = call("place", "--shot", "0051", "--after", "0012")
-        assert summary["pages"] == summary["unread"] == ["0012", "0051", "0013"]
+        assert summary["order"] == summary["unread"] == ["0012", "0051", "0013"]
         summary = call("place", "--shot", "0051", "--clear")
-        assert summary["pages"] == ["0012", "0013", "0051"]
+        assert summary["order"] == ["0012", "0013", "0051"]
         data = ledger.record_readings(book, [
             ("0012", "", "capture", _reading("23")), ("0013", "", "capture", _reading("26")),
         ])
         summary = call()
         assert summary["warnings"] == data["derived"]["messages"]
         assert summary["missing"] == data["derived"]["missing"]
+        make_page(book, "0014", [], [block("page_number", text="27")])
+        assert "0014" in call("check")["order"]
         call("place", "--shot", "0051", code=2)
         call("place", "--shot", "0051", "--after", "0012", "--clear", code=2)
         call("check", "--clear", code=2)
@@ -330,5 +397,7 @@ if __name__ == "__main__":
     test_thread_writes_keep_every_reading()
     test_stale_lock_and_saved_derived()
     test_book_order()
+    test_refresh_from_results()
+    test_refresh_recovers_broken_ledger()
     test_cli()
     print("ページの台帳のテスト OK")

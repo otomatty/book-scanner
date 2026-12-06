@@ -1,12 +1,17 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "anthropic",
+# ]
 # ///
 """撮影ごとのノンブルを保存し、本のページ順と抜けを計算する。"""
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -24,6 +29,7 @@ from pathlib import Path
 import cli
 
 LEDGER_FILE = "ledger.json"
+_REBUILT_NOTICE = "ledger.json が壊れていたため作り直しました（撮影時の読み取りは失われました）"
 SOURCES = ("capture", "ocr", "haiku")
 _SOURCE_PRIORITY = {"ocr": 0, "capture": 1, "haiku": 2}
 _SIDES = ("", "L", "R")
@@ -145,12 +151,16 @@ def _valid_record(record: object) -> bool:
     )
 
 
+def _empty_ledger(book_dir: Path) -> dict:
+    return {"version": 1, "book": book_dir.name, "updated_at": None, "shots": {}}
+
+
 def _read(book_dir: Path) -> dict:
     try:
         data = json.loads((book_dir / LEDGER_FILE).read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        return {"version": 1, "book": book_dir.name, "updated_at": None, "shots": {}}
-    except ValueError as exc:
+        return _empty_ledger(book_dir)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("ledger.json が壊れています") from exc
     if (
         not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
@@ -506,7 +516,7 @@ def _write(path: Path, data: dict, lock_path: Path, owned: os.stat_result) -> No
         temporary.unlink(missing_ok=True)
 
 
-def _change(book_dir: Path, change: Callable[[dict, str], None]) -> dict:
+def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[str] | None = None) -> dict:
     book_dir = book_dir.resolve()
     path = book_dir / LEDGER_FILE
     lock_path = book_dir / "ledger.lock"
@@ -516,7 +526,22 @@ def _change(book_dir: Path, change: Callable[[dict, str], None]) -> dict:
         local_lock = _LOCKS[path]
     book_dir.mkdir(parents=True, exist_ok=True)
     with local_lock, _file_lock(lock_path) as owned:
-        ledger = _read(book_dir)
+        try:
+            ledger = _read(book_dir)
+            if notes is not None:
+                _placed_shots(ledger["shots"], {})
+        except ValueError:
+            if notes is None:
+                raise
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = book_dir / f"ledger.broken-{stamp}.json"
+            suffix = 1
+            while backup.exists():
+                backup = book_dir / f"ledger.broken-{stamp}-{suffix}.json"
+                suffix += 1
+            path.rename(backup)
+            ledger = _empty_ledger(book_dir)
+            notes.append(_REBUILT_NOTICE)
         now = _now()
         change(ledger["shots"], now)
         ledger["derived"] = derive(ledger)
@@ -534,6 +559,82 @@ def _ensure(shots: dict, shot: str, sides: Iterable[str], now: str) -> dict:
             raise ValueError("ページの左右は L、R、または空文字で指定してください")
         entry["sides"].setdefault(side, {"readings": {}})
     return entry
+
+
+def _ocr_reading(layout: dict) -> dict:
+    height = layout["height"]
+    if type(height) is not int or height <= 0:
+        raise ValueError("layout の高さが正しくありません")
+    candidates = []
+    for line in layout["lines"]:
+        box, text, confidence = line["box"], line["text"], line["confidence"]
+        if (not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box)
+                or not isinstance(text, str) or type(confidence) not in (int, float) or not math.isfinite(confidence)):
+            raise ValueError("layout に不正な OCR 行があります")
+        _, top, _, bottom = box
+        if parse_page_number(text) is not None:
+            if bottom * 10 <= height:
+                candidates.append((confidence, text, "top"))
+            elif top * 10 >= height * 9:
+                candidates.append((confidence, text, "bottom"))
+    if not candidates:
+        return make_reading("none", confidence=0.2)
+    confidence, text, position = max(candidates, key=lambda candidate: candidate[0])
+    return make_reading("ok", text=text, confidence=min(1.0, max(0.0, confidence)), position=position)
+
+
+def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
+    """OCR と有効な保存済み Haiku 応答をまとめて記録する。"""
+    if not book_dir.is_dir():
+        raise FileNotFoundError("本のフォルダがありません")
+
+    import page_input
+    import rebuild
+
+    pages_dir, html_dir = book_dir / "pages", book_dir / "html"
+    notes: list[str] = []
+    pages = rebuild._page_ids(pages_dir, None, []) if pages_dir.is_dir() else []
+    raw_shots = [path.stem for path in sorted((book_dir / "raw").glob("*.jpg"))
+                 if _valid_shot(path.stem) and path.is_file()]
+    updates: dict[str, dict] = {}
+    unreadable = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
+    for page in pages:
+        readings = updates[page] = {}
+        try:
+            layout = json.loads((book_dir / "layout" / f"{page}.json").read_text(encoding="utf-8-sig"))
+            lines = layout["lines"]
+            if not isinstance(lines, list):
+                continue
+        except unreadable:
+            continue
+        try:
+            readings["ocr"] = _ocr_reading(layout)
+        except unreadable:
+            pass
+        try:
+            meta = json.loads((html_dir / f"{page}.haiku.meta.json").read_text(encoding="utf-8-sig"))
+            width, height = meta["page_width"], meta["page_height"]
+            hashes = {
+                "page_sha256": page_input.page_sha256(pages_dir / f"{page}.png"),
+                "layout_sha256": page_input.layout_sha256(lines),
+            }
+            data, _, _ = rebuild._read_saved_response(html_dir, page, width, height, hashes)
+        except unreadable:
+            continue
+        if data is not None:
+            block = next((block for block in data["blocks"] if block["kind"] == "page_number"), None)
+            readings["haiku"] = (make_reading("none", confidence=0.5) if block is None
+                                 else make_reading("ok", text=block["text"], confidence=0.9))
+
+    def change(shots: dict, now: str) -> None:
+        for shot in raw_shots:
+            _ensure(shots, shot, (), now)
+        for page, readings in updates.items():
+            shot, side = page[:4], page[4:]
+            entry = _ensure(shots, shot, (side,), now)
+            entry["sides"][side]["readings"].update(readings)
+
+    return _change(book_dir, change, notes=notes), notes
 
 
 def record_reading(book_dir: Path, shot: str, side: str, source: str, reading: dict) -> dict:
@@ -643,24 +744,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     book_dir = cli.resolve_books_dir(args.books_dir) / args.book
+    notes = []
     if args.command == "place":
         ledger = set_after(book_dir, args.shot, args.after)
     else:
-        ledger = record_readings(book_dir, [])
+        ledger, notes = refresh_from_results(book_dir)
     derived = ledger["derived"]
     return cli.emit_summary(
-        "ledger", args.book, started, pages=derived["order"], warnings=derived["messages"],
+        "ledger", args.book, started, order=derived["order"], warnings=notes + derived["messages"],
         unread=[page["page"] for page in derived["pages"] if page["number"] is None],
         missing=derived["missing"], duplicates=derived["duplicates"], mismatches=derived["mismatches"],
     )
 
 
 def main(argv: list[str] | None = None) -> int:
-    # 共通の要約で pages を出す工程として CLI の起動時に登録する。
-    cli.PAGE_STEPS.add("ledger")
     return cli.run_cli(
         "ledger", argv, parse_args, run,
-        failure_details={"missing": [], "duplicates": [], "mismatches": [], "unread": []},
+        failure_details={"order": [], "missing": [], "duplicates": [], "mismatches": [], "unread": []},
     )
 
 
