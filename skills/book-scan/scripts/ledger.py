@@ -158,6 +158,14 @@ def _empty_ledger(book_dir: Path) -> dict:
     return {"version": 1, "book": book_dir.name, "updated_at": None, "shots": {}}
 
 
+def _valid_visit(visit: object) -> bool:
+    return (
+        isinstance(visit, dict) and _valid_shot(visit.get("shot")) and _valid_shot(visit.get("latest"))
+        and isinstance(visit.get("at"), str) and "session" in visit
+        and (visit["session"] is None or isinstance(visit["session"], str))
+    )
+
+
 def _read(book_dir: Path) -> dict:
     try:
         data = json.loads((book_dir / LEDGER_FILE).read_text(encoding="utf-8-sig"))
@@ -170,6 +178,7 @@ def _read(book_dir: Path) -> dict:
         or not isinstance(data.get("book"), str) or not isinstance(data.get("updated_at"), str)
         or not isinstance(data.get("shots"), dict)
         or not all(_valid_shot(shot) and _valid_record(record) for shot, record in data["shots"].items())
+        or ("visit" in data and not _valid_visit(data["visit"]))
     ):
         raise ValueError("ledger.json の記録形式が正しくありません")
     return data
@@ -504,12 +513,13 @@ def _sessions(shots: dict, captures: list[str], pages: list[dict]) -> list[dict]
     return sorted(groups.values(), key=_session_time)
 
 
-def _bookmark(shot: str, pages: list[dict]) -> dict:
+def _bookmark(shot: str, pages: list[dict], *, visited: bool) -> dict:
     page = pages[-1] if pages else {}
     number = page.get("number")
     return {
         "shot": shot, "page": page.get("page"), "number": number, "label": page.get("label"),
         "next_label": _label(number + 1, page["numbering"]) if number is not None else None,
+        "visited": visited,
     }
 
 
@@ -520,11 +530,18 @@ def derive(ledger: dict) -> dict:
     pages = _order_pages(shots, by_shot)
     _infer(pages)
     captures = sorted(shots)
+    bookmark = None
+    if captures:
+        latest = captures[-1]
+        visit = ledger.get("visit")
+        visited = visit is not None and visit["shot"] in shots and visit["latest"] == latest
+        shot = visit["shot"] if visited else latest
+        bookmark = _bookmark(shot, by_shot[shot], visited=visited)
     return {
         "direction": direction, "parity": parity, "order": [page["page"] for page in pages],
         "pages": pages, **_find_issues(pages, unnumbered, dict(zip(captures, captures[1:]))),
         "read_ranges": _read_ranges(pages), "sessions": _sessions(shots, captures, pages),
-        "bookmark": _bookmark(captures[-1], by_shot[captures[-1]]) if captures else None,
+        "bookmark": bookmark,
     }
 
 
@@ -592,7 +609,7 @@ def _write(path: Path, data: dict, lock_path: Path, owned: os.stat_result) -> No
         temporary.unlink(missing_ok=True)
 
 
-def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[str] | None = None) -> dict:
+def _change(book_dir: Path, change: Callable[[dict, str], bool | None], *, notes: list[str] | None = None) -> dict:
     book_dir = book_dir.resolve()
     path = book_dir / LEDGER_FILE
     lock_path = book_dir / "ledger.lock"
@@ -619,10 +636,11 @@ def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[
             ledger = _empty_ledger(book_dir)
             notes.append(_REBUILT_NOTICE)
         now = _now()
-        change(ledger["shots"], now)
+        changed = change(ledger, now)
         ledger["derived"] = derive(ledger)
-        ledger["updated_at"] = now
-        _write(path, ledger, lock_path, owned)
+        if changed is not False:
+            ledger["updated_at"] = now
+            _write(path, ledger, lock_path, owned)
     return ledger
 
 
@@ -719,7 +737,8 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
             readings["haiku"] = (make_reading("none", confidence=0.5) if block is None
                                  else make_reading("ok", text=block["text"], confidence=0.9))
 
-    def change(shots: dict, now: str) -> None:
+    def change(ledger: dict, now: str) -> None:
+        shots = ledger["shots"]
         for shot in raw_shots:
             _ensure(shots, shot, (), now)
         for shot in sorted(shots.keys() | updates.keys()):
@@ -749,11 +768,11 @@ def record_reading(book_dir: Path, shot: str, side: str, source: str, reading: d
 
 def record_readings(book_dir: Path, updates: list[tuple[str, str, str, dict]]) -> dict:
     """複数の読み取りを一度に保存する。"""
-    def change(shots: dict, now: str) -> None:
+    def change(ledger: dict, now: str) -> None:
         for shot, side, source, reading in updates:
             if source not in SOURCES or not _valid_reading(reading):
                 raise ValueError("ページ番号の読み取り記録が正しくありません")
-            entry = _ensure(shots, shot, (side,), now)
+            entry = _ensure(ledger["shots"], shot, (side,), now)
             entry["sides"][side]["readings"][source] = reading.copy()
 
     return _change(book_dir, change)
@@ -761,8 +780,8 @@ def record_readings(book_dir: Path, updates: list[tuple[str, str, str, dict]]) -
 
 def ensure_shot(book_dir: Path, shot: str, sides: list[str], *, session: str | None = None) -> dict:
     """撮影とページを登録する。登録済みの読み取りは引き継ぐ。"""
-    def change(shots: dict, now: str) -> None:
-        entry = _ensure(shots, shot, sides, now)
+    def change(ledger: dict, now: str) -> None:
+        entry = _ensure(ledger["shots"], shot, sides, now)
         if entry.get("session") is None:
             entry["session"] = session
 
@@ -770,19 +789,22 @@ def ensure_shot(book_dir: Path, shot: str, sides: list[str], *, session: str | N
 
 
 def record_retake(book_dir: Path, shot: str) -> dict:
-    """撮り直す前の読み取りを履歴に移す。"""
-    def change(shots: dict, now: str) -> None:
-        entry = _ensure(shots, shot, (), now)
+    """撮り直す前の読み取りを履歴に移し、その撮影への訪問を解除する。"""
+    def change(ledger: dict, now: str) -> None:
+        entry = _ensure(ledger["shots"], shot, (), now)
         readings = {side: page["readings"] for side, page in entry["sides"].items()}
         entry["retakes"].append({"at": _now(timespec="microseconds"), "readings": readings})
         entry["sides"] = {}
+        if ledger.get("visit", {}).get("shot") == shot:
+            del ledger["visit"]
 
     return _change(book_dir, change)
 
 
 def set_after(book_dir: Path, shot: str, after: str | None) -> dict:
     """登録済みの撮影の置き場所を指定または解除する。"""
-    def change(shots: dict, now: str) -> None:
+    def change(ledger: dict, now: str) -> None:
+        shots = ledger["shots"]
         if shot not in shots or (after is not None and after not in shots):
             raise ValueError("置き場所に指定した撮影が台帳にありません")
         shots[shot]["after"] = after
@@ -791,12 +813,51 @@ def set_after(book_dir: Path, shot: str, after: str | None) -> dict:
 
 
 def remove_shot(book_dir: Path, shot: str) -> dict:
-    """撮影を取り除き、その撮影を参照していた置き場所を解除する。"""
-    def change(shots: dict, now: str) -> None:
+    """撮影を取り除き、その撮影を参照していた置き場所や訪問を解除する。"""
+    def change(ledger: dict, now: str) -> None:
+        shots = ledger["shots"]
         shots.pop(shot, None)
         for record in shots.values():
             if record["after"] == shot:
                 record["after"] = None
+        if ledger.get("visit", {}).get("shot") == shot:
+            del ledger["visit"]
+
+    return _change(book_dir, change)
+
+
+def record_visit(book_dir: Path, shot: str, *, session: str | None = None, latest: str | None = None) -> dict:
+    """すでに撮影したページをいま読んでいることを記録する。"""
+    if latest is not None and not _valid_shot(latest):
+        raise ValueError("latest は 4 桁の撮影番号で指定してください")
+
+    def change(ledger: dict, _unused: str) -> None:
+        shots = ledger["shots"]
+        if shot not in shots:
+            raise ValueError(f"{shot} は台帳にありません")
+        if session is not None and not isinstance(session, str):
+            raise ValueError("session は文字列か null で指定してください")
+        latest_shot = max(shots)
+        if latest is not None:
+            latest_shot = max(latest, latest_shot)
+        # 同じ撮影番号への訪問を区別できるよう、時刻はマイクロ秒まで記録する。
+        ledger["visit"] = {"shot": shot, "at": _now(timespec="microseconds"), "session": session, "latest": latest_shot}
+
+    return _change(book_dir, change)
+
+
+def clear_visit(book_dir: Path, shot: str | None = None, at: str | None = None) -> dict:
+    """訪問を消す。撮影を指定した場合は、その撮影への訪問だけを消す。
+
+    at を指定した場合は、記録時刻も一致する訪問だけを消す（同じ番号を再利用した新しい訪問を守る）。
+    """
+    def change(ledger: dict, _unused: str) -> bool:
+        visit = ledger.get("visit", {})
+        if shot is not None and visit.get("shot") != shot:
+            return False
+        if at is not None and visit.get("at") != at:
+            return False
+        return ledger.pop("visit", None) is not None
 
     return _change(book_dir, change)
 
@@ -828,8 +889,35 @@ def book_order(book_dir: Path, page_ids: Iterable[str]) -> list[str]:
 
 
 def bookmark(book_dir: Path) -> dict | None:
-    """最後の撮影の栞を返す。"""
+    """いま読んでいるページの栞を返す。"""
     return load(book_dir)["derived"]["bookmark"]
+
+
+def match_candidates(ledger: dict, *, span: int, limit: int, exclude: Iterable[str] = ()) -> list[str]:
+    """栞から近いページの撮影を、照合する順で返す。"""
+    derived = ledger["derived"]
+    bookmark = derived["bookmark"]
+    if bookmark is None or limit <= 0:
+        return []
+    pages = derived["pages"]
+    anchors: dict[str, list[int]] = {}
+    for page in pages:
+        if page["shot"] == bookmark["shot"] and page["number"] is not None:
+            anchors.setdefault(page["numbering"], []).append(page["number"])
+    if not anchors:
+        return []
+
+    excluded = set(exclude)
+    distances: dict[str, int] = {}
+    for page in pages:
+        shot, number = page["shot"], page["number"]
+        numbers = anchors.get(page["numbering"])
+        if shot in excluded or number is None or not numbers:
+            continue
+        distance = min(abs(number - anchor) for anchor in numbers)
+        if distance <= span:
+            distances[shot] = min(distances.get(shot, distance), distance)
+    return sorted(distances, key=lambda shot: (distances[shot], -int(shot)))[:limit]
 
 
 def find_page(book_dir: Path, number: int, numbering: str = "arabic", *, inferred: bool = False) -> list[dict]:

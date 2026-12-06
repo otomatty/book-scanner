@@ -18,5 +18,18 @@
   "orb_features": 1500,
   "min_interval_s": 1.0,
   "dedupe_window": 3,
-  "blur_max": 0.17
+  "blur_max": 0.17,
+  "improve_interval_s": 10.0,
+  "improve_retry_s": 2.0,
+  "improve_max": 30,
+  "improve_margin": 0.01,
+  "improve_hand_ok": 0.001,
+  "quality_hand_weight": 10.0,
+  "quality_shape_weight": 0.5,
+  "ledger_candidates": 6,
+  "ledger_span_pages": 20,
+  "keep_replaced": true,
+  "attention_s": 3.0,
+  "attention_lost_s": 10.0,
+  "initial_feature_wait_s": 3.0
 }
