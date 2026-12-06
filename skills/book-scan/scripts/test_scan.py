@@ -707,7 +707,8 @@ def test_visits_and_ledger_candidates():
         assert scanner.error is None, scanner.error
         bookmark = ledger.bookmark(book)
         assert bookmark["shot"] == "0001" and bookmark["visited"] is True
-        assert scanner.summary()["visits"] == ["0001", "0002", "0001"]
+        # 再開直後は保存済みの最新（0002）への一致を訪問にしない。
+        assert scanner.summary()["visits"] == ["0001"]
         assert scanner.status()["ledger"]["bookmark"] == bookmark
         assert detector.candidate_lists[0] == ["0002", "0001"]
         assert detector.candidate_lists[-1] == ["0001", "0002"]
@@ -819,13 +820,27 @@ def test_resume_proceeds_when_initial_features_are_late():
         book = Path(tmp)
         make_resumed_book(book)
         scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
-        detector = FakeDetector([FakeDecision("no_book")])
-        started = time.monotonic()
-        with patch.object(scan.Scanner, "_read_shot", slow_read_shot(1.0)):
-            scanner.run(nullcontext([frame(0)]), detector, downscale,
-                        FakeConfig(initial_feature_wait_s=0.2))
-            assert detector.order[0] == "update", detector.order
+        updated = threading.Event()
+
+        class SignalingDetector(FakeDetector):
+            def update(self, t, small):
+                result = super().update(t, small)
+                updated.set()
+                return result
+
+        detector = SignalingDetector([FakeDecision("no_book")])
+        original = scan.Scanner._read_shot
+
+        def read(self, name):
+            # 最初の判定が終わるまで読み込みを待たせ、順序を決まったものにする。
+            assert updated.wait(5)
+            return original(self, name)
+
+        with patch.object(scan.Scanner, "_read_shot", read):
+            scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig(initial_feature_wait_s=0.2))
         assert scanner.error is None, scanner.error
+        assert detector.order[0] == "update", detector.order
+        assert detector.order.index("update") < detector.order.index(("add_known", "0001"))
         assert any("間に合わないまま" in note for note in scanner.notes)
         assert any("間に合わないまま" in w for w in scanner.summary()["warnings"])
 
@@ -969,6 +984,75 @@ def test_return_to_last_shot_clears_visit_after_delayed_registration():
         assert "visit" not in ledger.load(book)
         bookmark = scanner.status()["ledger"]["bookmark"]
         assert bookmark["shot"] == "0002" and not bookmark["visited"]
+
+
+def test_batch_never_creates_visits():
+    for mode, queued in (("batch", []), ("reading", [scan.PendingVisit("0001", "0002")])):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False, mode=mode)
+            scanner.phase = "running"
+            scanner.config = FakeConfig()
+            scanner.detector = FakeDetector([FakeDecision("same_page", match="0001")])
+            scanner.last_shot_name = "0002"
+            image = frame(80)
+            scanner._process(image, downscale(image))
+            assert list(scanner.save_queue) == queued
+            assert (scanner.last_visit is not None) == bool(queued)
+
+
+def test_resume_does_not_visit_newest_saved_shot():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.phase = "running"
+        scanner.config = FakeConfig()
+        for shot in ("0001", "0002"):
+            ledger.ensure_shot(book, shot, ["L"])
+        scanner._update_ledger(ledger.record_visit(book, "0001"))
+        scanner.previous_latest = "0002"
+        scanner.detector = FakeDetector([FakeDecision("same_page", match="0002"), FakeDecision("same_page", match="0001")])
+        image = frame(80)
+        scanner._process(image, downscale(image))
+        # 最新の撮影に戻ったので、前の回の訪問を解く。新しい訪問は作らない。
+        assert list(scanner.save_queue) == [scan.ClearVisit()] and scanner.last_visit is None
+        scanner.save_queue.clear()
+        scanner._process(image, downscale(image))
+        assert list(scanner.save_queue) == [scan.PendingVisit("0001", None)]
+
+
+def test_small_cache_is_bounded_and_skipped_in_batch():
+    small = frame(80)
+    scanner = scan.Scanner(Path("unused"), record=False, sound=False, pagenum=False)
+    for number in range(scan.SMALL_CACHE_SIZE + 8):
+        scanner._remember_small(f"{number:04d}", small)
+    assert len(scanner.smalls) == scan.SMALL_CACHE_SIZE and "0000" not in scanner.smalls
+    assert f"{scan.SMALL_CACHE_SIZE + 7:04d}" in scanner.smalls
+    batch = scan.Scanner(Path("unused"), record=False, sound=False, pagenum=False, mode="batch")
+    batch._remember_small("0001", small)
+    assert not batch.smalls
+
+
+def test_visit_registered_after_final_drain_is_reported():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        visit = scan.PendingVisit("0001", "0002")
+        scanner.last_visit = scanner.visit_pending = visit
+        scanner._close_pagenum()
+        assert scanner.saves_closed
+        scanner._update_ledger(ledger.ensure_shot(book, "0001", ["L"]))
+        assert not scanner.save_queue and scanner.unsaved_visits == ["0001"]
+        assert "撮影を止めたあとに戻ったページを栞に残せませんでした（0001）" in scanner.summary()["warnings"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        scanner.last_visit = scanner.visit_pending = visit
+        scanner._update_ledger(ledger.ensure_shot(book, "0001", ["L"]))
+        assert list(scanner.save_queue) == [visit] and not scanner.unsaved_visits
 
 
 def test_stale_targeted_clear_keeps_newer_visit():
@@ -1955,6 +2039,10 @@ if __name__ == "__main__":
     test_resume_proceeds_when_initial_features_are_late()
     test_initial_feature_read_failure_is_retried_once()
     test_stale_targeted_clear_keeps_newer_visit()
+    test_batch_never_creates_visits()
+    test_resume_does_not_visit_newest_saved_shot()
+    test_small_cache_is_bounded_and_skipped_in_batch()
+    test_visit_registered_after_final_drain_is_reported()
     test_stop_retries_pending_clears_once()
     test_batch_does_not_wait_for_features()
     test_batch_does_not_replace_with_candidates()

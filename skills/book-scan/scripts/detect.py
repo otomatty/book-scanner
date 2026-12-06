@@ -311,7 +311,8 @@ def same_spread(small_a: np.ndarray, small_b: np.ndarray, config: Config) -> boo
     """二つの縮小画像が同じ見開きかを、左右の半分ごとの照合で確かめる。
 
     半分ずつ紙面の特徴を求めて照合し、両方が same_page_min_inliers の半分以上なら同じ見開きとする。
-    片側に紙面がほとんどない（単ページなど）ときは、もう一方も同じ側の紙面が 5% 未満なら許す。
+    片側に紙面がほとんどない（単ページなど）ときは、もう一方も同じ側の紙面が 5% 未満なら、その側は省く。
+    ただし、少なくとも一方の側を実際に照合して通らなければ、同じ見開きとは判定しない。
     """
     orb = cv2.ORB_create(nfeatures=config.orb_features, fastThreshold=10)
     kernel = np.ones((15, 15), dtype=np.uint8)
@@ -327,6 +328,7 @@ def same_spread(small_a: np.ndarray, small_b: np.ndarray, config: Config) -> boo
             frac = float(np.count_nonzero(part)) / max(1, gray.shape[0] * (hi - lo))
             sides.append((_describe_page(gray, part, orb, kernel), frac))
         halves.append(sides)
+    matched = False
     for (page_a, frac_a), (page_b, frac_b) in zip(*halves):
         if frac_a < 0.05 or frac_b < 0.05:
             if frac_a < 0.05 and frac_b < 0.05:
@@ -334,7 +336,8 @@ def same_spread(small_a: np.ndarray, small_b: np.ndarray, config: Config) -> boo
             return False
         if match_features(page_a, page_b) < need:
             return False
-    return True
+        matched = True
+    return matched
 
 
 class Detector:
@@ -572,6 +575,14 @@ class Detector:
         self.moved_since_capture = True
 
 
+def _read_frame(path: Path) -> np.ndarray:
+    # Windows の日本語パスでも JPEG を読み込めるようにする。
+    frame = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise ValueError("録画フレームを復号できませんでした")
+    return frame
+
+
 def replay(rec: Path, config_path: Path | None = None) -> dict:
     """録画から判定を再生する。
 
@@ -579,8 +590,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     台帳の候補（set_candidates）と以前の撮影の回の特徴（add_known）は録画にないので使わない。
     ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。
     quality、candidates、matches、replacements の shot は再生内の連番にする。
-    置き換えは撮影中と同じく、候補が現在の画像と見開き全体で一致するときだけ行い、一致しない候補は
-    candidates_rejected に数える。
+    置き換えは撮影中と同じく、候補が現在の画像と見開き全体で一致するときだけ行う。
+    candidates_rejected は、点数が improve_margin を超えて改善したが、見開き全体の照合に通らなかった候補だけを数える。
     録画と再生が同じフレームで新規に撮影し、そのフレームの quality イベントに撮影番号があるときだけ
     recorded_shot に入れ、それ以外（候補のフレームなど）は null にする。
     """
@@ -605,7 +616,9 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     quality = []
     replacements = []
     current_quality: dict[str, dict] = {}
-    current_small: dict[str, np.ndarray] = {}
+    # 照合に使う現在の画像は、縮小画像を持たず録画のファイル名だけ覚えて、必要なときに読み直す。
+    current_file: dict[str, str] = {}
+    keep_files = detector.config.improve_max > 0
     rejected = 0
     replay_to_recorded: dict[str, str] = {}
     recorded_captures = []
@@ -629,7 +642,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
                 if active_shots:
                     removed = active_shots.pop()
                     current_quality.pop(removed)
-                    current_small.pop(removed, None)
+                    current_file.pop(removed, None)
                     # 取り消した連番は次の撮影で再利用される。対応はここで確定し、推測で引き継がない。
                     stamp_recorded(removed)
                     replay_to_recorded.pop(removed, None)
@@ -638,11 +651,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
         index, t, filename = row["i"], row["t"], row["file"]
         if Path(filename).name != filename:
             raise ValueError("録画フレームにはファイル名を指定してください")
-        # Windows の日本語パスでも JPEG を読み込めるようにする。
-        buffer = np.frombuffer((rec / filename).read_bytes(), dtype=np.uint8)
-        frame = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError("録画フレームを復号できませんでした")
+        frame = _read_frame(rec / filename)
         decision = detector.update(t, frame)
         shot = decision.candidate
         if decision.capture:
@@ -671,15 +680,16 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
             # 候補を見送った場合は、現在の画像の画質と再試行間隔を保つ。
             if decision.capture:
                 current_quality[shot] = measured
-                current_small[shot] = frame
+                if keep_files:
+                    current_file[shot] = filename
                 detector.set_needs_better(shot, not measured["good"])
             elif better(measured, current_quality[shot], detector.config):
-                if same_spread(frame, current_small[shot], detector.config):
+                if same_spread(frame, _read_frame(rec / current_file[shot]), detector.config):
                     replacements.append({
                         "i": index, "shot": shot, "from": current_quality[shot]["score"], "to": measured["score"],
                     })
                     current_quality[shot] = measured
-                    current_small[shot] = frame
+                    current_file[shot] = filename
                     detector.set_needs_better(shot, not measured["good"])
                     detector.replace_features(shot, describe_page(frame, detector.config))
                 else:

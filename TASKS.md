@@ -282,7 +282,7 @@ HTML の作り方は決定済みです（8-1）。文字と図を組み直し、
 - `scan.py --mode` で `reading` と `batch` を選ぶ。読書を主にするため、既定は `reading`（8-32）。`reading` は撮れた音と、ぼけ・手の警告を出さない。`edge`（本が画面の端にかかる）か `dark`（暗い）が `attention_s`（3 秒）続いたら、人の操作が要る状態として画面に出し、低い音を 1 回鳴らす。この回の撮影後に警告のない本なしが `attention_lost_s`（10 秒）続いたら、`lost` として同じように知らせる。`batch` はデータ化のために約 5 秒で 1 見開きずつめくるときに使い、撮れた音とすべての警告（ぼけを含む）を出す。候補の撮影と置き換え、台帳の候補との照合は `reading` だけで行い、`batch` では行わない（8-40）。`batch` は直近 `dedupe_window` 枚との照合と新規撮影だけを行う。
 - 以下の候補の撮影と置き換え、台帳の候補との照合は `reading` のみ。撮った直後に静止が続くか、手を動かしたあと同じページに戻った（`same_page`）ときは、`improve_interval_s`（10 秒）ごとに候補を撮る。いまの画像のぼけが `blur_max` を超えるか、紙の内側の肌色の割合が `improve_hand_ok` を超えるときは `improve_retry_s`（2 秒）ごとに撮る。候補は撮影の回ごとに 1 撮影番号につき `improve_max`（30）枚まで。保存のスレッドで候補を採点し、保存する。めくり検知の読み取りは続ける。
 - 点数は、ぼけ（Crete らの方法）＋ `quality_hand_weight` × 紙の内側の肌色の割合 ＋ `quality_shape_weight` ×（1 − 紙の四角形らしさ）。紙が触れる画面の辺が `book_sides_max`（既定 1）を超えたら 1 を足す。点数が小さいほどよい。改善幅が `improve_margin` を超えたら、同じ撮影番号の `raw/NNNN.jpg` を置き換える。`keep_replaced` が `true`（既定）なら前の画像を `raw/_replaced/NNNN-<k>.jpg` に残す。実機で点数を確かめるための画像で、消してよい。前の回の撮影に戻ったときも、元画像を読んで点数を比べ、条件を満たせば置き換える。
-- 置き換える前に、候補のフレームが現在の画像と見開きの全体で一致するかを `detect.same_spread` で確かめる。左右の半分ごとに紙面の特徴を照合し、両方が `same_page_min_inliers` の半分以上のインライアを持たなければ使わず、要約の `candidates_rejected` に数える（片側だけめくりかけのフレームの誤置換を防ぐ）。
+- 置き換える前に、候補のフレームが現在の画像と見開きの全体で一致するかを `detect.same_spread` で確かめる。左右の半分ごとに紙面の特徴を照合し、両方が `same_page_min_inliers` の半分以上のインライアを持たなければ使わず、点数が改善していた候補だけ要約の `candidates_rejected` に数える（紙面がどちらの側にもなければ照合できないので使わない）（片側だけめくりかけのフレームの誤置換を防ぐ）。
 - 置き換えた撮影のページ番号は引き継ぐ。`correct.py` と `ocr.py` は撮影画像の SHA-256 を記録して比べる。値が変われば次の `process.py` が処理済みのページを自動で作り直す。判定には既存の記録を使う。
 - めくったあとに静止したら直近 `dedupe_window`（3）枚と ORB で照合する。一致しなければ、追加で `ledger_candidates`（6）件まで照合し、一致したところでやめる。台帳の `ledger.match_candidates` で、栞から `ledger_span_pages`（前後 20 ページ）以内の撮影をページ番号の近い順に選ぶ。照合できる候補が足りなければ、この回の古い撮影を新しい順に照合する。前の回の候補は別スレッドが `raw/` の画像を読み、特徴を最大 64 件覚える。照合は 1 組約 26 ms なので、新しいページで止まるたびに追加の照合が 1 回、最大で約 0.2 秒かかる見込み。fps への影響は実機では未確認。
 - 一致したら `same_page` として新規撮影を省く。最後に撮った撮影と違えば、いま読んでいる撮影を台帳の `visit` に記録し、栞をその撮影にする（`bookmark.visited` が `true`）。そのあと新しく撮れば、栞は最新の撮影に戻る。
@@ -296,7 +296,7 @@ HTML の作り方は決定済みです（8-1）。文字と図を組み直し、
 実機では次の順で確かめる。
 
 1. `reading` で 1 見開きに数分止まって読み、録画を残す。
-2. `detect.py replay --rec books/<id>/rec/<日時>` で `candidates`、`quality`（`blur_source` が `recorded` の行）、`replacements`、`matches` を見る。`--config` で設定を替えて再生し、`improve_*` と `quality_*` の値を決め直す。
+2. `uv run skills/book-scan/scripts/detect.py replay --rec books/<id>/rec/<日時> [--config <設定>]`（リポジトリ直下から）で `candidates`、`quality`（`blur_source` が `recorded` の行）、`replacements`、`matches` を見る。`--config` で設定を替えて再生し、`improve_*` と `quality_*` の値を決め直す。
 3. わざとぼかしたり、文字に指をかけたりして撮る。指を外すなどして見開きを保ち、`raw/` と `raw/_replaced/` の画像を見比べて置き換わったか確かめる。
 4. 数ページ戻って読み、二重撮りがないことを確かめる。`ledger.json` の `visit` と `derived.bookmark` が戻った撮影を指すことを確かめる。
 5. 台帳の候補を照合しても fps が 8 前後のままか測る。

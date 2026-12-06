@@ -42,4 +42,4 @@
 
 `page_match` は直近と追加の候補を照合した結果のうち、最も多かったインライア数。静止が続く間は判定にその結果を使い、照合を行わなかったフレームには `-1` を記録する。再生時の集計からは `-1` を除く。
 
-3-9 で足した設定は実機では未確認。実機で録画し、`detect.py replay --rec books/<id>/rec/<日時> --config skills/book-scan/scan_config.json` で再生して、候補を撮る間隔、点数の重み、しきい値を決め直す。
+3-9 で足した設定は実機では未確認。実機で録画し、`uv run skills/book-scan/scripts/detect.py replay --rec books/<id>/rec/<日時> --config skills/book-scan/scan_config.json`（リポジトリ直下から。山括弧は実際の値に置き換える） で再生して、候補を撮る間隔、点数の重み、しきい値を決め直す。

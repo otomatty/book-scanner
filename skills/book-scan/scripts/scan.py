@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import webbrowser
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
@@ -50,6 +50,7 @@ SHOT_NAME = re.compile(r"[0-9]{4}\.jpg")
 RECORD_QUEUE_SIZE = 32
 PAGENUM_WAIT_S = 15
 INITIAL_FEATURE_RETRY_S = 0.2
+SMALL_CACHE_SIZE = 32
 
 
 def json_text(value) -> str:
@@ -148,7 +149,7 @@ class Scanner:
         self.shots = []
         self.thumbs = {}
         # 置き換え候補が同じ見開きかを確かめるための、現在の画像の縮小画像。
-        self.smalls = {}
+        self.smalls = OrderedDict()
         self.quality = {}
         self.improved = []
         self.candidates = 0
@@ -174,6 +175,10 @@ class Scanner:
         self.record_queue = deque()
         self.input_done = False
         self.saves_done = False
+        # 最後の保存キューの取り出しのあとに戻ったページは、保存先がないので栞に残せない。
+        self.saves_closed = False
+        self.unsaved_visits = []
+        self.previous_latest = None
         self._update_ledger(None)
 
     def stop(self, reason: str) -> None:
@@ -235,10 +240,23 @@ class Scanner:
                 self._retry_visit(ledger)
                 self.changed.notify_all()
 
+    def _newest_saved_shot(self) -> str | None:
+        """台帳と raw/ にある、最新の撮影番号を返す。"""
+        names = {f"{path.stem}" for path in self.raw_dir.glob("[0-9][0-9][0-9][0-9].jpg")} if self.raw_dir.is_dir() else set()
+        with self.changed:
+            if self.ledger is not None:
+                names.update(self.ledger["shots"])
+        return max(names) if names else None
+
     def _retry_visit(self, ledger: dict) -> None:
         visit = self.visit_pending
         if visit is not None and visit is self.last_visit and visit.name in ledger["shots"]:
             self.visit_pending = None
+            if self.saves_closed:
+                if visit.name not in self.unsaved_visits:
+                    self.unsaved_visits.append(visit.name)
+                self.changed.notify_all()
+                return
             self.save_queue.append(visit)
             self.changed.notify_all()
 
@@ -333,6 +351,8 @@ class Scanner:
                 return
             visits = list(self.save_queue)
             self.save_queue.clear()
+            # ここから先に戻ったページは保存できないので、_retry_visit は未保存として数える。
+            self.saves_closed = True
         self._save_shots(visits, self.config)
         self._retry_clears_on_stop()
 
@@ -390,6 +410,9 @@ class Scanner:
             blur_notes = [f"{Path(name).stem} の撮影画像にぶれがあります" for name in blurry]
             ledger = {**self._ledger_status(), "unread": self.pagenum_unread}
             warnings = [*self.notes, *blur_notes]
+            if self.unsaved_visits:
+                names = "、".join(self.unsaved_visits)
+                warnings.append(f"撮影を止めたあとに戻ったページを栞に残せませんでした（{names}）")
             if ledger["unavailable"] is not None:
                 warnings.append("撮影時のページ番号の読み取りは使えませんでした。抜けは処理のあと（process.py）で確かめます")
             if ledger["unread"]:
@@ -500,6 +523,7 @@ class Scanner:
                 if not self.initial_feature_names:
                     self.initial_features.set()
             self.next_index = capture.next_index(self.raw_dir)
+            self.previous_latest = self._newest_saved_shot()
             if self.pagenum_enabled:
                 worker = pagenum.PagenumWorker(
                     self.book_dir, reader=self.pagenum_reader, on_update=self._update_ledger, session=self.session,
@@ -621,14 +645,20 @@ class Scanner:
                 self.last_visit = None
                 self.visit_pending = None
             if decision.state == "same_page" and decision.match is not None:
-                if decision.match == self.last_shot_name:
-                    if self.last_visit is not None:
+                # 再開直後でこの回の撮影がまだないときは、保存済みの最新の撮影を最後の撮影とみなす。
+                latest = self.last_shot_name or self.previous_latest
+                if decision.match == latest:
+                    saved_visit = (
+                        self.last_visit is None and self.ledger is not None and "visit" in self.ledger
+                        and t >= self.last_clear_request + 5
+                    )
+                    if self.last_visit is not None or saved_visit:
                         self.save_queue.append(ClearVisit())
                         self.last_visit = None
                         self.visit_pending = None
                         self.clear_pending = False
                         self.last_clear_request = t
-                elif self.last_visit is None or self.last_visit.name != decision.match:
+                elif self.mode != "batch" and (self.last_visit is None or self.last_visit.name != decision.match):
                     self.last_visit = PendingVisit(decision.match, self.last_shot_name)
                     self.visit_pending = None
                     self.save_queue.append(self.last_visit)
@@ -738,7 +768,7 @@ class Scanner:
                         self.shots.append(shot.info)
                         self.thumbs[filename] = thumbnail
                         name = f"{index:04d}"
-                        self.smalls[name] = shot.small
+                        self._remember_small(name, shot.small)
                         self.quality[name] = quality
                         self.detector.set_needs_better(name, not quality["good"])
                         self._record_quality(shot, name, blur, quality, replaced=False)
@@ -909,10 +939,21 @@ class Scanner:
         with self.changed:
             self._record_quality(shot, name, blur, quality, replaced=replaced)
 
+    def _remember_small(self, name: str, small: np.ndarray) -> None:
+        """置き換え候補の照合に使う縮小画像を、上限つきで覚える（batch は候補がないので覚えない）。"""
+        if self.mode == "batch":
+            return
+        self.smalls[name] = small
+        self.smalls.move_to_end(name)
+        while len(self.smalls) > SMALL_CACHE_SIZE:
+            self.smalls.popitem(last=False)
+
     def _same_spread(self, name: str, small: np.ndarray, config) -> bool:
         """候補のフレームが、いまの画像と見開きの全体で同じかを確かめる。"""
         with self.changed:
             current = self.smalls.get(name)
+            if current is not None:
+                self.smalls.move_to_end(name)
         if current is None:
             image = self._read_shot(name)
             if image is None:
@@ -971,7 +1012,7 @@ class Scanner:
                                         improved=info.get("improved", 0) + 1)
                             break
                     self.thumbs[filename] = thumbnail
-                    self.smalls[shot.replace] = shot.small
+                    self._remember_small(shot.replace, shot.small)
                     self.improved.append({
                         "file": filename, "from": old["score"], "to": quality["score"],
                         "blur_from": old["blur"], "blur_to": quality["blur"],

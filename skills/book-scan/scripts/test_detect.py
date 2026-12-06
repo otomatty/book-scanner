@@ -764,7 +764,7 @@ def test_replay_replaces_features_with_accepted_candidate() -> None:
         replace_features.assert_called_once()
         shot, actual = replace_features.call_args.args
         assert shot == "0001"
-        expected = detect.describe_page(cv2.imread(str(rec / "candidate.jpg")), detect.Config())
+        expected = detect.describe_page(cv2.imdecode(np.frombuffer((rec / "candidate.jpg").read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR), detect.Config())
         np.testing.assert_array_equal(actual.points, expected.points)
         np.testing.assert_array_equal(actual.descriptors, expected.descriptors)
 
@@ -881,6 +881,9 @@ def test_same_spread() -> None:
     single[:, half:] = 0
     assert detect.same_spread(single, single.copy(), config)
     assert not detect.same_spread(single, first, config)
+    # 紙面がどちらの側にもなければ、照合できないので同じ見開きとは判定しない。
+    blank = np.zeros_like(first)
+    assert not detect.same_spread(blank, blank.copy(), config)
 
 
 if __name__ == "__main__":
