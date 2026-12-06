@@ -133,7 +133,7 @@ def _check_fallback_file(
 
 def rebuild_guidance(args: argparse.Namespace, page_ids: list[str], *, ocr: str = "") -> str:
     numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in page_ids))
-    command = f"uv run skills/book-scan/scripts/rebuild.py --book {args.book} --pages {numbers} --force"
+    command = f"uv run skills/book-scan/scripts/rebuild.py --book={args.book} --pages {numbers} --force"
     guidance = f"{ocr}{command} で作り直してください。"
     if args.books_dir is not None:
         guidance += "export と同じ --books-dir を付けてください。"
