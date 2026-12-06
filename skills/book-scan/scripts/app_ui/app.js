@@ -168,7 +168,7 @@ function shelfCard(item) {
   const unclosed = item.unclosed;
   return `<article class="shelf-item">
     <div class="book-title"><span class="book-spine" aria-hidden="true">${escape(item.title.slice(0, 1))}</span>
-      <div><h2>${escape(item.title)}</h2><p>栞 ${pageLabel(bookmark?.label)}
+      <div><h2>${escape(item.title)}${item.finalize_pending ? ' <small class="running">仕上げ待ち</small>' : ""}</h2><p>栞 ${pageLabel(bookmark?.label)}
         ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>

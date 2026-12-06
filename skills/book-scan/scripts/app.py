@@ -23,7 +23,7 @@ import threading
 import time
 import webbrowser
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +48,7 @@ ATTENTION = {
     "dark": ("照明が暗い", "本に照明を当ててください"),
 }
 SHUTDOWN_STOP_TIMEOUT = 30
+PENDING_FILE = "app_pending.json"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
@@ -179,6 +180,58 @@ def _last_json(text):
     return None
 
 
+PURGE_DIRS = ("pages", "layout", "layout/ndlocr", "html", "figures", "refine")
+PAGE_ID = re.compile(r"[0-9]{4}[LR]?")
+
+
+def purge_orphans(book_dir):
+    """raw/<番号>.jpg がなくなった撮影の派生物を消し、消したページ ID の一覧を返す。"""
+    book_dir = Path(book_dir)
+    try:
+        shots = {path.name[:4] for path in (book_dir / "raw").iterdir()
+                 if scan.SHOT_NAME.fullmatch(path.name)}
+    except OSError:
+        return []
+    # raw が空（移動中や読み取りの失敗かもしれない）のときは、何も消さない。
+    if not shots:
+        return []
+    removed = set()
+    for name in PURGE_DIRS:
+        directory = book_dir / name
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            found = PAGE_ID.match(path.name)
+            if found is None or path.name[:4] in shots or not path.is_file():
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed.add(found[0])
+    if removed:
+        decisions = book_dir / "review" / "decisions.json"
+        data = read_json(decisions, {})
+        if isinstance(data, dict):
+            changed = False
+            for holder in (data, data.get("pages")):
+                if isinstance(holder, dict):
+                    for page in [key for key in holder if key in removed]:
+                        del holder[page]
+                        changed = True
+                elif isinstance(holder, list):
+                    kept = [row for row in holder
+                            if not (isinstance(row, dict) and row.get("page") in removed)]
+                    if len(kept) != len(holder):
+                        data["pages"] = kept
+                        changed = True
+            if changed:
+                write_json(decisions, data)
+    return sorted(removed)
+
+
 class Processor:
     """撮れた見開きを、撮影を待たせずに別のプロセスで処理する（1 冊につき 1 つ）。"""
 
@@ -199,6 +252,9 @@ class Processor:
         self.last_error = None
         self.proc = None
         self.terminated = False
+        self.running_full = False
+        self.purge_after = False
+        self.discarded = set()
         self.thread = None
 
     def _start_thread(self):
@@ -211,11 +267,33 @@ class Processor:
             if self.closing:
                 return
             for shot in shots:
+                self.discarded.discard(shot)
                 if shot not in self.queue:
                     self.queue.append(shot)
             if self.queue:
                 self._start_thread()
                 self.changed.notify_all()
+
+    def discard(self, shots):
+        """取り消した撮影を待ち行列から除き、成果物を消す（実行中のバッチにあれば、そのバッチのあとに）。"""
+        shots = set(shots)
+        with self.changed:
+            self.queue = [shot for shot in self.queue if shot not in shots]
+            self.discarded |= shots
+            later = self.running and not self.running_full and bool(shots.intersection(self.batch))
+            if later:
+                self.purge_after = True
+        if not later:
+            self._purge()
+
+    def _purge(self):
+        try:
+            purge_orphans(self.books_dir / self.book)
+        except OSError as exc:
+            self.warn(f"取り消した撮影の成果物を消せませんでした（{cli.safe_message(exc)}）")
+
+    def pending_path(self):
+        return self.books_dir / self.book / "logs" / PENDING_FILE
 
     def finalize(self):
         with self.changed:
@@ -243,18 +321,26 @@ class Processor:
                     shots, self.full = None, False
                 self.running = True
                 self.batch = list(shots or [])
+                self.running_full = shots is None
                 self.step = STEPS[0]
                 self.terminated = False
             try:
+                if shots is None:
+                    self._purge()
                 self._run(shots)
             finally:
+                purge = False
                 with self.changed:
                     self.running = False
                     self.step = None
                     if not self.terminated:
                         self.batch = []
+                        self.running_full = False
                     self.proc = None
+                    purge, self.purge_after = self.purge_after, False
                     self.changed.notify_all()
+                if purge:
+                    self._purge()
 
     def _run(self, shots):
         order = STEPS if shots is None else [step for step in STEPS if step not in ("export", "markdown")]
@@ -298,6 +384,9 @@ class Processor:
             if reason is None:
                 self.done_batches += 1
                 self.last_error = None
+                if shots is None:
+                    with suppress(OSError):
+                        self.pending_path().unlink(missing_ok=True)
                 return
             self.failed_batches += 1
             self.last_error = reason
@@ -315,7 +404,7 @@ class Processor:
                     self.step = order[min(index + 1, len(order) - 1)]
 
     def close(self, timeout=60):
-        """新しいバッチを始めず、実行中の処理を待つ。残った撮影の数を返す。"""
+        """新しいバッチを始めず、実行中の処理を待つ。残った撮影の数と、仕上げが未完了かを返す。"""
         with self.changed:
             self.closing = True
             self.changed.notify_all()
@@ -328,9 +417,10 @@ class Processor:
                         proc.kill()
                         self.changed.wait_for(lambda: not self.running, 5)
             left = len(self.queue) + (len(self.batch) if self.terminated else 0)
+            unfinished = self.full or (self.terminated and self.running_full)
         if self.thread is not None:
             self.thread.join(timeout=5)
-        return left
+        return {"shots": left, "finalize": unfinished}
 
 
 def timestamp():
@@ -561,6 +651,8 @@ class Reading:
     status_lock: object = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
     fed: set = field(default_factory=set)
+    improved_seen: int = 0
+    retaken_seen: int = 0
 
     def status(self):
         with self.status_lock:
@@ -633,13 +725,31 @@ class App:
             processor = self.processors.get(id)
         return processor.status() if processor is not None else None
 
+    def finalize_pending(self, id):
+        return (self.root / id / "logs" / PENDING_FILE).is_file()
+
     def feed(self, reading):
         """読書で増えた撮影を裏の処理に入れる（撮り直しで番号が戻る場合も、ファイル名の集合で差を取る）。"""
-        names = {row["file"] for row in list(getattr(reading.scanner, "shots", []))}
-        new = sorted(names - reading.fed)
+        scanner = reading.scanner
+        names = {row["file"] for row in list(getattr(scanner, "shots", []))}
+        raw = self.root / reading.id / "raw"
+        processor = self.processor(reading.id)
+        gone = sorted(Path(name).stem for name in reading.fed - names if not (raw / name).exists())
+        if gone:
+            processor.discard(gone)
+        new = names - reading.fed
+        # 置き換えは同じファイル名のまま画像だけ変わるので、増えた分を入れ直す（前の回の撮影も入る）。
+        improved = list(getattr(scanner, "improved", []))
+        new.update(row["file"] for row in improved[reading.improved_seen:]
+                   if isinstance(row, dict) and isinstance(row.get("file"), str) and (raw / row["file"]).exists())
+        reading.improved_seen = len(improved)
+        # 取り消して同じ番号で撮り直した分は、名前の集合が変わらないため、取り消しの記録から拾う。
+        retaken = list(getattr(scanner, "retaken", []))
+        new.update(name for name in retaken[reading.retaken_seen:] if name in names)
+        reading.retaken_seen = len(retaken)
         reading.fed = names
         if new:
-            self.processor(reading.id).enqueue([Path(name).stem for name in new])
+            processor.enqueue([Path(name).stem for name in sorted(new)])
 
     def shelf(self):
         books = []
@@ -651,6 +761,7 @@ class App:
                     try:
                         item = Book(path, self.history(path)).shelf_item(session)
                         item["processing"] = self.processing(path.name)
+                        item["finalize_pending"] = self.finalize_pending(path.name)
                         books.append(item)
                     except (OSError, ValueError):
                         # ほかの本は、台帳を読めない本があっても表示する。
@@ -738,6 +849,8 @@ class App:
                 left = sorted({name[:4] for name in book.processing if name[:4].isdigit()})
                 if left:
                     self.processor(id).enqueue(left)
+                if self.finalize_pending(id):
+                    self.processor(id).finalize()
                 return {"book": id, "session": scanner.session, "mode": mode}
             except BaseException:
                 self.active = None
@@ -899,8 +1012,22 @@ class App:
 
     def close_processors(self, timeout=60):
         with self.processors_lock:
-            processors = list(self.processors.values())
-        left = sum(processor.close(timeout) for processor in processors)
+            processors = list(self.processors.items())
+        left = 0
+        for id, processor in processors:
+            result = processor.close(timeout)
+            left += result["shots"]
+            if result["finalize"]:
+                title = read_json(self.root / id / "book.json", {}).get("title")
+                title = title if isinstance(title, str) and title else id
+                try:
+                    (self.root / id / "logs").mkdir(exist_ok=True)
+                    write_json(self.root / id / "logs" / PENDING_FILE, {"finalize": True, "at": timestamp()})
+                except OSError as exc:
+                    self.warnings.append(f"{PENDING_FILE} に書けませんでした（{cli.safe_message(exc)}）")
+                self.warnings.append(
+                    f"{title} の PDF と Markdown の仕上げが終わらないまま終了しました。"
+                    "次にこの本を開いたとき作り直します（process.py でも作れます）")
         if left:
             self.warnings.append(f"裏の処理が {left} 枚分残りました。次に開いたときか process.py で処理できます")
         return left
@@ -908,7 +1035,7 @@ class App:
     def processing_summary(self):
         with self.processors_lock:
             ids = list(self.processors)
-        return {id: self.processing(id) for id in ids}
+        return {id: {**(self.processing(id) or {}), "finalize_pending": self.finalize_pending(id)} for id in ids}
 
 
 def make_server(app: App, port: int) -> ThreadingHTTPServer:

@@ -624,6 +624,9 @@ def fake_process(tmp_path, monkeypatch):
     return SimpleNamespace(command=command, calls=calls, gate=tmp_path / "gate")
 
 
+NOTHING_LEFT = {"shots": 0, "finalize": False}
+
+
 def wait_until(condition, timeout=10):
     deadline = time.monotonic() + timeout
     while not condition():
@@ -654,7 +657,7 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     status = processor.status()
     assert status == {"running": False, "step": None, "batch": [], "queued": [], "done_batches": 2,
                       "failed_batches": 0, "last_error": None}
-    assert warnings == [] and processor.close(5) == 0
+    assert warnings == [] and processor.close(5) == NOTHING_LEFT
 
 
 def test_processor_reads_steps(tmp_path, fake_process, monkeypatch):
@@ -665,7 +668,7 @@ def test_processor_reads_steps(tmp_path, fake_process, monkeypatch):
     wait_until(lambda: processor.status()["done_batches"] == 1 or seen.append(processor.status()["step"]))
     # ocr の行のあとは、いまの工程が rebuild になる。
     assert "rebuild" in seen and "correct" in seen and "export" not in seen
-    assert processor.close(5) == 0
+    assert processor.close(5) == NOTHING_LEFT
 
 
 def test_processor_failure_is_not_repeated(tmp_path, fake_process, monkeypatch):
@@ -715,7 +718,7 @@ def test_processor_close_terminates(tmp_path, fake_process, monkeypatch):
     wait_until(lambda: processor.status()["step"] == "ocr")
     processor.enqueue(["0003"])
     started = time.monotonic()
-    assert processor.close(0.3) == 3
+    assert processor.close(0.3) == {"shots": 3, "finalize": False}
     assert time.monotonic() - started < 8
     assert not processor.status()["running"] and processor.proc is None
     assert warnings == [] and processor.status()["failed_batches"] == 0
@@ -766,7 +769,7 @@ def test_app_feed_uses_file_name_difference(tmp_path):
     queued = []
     library.processor("one").enqueue = queued.append
     scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
-    reading = SimpleNamespace(id="one", scanner=scanner, fed=set())
+    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
     library.feed(reading)
     library.feed(reading)
     assert queued == [["0001", "0002"]]
@@ -785,7 +788,7 @@ def test_shutdown_closes_processors(tmp_path):
     class Fake:
         def close(self, timeout):
             seen.append(timeout)
-            return 4
+            return {"shots": 4, "finalize": False}
 
         def status(self):
             return {"running": False}
@@ -795,4 +798,155 @@ def test_shutdown_closes_processors(tmp_path):
     library.shutdown()
     assert seen == [60]
     assert library.warnings == ["裏の処理が 4 枚分残りました。次に開いたときか process.py で処理できます"]
-    assert library.processing_summary() == {"one": {"running": False}}
+    assert library.processing_summary() == {"one": {"running": False, "finalize_pending": False}}
+
+
+def make_orphans(path, name):
+    for folder, files in {"pages": [f"{name}L.png", f"{name}R.png", f"{name}.json"], "layout": [f"{name}L.json"],
+                          "layout/ndlocr": [f"{name}L.xml"], "html": [f"{name}L.html", f"{name}L.haiku.json"],
+                          "figures": [f"{name}L-fig1-abc.jpg"], "refine": [f"{name}L-run-r1.jpg"]}.items():
+        (path / folder).mkdir(parents=True, exist_ok=True)
+        for file in files:
+            (path / folder / file).write_text("x", encoding="utf-8")
+
+
+def test_purge_orphans(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "_retake").mkdir(parents=True)
+    (raw / "0001.jpg").touch()
+    (raw / "_retake" / "0002.jpg").touch()
+    make_orphans(tmp_path, "0001")
+    make_orphans(tmp_path, "0002")
+    (tmp_path / "pages" / "pages.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "review").mkdir()
+    (tmp_path / "review" / "decisions.json").write_text(
+        json.dumps({"pages": {"0001L": "ok", "0002L": "ok", "0002R": "ok"}}), encoding="utf-8")
+    assert app.purge_orphans(tmp_path) == ["0002", "0002L", "0002R"]
+    left = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file())
+    assert all("0002" not in name or name.startswith("raw/_retake") for name in left)
+    assert sum("0001" in name for name in left) == 10 and "pages/pages.json" in left
+    assert json.loads((tmp_path / "review" / "decisions.json").read_text(encoding="utf-8")) == {
+        "pages": {"0001L": "ok"}}
+    assert app.purge_orphans(tmp_path) == []
+
+
+def test_feed_discards_cancelled_shots(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    (path / "raw").mkdir(exist_ok=True)
+    for name in ("0001", "0002"):
+        (path / "raw" / f"{name}.jpg").touch()
+        make_orphans(path, name)
+    scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
+    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
+    library.processor("one").enqueue = lambda shots: None
+    library.feed(reading)
+    # 取り消し: raw から消えた 0002 の成果物がすぐ消える。
+    (path / "raw" / "0002.jpg").unlink()
+    scanner.shots = [{"file": "0001.jpg"}]
+    library.feed(reading)
+    assert not (path / "pages" / "0002L.png").exists() and (path / "pages" / "0001L.png").exists()
+
+
+def test_discard_waits_for_running_batch(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    (tmp_path / "one" / "raw").mkdir(parents=True)
+    path = tmp_path / "one"
+    (path / "raw" / "0001.jpg").touch()
+    make_orphans(path, "0002")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0003"])
+    processor.discard(["0002", "0003"])
+    assert processor.status()["queued"] == []
+    # 実行中のバッチが出す成果物のため、終わるまで消さない。
+    assert (path / "pages" / "0002L.png").exists()
+    fake_process.gate.touch()
+    wait_until(lambda: not (path / "pages" / "0002L.png").exists())
+    assert processor.close(5) == NOTHING_LEFT
+    # 実行中でなければすぐ消える。
+    make_orphans(path, "0004")
+    processor.discard(["0004"])
+    assert not (path / "pages" / "0004L.png").exists()
+
+
+def test_feed_requeues_improved(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    (path / "raw").mkdir(exist_ok=True)
+    for name in ("0001", "0002"):
+        (path / "raw" / f"{name}.jpg").touch()
+    queued = []
+    library.processor("one").enqueue = queued.append
+    scanner = SimpleNamespace(shots=[{"file": "0002.jpg"}], improved=[], retaken=[])
+    # 0001 は前の回の撮影（今の回の shots にない）。
+    reading = SimpleNamespace(id="one", scanner=scanner, fed={"0002.jpg"}, improved_seen=0, retaken_seen=0)
+    library.feed(reading)
+    assert queued == []
+    scanner.improved = [{"file": "0001.jpg"}]
+    library.feed(reading)
+    library.feed(reading)
+    scanner.improved.append({"file": "0002.jpg"})
+    library.feed(reading)
+    assert queued == [["0001"], ["0002"]]
+
+
+def test_close_counts_unfinished_finalize(tmp_path, fake_process, monkeypatch):
+    # 待っている仕上げ。
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["step"] == "ocr")
+    processor.finalize()
+    assert processor.close(0.3) == {"shots": 1, "finalize": True}
+    # 実行中の全体のジョブを止めた。
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.finalize()
+    wait_until(lambda: processor.status()["running"])
+    assert processor.close(0.3) == {"shots": 0, "finalize": True}
+
+
+def test_pending_finalize_lifecycle(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    library.processor("one").finalize()
+    wait_until(lambda: library.processing("one")["running"])
+    library.close_processors(0.3)
+    pending = path / "logs" / "app_pending.json"
+    data = json.loads(pending.read_text(encoding="utf-8"))
+    assert data["finalize"] is True and data["at"]
+    assert any("one の PDF と Markdown の仕上げが終わらないまま終了しました" in row for row in library.warnings)
+    assert library.shelf()["books"][0]["finalize_pending"] is True
+    assert library.processing_summary()["one"]["finalize_pending"] is True
+    # 読書の開始で finalize が入り、成功すると消える。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      process_command=fake_process.command)
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "Detector", lambda c: FakeDetector(itertools.repeat(FakeDecision("ready"))))
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    try:
+        library.start("one", "reading")
+        wait_until(lambda: not pending.exists())
+        assert library.processing("one")["done_batches"] == 1
+        assert "--pages" not in fake_process.calls()[-1]
+    finally:
+        library.stop(allow_idle=True)
+        library.quit("test")
+        library.shutdown()
+
+
+def test_purge_orphans_keeps_everything_without_raw(tmp_path):
+    make_orphans(tmp_path, "0001")
+    before = sorted(path for path in tmp_path.rglob("*") if path.is_file())
+    assert app.purge_orphans(tmp_path) == []
+    (tmp_path / "raw").mkdir()
+    assert app.purge_orphans(tmp_path) == []
+    (tmp_path / "raw" / "_retake").mkdir()
+    (tmp_path / "raw" / "notes.txt").touch()
+    assert app.purge_orphans(tmp_path) == []
+    assert sorted(path for path in tmp_path.rglob("*") if path.is_file()) == sorted(
+        before + [tmp_path / "raw" / "notes.txt"])
