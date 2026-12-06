@@ -286,16 +286,19 @@ def request_haiku(
     )
 
 
-def _save_response(html_dir: Path, page_id: str, result: llm.LlmResult, effort: str, image_meta: dict) -> None:
+def _save_response(html_dir: Path, page_id: str, result: llm.LlmResult, effort: str, image_meta: dict) -> str:
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
+    content = result.raw.encode("utf-8")
+    response_sha256 = hashlib.sha256(content).hexdigest()
     meta = json.dumps({
         **image_meta, "model": result.model, "effort": effort, "backend": result.backend,
-        "response_sha256": hashlib.sha256(result.raw.encode("utf-8")).hexdigest(),
+        "response_sha256": response_sha256,
     })
     # メタデータは最後に書き、中断時に古い座標を使わないようにする。
     meta_path.unlink(missing_ok=True)
-    _write_text(html_dir / f"{page_id}.haiku.json", result.raw)
+    _write_bytes(html_dir / f"{page_id}.haiku.json", content)
     _write_text(meta_path, meta)
+    return response_sha256
 
 
 def source_box(box: list[int], scale: float, width: int, height: int) -> tuple[int, int, int, int]:
@@ -621,7 +624,7 @@ def _running_rows(indices: list[int], blocks: list[dict], bounds: list[tuple[int
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
-    rebuild_input: str | None = None,
+    rebuild_input: str | None = None, response_sha256: str | None = None,
 ) -> str:
     lines = {line["id"]: line for line in layout["lines"]}
     placed = set()
@@ -803,7 +806,10 @@ def render_haiku(
     style = _page_style(padding, font_size)
     if measured_pitch is not None:
         style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"
-    return _document(width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input)
+    extra_meta = (("haiku-response", response_sha256),) if response_sha256 is not None else ()
+    return _document(
+        width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input, extra_meta=extra_meta,
+    )
 
 
 def _normalize_code(text: str) -> str:
@@ -943,6 +949,7 @@ def _write_bytes(path: Path, content: bytes) -> None:
 def _read_saved_response(
     html_dir: Path, page_id: str, width: int, height: int, input_hashes: dict[str, str],
 ) -> tuple[dict | None, float, str]:
+    """第 3 要素は、成功時は読み込んだ応答の SHA-256、失敗時は理由。"""
     meta_path = html_dir / f"{page_id}.haiku.meta.json"
     invalid_meta = "保存済み Haiku 応答のメタデータが壊れています"
     try:
@@ -974,14 +981,15 @@ def _read_saved_response(
     path = html_dir / f"{page_id}.haiku.json"
     try:
         content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != meta["response_sha256"]:
+        response_sha256 = hashlib.sha256(content).hexdigest()
+        if response_sha256 != meta["response_sha256"]:
             return None, 1.0, "保存済み Haiku 応答の本文のハッシュが一致しません"
         data = json.loads(content.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None, 1.0, "保存済み Haiku 応答を読めませんでした"
     if not valid_blocks(data):
         return None, 1.0, "保存済み Haiku 応答がスキーマに合いませんでした"
-    return data, float(meta["scale"]), ""
+    return data, float(meta["scale"]), response_sha256
 
 
 class RebuildMetaParser(HTMLParser):
@@ -990,6 +998,7 @@ class RebuildMetaParser(HTMLParser):
         self.haiku = False
         self.rebuild_input: str | None = None
         self.fallback_image: str | None = None
+        self.haiku_response: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta":
@@ -1000,6 +1009,8 @@ class RebuildMetaParser(HTMLParser):
                 self.rebuild_input = meta.get("content")
             if meta.get("name") == "fallback-image":
                 self.fallback_image = meta.get("content")
+            if meta.get("name") == "haiku-response":
+                self.haiku_response = meta.get("content")
 
 
 def _parse_rebuild_meta(html: str) -> RebuildMetaParser:
@@ -1103,10 +1114,13 @@ def run(args: argparse.Namespace) -> int:
         try:
             scale = 1.0
             data = None
+            response_sha256 = None
             if args.reuse and not args.no_haiku:
-                data, scale, cache_note = _read_saved_response(html_dir, page_id, width, height, input_hashes)
-                if cache_note:
-                    notes.append(f"{page_id}: {cache_note}")
+                data, scale, digest_or_reason = _read_saved_response(html_dir, page_id, width, height, input_hashes)
+                if data is None:
+                    notes.append(f"{page_id}: {digest_or_reason}")
+                else:
+                    response_sha256 = digest_or_reason
             used_saved = data is not None
             fallback_reason = disabled_reason
             if not used_saved and disabled_reason is None:
@@ -1132,7 +1146,7 @@ def run(args: argparse.Namespace) -> int:
                     costs.append(result.cost_usd or 0)
                     llm_backend = result.backend or llm_backend
                 if isinstance(result, llm.LlmResult) and data is not None:
-                    _save_response(html_dir, page_id, result, args.effort, {
+                    response_sha256 = _save_response(html_dir, page_id, result, args.effort, {
                         "sent_width": sent_width, "sent_height": sent_height, "scale": scale,
                         "page_width": width, "page_height": height, **input_hashes,
                     })
@@ -1147,6 +1161,7 @@ def run(args: argparse.Namespace) -> int:
                 )
                 html = render_haiku(
                     page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
+                    response_sha256=response_sha256,
                 )
                 _write_fallback(fallback_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
                 _write_text(html_path, html)
