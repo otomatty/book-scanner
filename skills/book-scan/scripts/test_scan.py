@@ -528,6 +528,27 @@ def test_previous_shot_keeps_retry_interval_without_replacement():
         assert detector.replaced_features == []
 
 
+def test_loaded_blurry_shot_uses_short_retry_interval():
+    sharp, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        scanner.detector = FakeDetector([])
+        scanner.raw_dir.mkdir()
+        destination = scanner.raw_dir / "0012.jpg"
+        scan.capture.save_jpeg(blurred, destination)
+
+        scanner._load_features(["0012"])
+        quality = scanner.quality["0012"]
+        assert quality["blur"] > scanner.config.blur_max and not quality["good"]
+        assert scanner.detector.needs_better == [("0012", True)]
+
+        scan.capture.save_jpeg(sharp, destination)
+        scanner._load_features(["0012"])
+        assert scanner.quality["0012"] is quality
+        assert scanner.detector.needs_better == [("0012", True)]
+
+
 def test_replace_keeps_original_during_failed_retries():
     sharp, blurred = quality_frames()
     with tempfile.TemporaryDirectory() as tmp:
@@ -631,6 +652,21 @@ def test_visits_and_ledger_candidates():
         assert all(isinstance(features, scan.detect.PageFeatures) for _, features in detector.known)
 
 
+def test_ledger_update_reads_newer_visit():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        ledger.ensure_shot(book, "0001", ["L"])
+        old = ledger.ensure_shot(book, "0002", ["L"])
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        assert "visit" not in old
+        ledger.record_visit(book, "0001")
+
+        scanner._update_ledger(old)
+
+        assert scanner.ledger_view["bookmark"]["visited"]
+        assert scanner.ledger_view["bookmark"]["shot"] == "0001"
+
+
 def test_visit_only_when_match_differs_from_last_shot():
     for match in ("0002", "0001"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,6 +726,52 @@ def test_return_to_last_shot_clears_visit_after_delayed_registration():
         assert bookmark["shot"] == "0002" and not bookmark["visited"]
 
 
+def test_return_to_last_shot_retries_failed_clear_after_five_seconds():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        scanner.raw_dir.mkdir()
+        image = frame(80)
+        scan.capture.save_jpeg(image, scanner.raw_dir / "0001.jpg")
+        ledger.ensure_shot(book, "0001", ["L"])
+        scanner._update_ledger(ledger.ensure_shot(book, "0002", ["L"]))
+        scanner.last_shot_name = "0002"
+        same_page = FakeDecision("same_page", match="0002")
+        scanner.detector = FakeDetector([FakeDecision("same_page", match="0001"), *([same_page] * 4)])
+        clear_visit = ledger.clear_visit
+
+        def fail_once(book_dir):
+            if clear.call_count == 1:
+                raise OSError("一時的に台帳を書けない")
+            return clear_visit(book_dir)
+
+        with (
+            patch.object(scanner, "_elapsed", side_effect=[0.0, 1.0, 3.0, 5.99, 6.0]),
+            patch.object(ledger, "clear_visit", side_effect=fail_once) as clear,
+        ):
+            scanner._process(image, downscale(image))
+            scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+            assert ledger.bookmark(book)["visited"]
+
+            scanner._process(image, downscale(image))
+            scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+            assert clear.call_count == 1 and scanner.clear_pending
+            assert ledger.bookmark(book)["visited"]
+
+            for _ in range(2):
+                scanner._process(image, downscale(image))
+                assert not scanner.save_queue
+
+            scanner._process(image, downscale(image))
+            scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+            assert clear.call_count == 2 and not scanner.clear_pending
+
+        assert "visit" not in ledger.load(book)
+        bookmark = scanner.ledger_view["bookmark"]
+        assert bookmark["shot"] == "0002" and not bookmark["visited"]
+
+
 def test_new_capture_clears_visit_even_when_reusing_number():
     for retake in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
@@ -727,21 +809,23 @@ def test_new_capture_clears_visit_even_when_reusing_number():
 
 
 def test_new_capture_clears_visit_from_previous_session():
-    with tempfile.TemporaryDirectory() as tmp:
-        book = Path(tmp)
-        raw = book / "raw"
-        raw.mkdir()
-        for name in ("0001", "0002"):
-            scan.capture.save_jpeg(frame(80), raw / f"{name}.jpg")
-            ledger.ensure_shot(book, name, ["L"])
-        ledger.record_visit(book, "0001")
-        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
-        assert scanner.status()["ledger"]["bookmark"]["visited"]
-        scanner.run(nullcontext([frame(120)]), FakeDetector([FakeDecision("captured", True)]), downscale, FakeConfig())
-        assert scanner.error is None, scanner.error
-        assert scanner.visits == []
-        assert "visit" not in ledger.load(book)
-        assert not scanner.status()["ledger"]["bookmark"]["visited"]
+    for latest in ("0002", "0003"):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            raw = book / "raw"
+            raw.mkdir()
+            for name in ("0001", "0002"):
+                scan.capture.save_jpeg(frame(80), raw / f"{name}.jpg")
+                ledger.ensure_shot(book, name, ["L"])
+            ledger.record_visit(book, "0001", latest=latest)
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            assert scanner.status()["ledger"]["bookmark"]["visited"] == (latest == "0002")
+            detector = FakeDetector([FakeDecision("captured", True)])
+            scanner.run(nullcontext([frame(120)]), detector, downscale, FakeConfig())
+            assert scanner.error is None, scanner.error
+            assert scanner.visits == []
+            assert "visit" not in ledger.load(book)
+            assert not scanner.status()["ledger"]["bookmark"]["visited"]
 
 
 def test_visit_retries_once_when_missing_shot_is_registered():
@@ -861,6 +945,32 @@ def test_retake_saved():
         assert scanner.status()["shots"] == ["0004.jpg"]
         assert scanner.summary()["record"] is None
         assert not (Path(tmp) / "rec").exists()
+
+
+def test_retake_discards_visits_to_removed_shot():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.phase = "running"
+        scanner.config = FakeConfig()
+        scanner.detector = FakeDetector([FakeDecision("captured", True)])
+        image = frame(80)
+        scanner._process(image, downscale(image))
+        scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+        scanner._update_ledger(ledger.ensure_shot(book, "0001", ["L"]))
+        visit = scan.PendingVisit("0001", "0002")
+        other_visit = scan.PendingVisit("0002", "0002")
+        scanner.last_visit = scanner.visit_pending = visit
+        scanner.save_queue.extend((visit, other_visit))
+
+        assert scanner.retake() == {"retaken": True, "count": 0}
+        assert list(scanner.save_queue) == [other_visit]
+        assert scanner.last_visit is None and scanner.visit_pending is None
+
+        with patch.object(ledger, "record_visit", wraps=ledger.record_visit) as record_visit:
+            scanner._save_visit(visit)
+        record_visit.assert_not_called()
+        assert "visit" not in ledger.load(book)
 
 
 def test_retake_during_save():
@@ -1027,7 +1137,26 @@ def test_shot_does_not_overwrite():
         collision = scanner.raw_dir / "0001.jpg"
         existing_image = scan.jpeg_bytes(frame(120), 95)
         publish = scan.capture.publish_no_overwrite
+        save_jpeg = scan.capture.save_jpeg
+        saving = threading.Event()
+        resume = threading.Event()
         attempted = []
+
+        def delayed_save(image, path, quality=95):
+            if not saving.is_set():
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            try:
+                yield frame(30)
+                assert saving.wait(5)
+                yield frame(80)
+                with scanner.changed:
+                    assert scanner.changed.wait_for(lambda: 2 in scanner.pending, timeout=5)
+            finally:
+                resume.set()
 
         def publish_with_collision(temporary, destination):
             attempted.append(destination.name)
@@ -1037,14 +1166,17 @@ def test_shot_does_not_overwrite():
                     image.write(existing_image)
             publish(temporary, destination)
 
-        with patch.object(scan.capture, "publish_no_overwrite", publish_with_collision):
-            scanner.run(nullcontext(map(frame, [30, 80])), detector, downscale, FakeConfig())
+        with (
+            patch.object(scan.capture, "publish_no_overwrite", publish_with_collision),
+            patch.object(scan.capture, "save_jpeg", delayed_save),
+        ):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
         assert scanner.error is None and collision.read_bytes() == existing_image
         assert attempted == ["0001.jpg", "0002.jpg", "0003.jpg"]
         result = scanner.summary()
         assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
         assert scanner.last_shot_name == "0003"
-        assert sorted(detector.rebindings) == [("0001", "0002"), ("0002", "0003")]
+        assert detector.rebindings == [("0002", "0003"), ("0001", "0002")]
         assert any("0001.jpg" in note and "0002.jpg" in note for note in result["warnings"])
         for filename, level in [("0002.jpg", 30), ("0003.jpg", 80)]:
             assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
@@ -1209,17 +1341,21 @@ if __name__ == "__main__":
     test_replace_with_better_candidate()
     test_replace_previous_shot()
     test_previous_shot_keeps_retry_interval_without_replacement()
+    test_loaded_blurry_shot_uses_short_retry_interval()
     test_replace_keeps_original_during_failed_retries()
     test_retake_discards_candidates()
     test_visits_and_ledger_candidates()
+    test_ledger_update_reads_newer_visit()
     test_visit_only_when_match_differs_from_last_shot()
     test_return_to_last_shot_clears_visit_after_delayed_registration()
+    test_return_to_last_shot_retries_failed_clear_after_five_seconds()
     test_new_capture_clears_visit_even_when_reusing_number()
     test_new_capture_clears_visit_from_previous_session()
     test_visit_retries_once_when_missing_shot_is_registered()
     test_visit_can_be_retried_during_pagenum_shutdown()
     test_failed_and_evicted_features_can_be_requested_again()
     test_retake_saved()
+    test_retake_discards_visits_to_removed_shot()
     test_retake_during_save()
     test_recording_retake()
     test_recording_overflow()

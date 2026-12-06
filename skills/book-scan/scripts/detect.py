@@ -578,7 +578,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
         shot = decision.candidate
         if decision.capture:
             captures.append({"i": index, "t": t})
-            shot = f"{len(captures):04d}"
+            shot = f"{len(active_shots) + 1:04d}"
             detector.bind_last(shot)
             active_shots.append(shot)
         elif shot is not None:

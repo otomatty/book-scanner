@@ -100,6 +100,7 @@ class Scanner:
         self.sound = sound
         self.mode = mode
         self.changed = threading.Condition()
+        self.ledger_lock = threading.Lock()
         # 保存時の submit と撮り直しを、同じ番号の再利用も含めて直列化する。
         self.shot_lock = threading.Lock()
         self.pagenum_enabled = pagenum
@@ -142,6 +143,8 @@ class Scanner:
         self.visits = []
         self.last_visit = None
         self.visit_pending = None
+        self.clear_pending = False
+        self.last_clear_request = -math.inf
         self.last_shot_name = None
         self.retaken = []
         self.notes = []
@@ -156,10 +159,7 @@ class Scanner:
         self.record_queue = deque()
         self.input_done = False
         self.saves_done = False
-        try:
-            self._update_ledger(page_ledger.load(book_dir))
-        except (OSError, ValueError):
-            pass
+        self._update_ledger(None)
 
     def stop(self, reason: str) -> None:
         with self.changed:
@@ -182,26 +182,32 @@ class Scanner:
         end = self.ended if self.ended is not None else time.monotonic()
         return max(0.0, end - self.started)
 
-    def _update_ledger(self, ledger: dict) -> None:
-        derived = ledger["derived"]
-        config = self.config
-        names = [] if config is None else page_ledger.match_candidates(
-            ledger, span=config.ledger_span_pages, limit=config.ledger_candidates,
-        )
-        with self.changed:
-            self.ledger = ledger
-            self.ledger_view = {key: derived[key] for key in self.ledger_view}
-            self.ledger_candidates = names
-            if self.detector is not None:
-                self.detector.set_candidates(names)
-            if names and not self.input_done:
-                current = {Path(shot["file"]).stem for shot in self.shots}
-                for name in names:
-                    if name not in current and name not in self.feature_requested:
-                        self.feature_requested.add(name)
-                        self.feature_queue.append(name)
-            self._retry_visit(ledger)
-            self.changed.notify_all()
+    def _update_ledger(self, ledger: dict | None) -> None:
+        with self.ledger_lock:
+            try:
+                ledger = page_ledger.load(self.book_dir)
+            except (OSError, ValueError):
+                if ledger is None:
+                    return
+            derived = ledger["derived"]
+            config = self.config
+            names = [] if config is None else page_ledger.match_candidates(
+                ledger, span=config.ledger_span_pages, limit=config.ledger_candidates,
+            )
+            with self.changed:
+                self.ledger = ledger
+                self.ledger_view = {key: derived[key] for key in self.ledger_view}
+                self.ledger_candidates = names
+                if self.detector is not None:
+                    self.detector.set_candidates(names)
+                if names and not self.input_done:
+                    current = {Path(shot["file"]).stem for shot in self.shots}
+                    for name in names:
+                        if name not in current and name not in self.feature_requested:
+                            self.feature_requested.add(name)
+                            self.feature_queue.append(name)
+                self._retry_visit(ledger)
+                self.changed.notify_all()
 
     def _retry_visit(self, ledger: dict) -> None:
         visit = self.visit_pending
@@ -225,11 +231,17 @@ class Scanner:
                 with self.changed:
                     self.feature_requested.discard(name)
                 continue
-            features = detect.describe_page(detect.downscale(image), self.config)
+            small = detect.downscale(image)
+            features = detect.describe_page(small, self.config)
+            metrics, _, _ = detect.frame_features(small, self.config)
+            quality = detect.shot_quality(detect.blur_score(image), metrics, self.config)
             with self.changed:
                 discarded = self.detector.add_known(name, features)
                 if discarded is not None:
                     self.feature_requested.discard(discarded)
+                if name not in self.quality:
+                    self.quality[name] = quality
+                    self.detector.set_needs_better(name, not quality["good"])
 
     def _ledger_status(self) -> dict:
         worker = self.pagenum_worker
@@ -345,10 +357,15 @@ class Scanner:
             name = Path(filename).stem
             remaining = [
                 item for item in self.save_queue
-                if not isinstance(item, PendingShot) or item.replace != name
+                if not (isinstance(item, PendingShot) and item.replace == name)
+                and not (isinstance(item, PendingVisit) and item.name == name)
             ]
             self.save_queue.clear()
             self.save_queue.extend(remaining)
+            if self.last_visit is not None and self.last_visit.name == name:
+                self.last_visit = None
+            if self.visit_pending is not None and self.visit_pending.name == name:
+                self.visit_pending = None
             self.quality.pop(name, None)
             self.detector.undo_last()
             if self.pending:
@@ -479,10 +496,12 @@ class Scanner:
                 self.visit_pending = None
             if decision.state == "same_page" and decision.match is not None:
                 if decision.match == self.last_shot_name:
-                    if self.last_visit is not None:
+                    if self.last_visit is not None or (self.clear_pending and t >= self.last_clear_request + 5):
                         self.save_queue.append(ClearVisit())
                         self.last_visit = None
                         self.visit_pending = None
+                        self.clear_pending = False
+                        self.last_clear_request = t
                 elif self.last_visit is None or self.last_visit.name != decision.match:
                     self.last_visit = PendingVisit(decision.match, self.last_shot_name)
                     self.visit_pending = None
@@ -595,8 +614,9 @@ class Scanner:
                         self.quality[name] = quality
                         self.detector.set_needs_better(name, not quality["good"])
                         self._record_quality(shot, name, blur, quality, replaced=False)
-                        bookmark = self.ledger_view["bookmark"]
-                        clear_visit = self.visits or (bookmark is not None and bookmark["visited"])
+                        clear_visit = self.ledger is not None and "visit" in self.ledger
+                        if clear_visit:
+                            self.last_clear_request = self._elapsed()
                         self.changed.notify_all()
                     if clear_visit:
                         self._clear_visit()
@@ -635,35 +655,47 @@ class Scanner:
                 item.info["file"] = f"{item.replace}.jpg"
 
     def _save_visit(self, visit: PendingVisit) -> None:
-        with self.changed:
-            previous_ledger = self.ledger
-        try:
-            data = page_ledger.record_visit(self.book_dir, visit.name, session=self.session, latest=visit.latest)
-        except ValueError:
+        with self.shot_lock:
+            if not (self.raw_dir / f"{visit.name}.jpg").is_file():
+                return
             with self.changed:
-                if self.last_visit is visit:
-                    self.visit_pending = visit
-                    if self.ledger is not None and self.ledger is not previous_ledger:
-                        self._retry_visit(self.ledger)
+                previous_ledger = self.ledger
+            try:
+                data = page_ledger.record_visit(self.book_dir, visit.name, session=self.session, latest=visit.latest)
+            except ValueError:
+                with self.changed:
+                    if self.last_visit is visit:
+                        self.visit_pending = visit
+                        if self.ledger is not None and self.ledger is not previous_ledger:
+                            self._retry_visit(self.ledger)
+                    self.changed.notify_all()
+                return
+            except OSError:
+                with self.changed:
+                    if self.last_visit is visit:
+                        self.last_visit = None
+                return
+            self._update_ledger(data)
+            with self.changed:
+                self.clear_pending = False
+                if not self.visits or self.visits[-1] != visit.name:
+                    self.visits.append(visit.name)
                 self.changed.notify_all()
-            return
-        except OSError:
-            with self.changed:
-                if self.last_visit is visit:
-                    self.last_visit = None
-            return
-        self._update_ledger(data)
-        with self.changed:
-            if not self.visits or self.visits[-1] != visit.name:
-                self.visits.append(visit.name)
-            self.changed.notify_all()
 
     def _clear_visit(self) -> None:
         try:
             data = page_ledger.clear_visit(self.book_dir)
-        except (ValueError, OSError):
+        except OSError:
+            with self.changed:
+                self.clear_pending = True
+                self.changed.notify_all()
             return
-        self._update_ledger(data)
+        except ValueError:
+            pass
+        else:
+            self._update_ledger(data)
+        with self.changed:
+            self.clear_pending = False
 
     @staticmethod
     def _thumbnail(small: np.ndarray) -> bytes:

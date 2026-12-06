@@ -38,7 +38,7 @@
 | `attention_counts` | 人の操作が要る状態が始まった回数。状態の種類ごとに数える。要約と `/api/status` に出る |
 | `improved` | 置き換えの配列。`file`（ファイル名）、`from`、`to`（前後の点数）、`blur_from`、`blur_to`（前後のぼけ）、`replaced`（残した前の画像の本のフォルダからの相対パス。残さなければ `null`）を持つ |
 | `candidates` | 撮った候補の数 |
-| `visits` | 戻って読んだ撮影番号の配列 |
+| `visits` | 戻って読んだ撮影番号の配列。新しく撮らずに読み直しただけの回では `count` が 0 になる |
 | `improvements` | 置き換えの数。`/api/status` に出る |
 | `stopped_by` | 撮影が終わったきっかけ |
 | `ledger` | 台帳の `missing`（小さな抜け）、`duplicates`（重複）、`mismatches`（食い違い）、`messages`（小さな抜け・重複・食い違いの文）、`skipped`（未読）、`skipped_messages`（未読の文）、`read_ranges`（読んだ範囲）、`bookmark`（栞）、`sessions`（撮影の回ごとの撮影番号とページの範囲）、`pending`（読み取り待ちと読み取り中の撮影の合計）、`unavailable`（撮影時の読み取りを使えない理由。使えれば `null`）、`unread`（撮影中にページ番号を読み終えなかった撮影の数） |

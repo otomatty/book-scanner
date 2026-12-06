@@ -617,6 +617,7 @@ def test_replay_retake() -> None:
         assert summary["frames"] == 8
         assert summary["retakes"] == 1
         assert summary["captures"] == [{"i": 3, "t": 0.25}, {"i": 7, "t": 0.75}]
+        assert [(row["i"], row["shot"]) for row in summary["quality"]] == [(3, "0001"), (7, "0001")]
         assert summary["recorded_captures"] == [3, 7]
         assert summary["only_replay"] == summary["only_recorded"] == []
 
