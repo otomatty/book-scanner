@@ -351,9 +351,10 @@ function reviewPaper(source, page, size) {
 function reviewSummary() {
   const outcomes = Object.values(review.outcomes);
   const count = key => outcomes.filter(value => value === key).length;
-  const text = review.queue.length
+  const base = review.queue.length
     ? `確認 ${outcomes.length} ページ: OK ${count("ok")}、あとで ${count("later")}、撮り直し ${count("retake")}`
     : "確認が必要なページはありません";
+  const text = review.resolved ? `${base}、解消 ${review.resolved}` : base;
   return frame(`<section class="review review-summary">
     ${heading("確認", escape(data.title))}
     <p class="review-result" role="status">${escape(text)}</p>
@@ -446,7 +447,7 @@ window.addEventListener("resize", () => layoutReview());
 function initReview(result, wanted) {
   const queue = result.pages.map(page => ({ ...page }));
   const found = queue.findIndex(page => page.page === wanted);
-  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, finished: false, note: "" };
+  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, resolved: 0, finished: false, note: "" };
 }
 
 function updateReview(result) {
@@ -456,13 +457,38 @@ function updateReview(result) {
     return;
   }
   const shown = review.queue[review.index];
-  const before = JSON.stringify([shown, review.queue.length]);
+  const before = JSON.stringify([shown, review.queue.length, review.resolved]);
   for (const fresh of result.pages) {
     const known = review.queue.findIndex(page => page.page === fresh.page);
     if (known >= 0) review.queue[known] = { ...fresh, decision: review.outcomes[fresh.page] ?? fresh.decision };
     else if (!review.finished) review.queue.push({ ...fresh });
   }
-  if (JSON.stringify([review.queue[review.index], review.queue.length]) !== before) renderReview();
+  // 裏の処理で問題が解消したページ（返ってこず、この画面で判定もしていない）は列から外す。
+  const returned = new Set(result.pages.map(page => page.page));
+  const gone = review.queue.filter(page => !returned.has(page.page) && !(page.page in review.outcomes));
+  if (gone.length) {
+    const dropped = new Set(gone.map(page => page.page));
+    const current = review.queue[review.index];
+    const after = review.queue.slice(review.index + 1).filter(page => !dropped.has(page.page));
+    review.queue = review.queue.filter(page => !dropped.has(page.page));
+    review.resolved += gone.length;
+    if (!current || !dropped.has(current.page)) {
+      review.index = Math.max(0, review.queue.findIndex(page => page.page === current?.page));
+    } else {
+      // 表示中のページが外れたら、次の未判定のページへ移る。なければまとめを出す。
+      const undecided = page => !(page.page in review.outcomes);
+      const next = after.find(undecided) ?? review.queue.find(undecided);
+      if (next) {
+        review.index = review.queue.indexOf(next);
+        review.active = 0;
+        review.note = "";
+      } else {
+        review.finished = true;
+        review.index = Math.min(review.index, Math.max(0, review.queue.length - 1));
+      }
+    }
+  }
+  if (JSON.stringify([review.queue[review.index], review.queue.length, review.resolved]) !== before) renderReview();
 }
 
 function reviewMove(delta) {
