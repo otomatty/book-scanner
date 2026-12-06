@@ -173,8 +173,10 @@ def _read_capture(
     return sides, {side: _failed(reason) for side in sides} if reader is not None else {}, None
 
 
-def _record_capture(book_dir: Path, shot: str, sides: list[str], readings: dict[str, dict]) -> dict:
-    data = ledger.ensure_shot(book_dir, shot, sides)
+def _record_capture(
+    book_dir: Path, shot: str, sides: list[str], readings: dict[str, dict], *, session: str | None = None,
+) -> dict:
+    data = ledger.ensure_shot(book_dir, shot, sides, session=session)
     if readings:
         data = ledger.record_readings(book_dir, [
             (shot, side, "capture", reading) for side, reading in readings.items()
@@ -195,10 +197,12 @@ class PagenumWorker:
     def __init__(
         self, book_dir: Path, reader: Reader | None = None, *,
         on_update: Callable[[dict], None] | None = None,
+        session: str | None = None,
     ):
         self.book_dir = book_dir
         self.reader = LlmReader() if reader is None else reader
         self.on_update = on_update
+        self.session = session
         self.unavailable: str | None = None
         self._changed = threading.Condition()
         # 撮り直しと読み取り結果の保存を直列化する。画像処理や通信中は保持しない。
@@ -265,7 +269,7 @@ class PagenumWorker:
                             self.unavailable = cli.safe_message(unavailable)
                         if self._discard_active:
                             continue
-                    data = _record_capture(self.book_dir, shot, sides, readings)
+                    data = _record_capture(self.book_dir, shot, sides, readings, session=self.session)
                 failed = any(reading["status"] == "failed" for reading in readings.values())
                 if self.on_update is not None:
                     self.on_update(data)

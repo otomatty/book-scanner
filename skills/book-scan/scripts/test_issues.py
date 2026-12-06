@@ -497,7 +497,7 @@ def test_partial_number_gaps() -> None:
 def test_partial_number_findings_and_legacy_gap() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "partial-numbers"
-        for index, number in enumerate((20, 24, 24, 10), start=1):
+        for index, number in enumerate((20, 23, 23, 10), start=1):
             make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
         summary, report = collect(book, "--pages", "1")
         assert report["pages_checked"] == ["0001"]
@@ -509,23 +509,40 @@ def test_partial_number_findings_and_legacy_gap() -> None:
         assert rows["0001"]["items"][0]["message"] == gap
         for page, other in (("0002", "0003"), ("0003", "0002")):
             assert rows[page]["items"][-1] == {
-                "kind": "page_number_duplicate", "box": None, "number": 24, "label": "p.24",
+            "kind": "page_number_duplicate", "box": None, "number": 23, "label": "p.23",
                 "other_pages": [other], "message": duplicate,
             }
         assert rows["0004"]["items"] == [{
-            "kind": "page_number_mismatch", "box": None, "number": 10, "expected": 25, "message": mismatch,
+            "kind": "page_number_mismatch", "box": None, "number": 10, "expected": 24, "message": mismatch,
         }]
         rows["0002"]["items"][0] = {
-            "kind": "page_number_gap", "box": None, "other_page": "0001", "page_number": 24,
+            "kind": "page_number_gap", "box": None, "other_page": "0001", "page_number": 23,
         }
         write_json(book / "review" / "issues.json", report)
         for index, number in enumerate((21, 22, 23), start=2):
             make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
         summary, report = collect(book, "--pages", "1")
         assert summary["warnings"] == []
-        assert all(not value for value in summary["ledger"].values())
+        assert all(not summary["ledger"][key] for key in (
+            "missing", "skipped", "duplicates", "mismatches", "messages", "skipped_messages",
+        ))
         assert report["pages_checked"] == ["0001"]
         assert report["pages"] == []
+
+
+def test_skipped_pages_do_not_require_review() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "skipped-pages"
+        make_page(book, "0001", [], [block("page_number", text="29")])
+        make_page(book, "0002", [], [block("page_number", text="58")])
+        summary, report = collect(book)
+        assert summary["warnings"] == summary["review_pages"] == report["pages"] == []
+        assert summary["counts"]["page_number_gap"] == 0
+        skipped, = summary["ledger"]["skipped"]
+        assert skipped["label"] == "p.30–57"
+        assert summary["ledger"]["skipped_messages"] == [skipped["message"]]
+        assert [span["label"] for span in summary["ledger"]["read_ranges"]] == ["p.29", "p.58"]
+        assert summary["ledger"]["bookmark"]["label"] == "58"
 
 
 def test_review_follows_book_order() -> None:
@@ -546,7 +563,10 @@ def test_ledger_failure_keeps_review_available() -> None:
         with patch.object(issues.ledger, "refresh_from_results", side_effect=ValueError("更新失敗")):
             summary, report = collect(book)
         assert summary["warnings"] == ["ページの台帳を更新できませんでした（更新失敗）"]
-        assert summary["ledger"] == {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}
+        assert summary["ledger"] == {
+            "missing": [], "duplicates": [], "mismatches": [], "messages": [],
+            "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None,
+        }
         assert report["pages"][0]["reasons"] == {"fallback": 1}
 
 
@@ -569,7 +589,7 @@ def test_removed_page() -> None:
 def test_partial_update_and_recovery() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "partial"
-        make_page(book, "0001L", [], [block("page_number", text="20")], stale=True)
+        make_page(book, "0001L", [], [block("page_number", text="21")], stale=True)
         make_page(book, "0001R", [], [])
         make_page(book, "0002", [], [block("page_number", text="25")])
         make_page(book, "0003", [line("ocr", "本文", [0, 0, 2, 2])], mode="fallback")
@@ -637,6 +657,7 @@ if __name__ == "__main__":
     test_invalid_block_box()
     test_partial_number_gaps()
     test_partial_number_findings_and_legacy_gap()
+    test_skipped_pages_do_not_require_review()
     test_review_follows_book_order()
     test_ledger_failure_keeps_review_available()
     test_removed_page()

@@ -87,6 +87,33 @@ def test_missing_pages_and_double_turn() -> None:
     assert single[0]["cause"] is None
 
 
+def test_skipped_pages_and_read_ranges() -> None:
+    result = ledger.derive(_fixture({"0012": {"L": "28", "R": "29"}, "0013": {"L": "58", "R": "59"}}))
+    message = "p.30–57 はまだ撮っていません（撮影 0012 と 0013 のあいだ）"
+    assert result["missing"] == result["messages"] == []
+    assert result["skipped_messages"] == [message]
+    assert result["skipped"] == [{
+        "kind": "skipped", "first": 30, "last": 57, "count": 28, "numbering": "arabic", "label": "p.30–57",
+        "after_page": "0012R", "before_page": "0013L", "after_shot": "0012", "before_shot": "0013",
+        "cause": None, "message": message,
+    }]
+    result = ledger.derive(_fixture({"0001": {"": "1"}, "0002": {"": "5"}}))
+    assert result["skipped"][0]["count"] == 3 and not result["missing"]
+
+    numbers = [*range(1, 11), *range(50, 61), 11, 12]
+    result = ledger.derive(_fixture({
+        f"{shot:04d}": {"": str(number)} for shot, number in enumerate(numbers, start=1)
+    }))
+    assert result["order"] == [f"{shot:04d}" for shot in [*range(1, 11), 22, 23, *range(11, 22)]]
+    assert [page["number"] for page in result["pages"]] == sorted(numbers)
+    assert result["read_ranges"] == [
+        {"numbering": "arabic", "first": 1, "last": 12, "label": "p.1–12"},
+        {"numbering": "arabic", "first": 50, "last": 60, "label": "p.50–60"},
+    ]
+    assert [gap["label"] for gap in result["skipped"]] == ["p.13–49"]
+    assert result["messages"] == []
+
+
 def test_duplicates_are_grouped_in_book_order() -> None:
     data = _fixture({
         "0012": {"L": "24", "R": "25"}, "0013": {"L": "24", "R": "25"},
@@ -116,6 +143,7 @@ def test_unnumbered_pages_are_inferred() -> None:
     for page in result["pages"][1:3]:
         assert page["inferred"] and page["source"] == "inferred" and page["confidence"] == 0.5
     assert not result["messages"]
+    assert result["read_ranges"] == [{"numbering": "arabic", "first": 22, "last": 25, "label": "p.22–25"}]
 
     result = ledger.derive(_fixture({"0012": {"L": "23", "R": none}, "0013": {"L": none, "R": "24"}}))
     assert not result["messages"]
@@ -227,6 +255,57 @@ def test_retake_and_save() -> None:
         ledger.ensure_shot(book, "0051", [""])
         assert ledger.set_after(book, "0051", "0012")["shots"]["0051"]["after"] == "0012"
         assert ledger.remove_shot(book, "0012")["shots"]["0051"]["after"] is None
+
+
+def test_sessions_and_bookmark_with_legacy_ledger() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        assert ledger.bookmark(book) is None
+        legacy = _fixture({"0001": {"": "ix"}, "0002": {"": "x"}})
+        (book / ledger.LEDGER_FILE).write_text(json.dumps(legacy), encoding="utf-8")
+        assert ledger.load(book)["derived"]["sessions"] == [
+            {"session": None, "shots": ["0001", "0002"], "pages": 2, "first_label": "ix", "last_label": "x"},
+        ]
+        assert ledger.bookmark(book) == {"shot": "0002", "page": "0002", "number": 10, "label": "x", "next_label": "xi"}
+
+        later = "2026-12-07T10:00:00+09:00"
+        for shot, session in (("0003", _AT), ("0004", _AT), ("0005", later)):
+            ledger.ensure_shot(book, shot, ["L", "R"], session=session)
+        ledger.ensure_shot(book, "0004", ["L", "R"], session=later)
+        data = ledger.record_readings(book, [
+            (shot, side, "capture", _reading(number))
+            for shot, numbers in (("0003", ("1", "2")), ("0004", ("50", "51")), ("0005", ("3", "4")))
+            for side, number in zip(("L", "R"), numbers)
+        ])
+        assert data["derived"]["sessions"] == [
+            {"session": None, "shots": ["0001", "0002"], "pages": 2, "first_label": "ix", "last_label": "x"},
+            {"session": _AT, "shots": ["0003", "0004"], "pages": 4, "first_label": "1", "last_label": "51"},
+            {"session": later, "shots": ["0005"], "pages": 2, "first_label": "3", "last_label": "4"},
+        ]
+        assert data["derived"]["order"][-1] == "0004R"
+        assert ledger.bookmark(book) == data["derived"]["bookmark"] == {
+            "shot": "0005", "page": "0005R", "number": 4, "label": "4", "next_label": "5",
+        }
+
+
+def test_find_page() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        data = _fixture({"0012": {"L": "24", "R": None}, "0013": {"": "26"}, "0014": {"L": "xxiv", "R": "xxv"}})
+        (book / ledger.LEDGER_FILE).write_text(json.dumps(data), encoding="utf-8")
+        (book / "pages").mkdir()
+        (book / "pages" / "0012L.png").touch()
+        assert ledger.find_page(book, 24) == [{
+            "page": "0012L", "shot": "0012", "side": "L", "label": "24", "inferred": False,
+            "raw": "raw/0012.jpg", "page_image": "pages/0012L.png",
+        }]
+        assert ledger.find_page(book, 24, "roman")[0]["page"] == "0014L"
+        assert ledger.find_page(book, 25) == []
+        assert ledger.find_page(book, 25, inferred=True) == [{
+            "page": "0012R", "shot": "0012", "side": "R", "label": "25", "inferred": True,
+            "raw": "raw/0012.jpg", "page_image": None,
+        }]
+        assert ledger.find_page(book, 99, inferred=True) == []
 
 
 def test_thread_writes_keep_every_reading() -> None:
@@ -377,6 +456,21 @@ def test_cli() -> None:
         assert summary["missing"] == data["derived"]["missing"]
         make_page(book, "0014", [], [block("page_number", text="27")])
         assert "0014" in call("check")["order"]
+        ledger.ensure_shot(book, "0052", ["L", "R"])
+        data = ledger.record_readings(book, [
+            ("0051", "", "capture", _reading("35")), ("0052", "L", "capture", _reading("x")),
+        ])["derived"]
+        summary = call("check")
+        assert summary["warnings"] == data["messages"]
+        assert data["skipped_messages"] and summary["skipped"] == data["skipped"]
+        for key in ("read_ranges", "bookmark", "sessions"):
+            assert summary[key] == data[key]
+        assert call("check", "--finish")["warnings"] == data["messages"] + data["skipped_messages"]
+        assert call("find", "--number", "26")["matches"] == ledger.find_page(book, 26)
+        assert call("find", "--number", "11", "--roman")["matches"] == []
+        inferred, = call("find", "--number", "11", "--roman", "--inferred")["matches"]
+        assert inferred["page"] == "0052R" and inferred["inferred"]
+        call("find", code=2)
         call("place", "--shot", "0051", code=2)
         call("place", "--shot", "0051", "--after", "0012", "--clear", code=2)
         call("check", "--clear", code=2)
@@ -386,6 +480,7 @@ if __name__ == "__main__":
     test_parse_and_make_reading()
     test_readings_are_combined_by_number_and_series()
     test_missing_pages_and_double_turn()
+    test_skipped_pages_and_read_ranges()
     test_duplicates_are_grouped_in_book_order()
     test_unnumbered_pages_are_inferred()
     test_added_shots_are_moved_with_unnumbered_shots()
@@ -394,6 +489,8 @@ if __name__ == "__main__":
     test_roman_front_matter()
     test_failed_reading_is_not_evidence_of_an_unnumbered_page()
     test_retake_and_save()
+    test_sessions_and_bookmark_with_legacy_ledger()
+    test_find_page()
     test_thread_writes_keep_every_reading()
     test_stale_lock_and_saved_derived()
     test_book_order()

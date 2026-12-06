@@ -29,6 +29,7 @@ from pathlib import Path
 import cli
 
 LEDGER_FILE = "ledger.json"
+MISSING_MAX_PAGES = 2
 _REBUILT_NOTICE = "ledger.json が壊れていたため作り直しました（撮影時の読み取りは失われました）"
 SOURCES = ("capture", "ocr", "haiku")
 _SOURCE_PRIORITY = {"ocr": 0, "capture": 1, "haiku": 2}
@@ -138,6 +139,7 @@ def _valid_record(record: object) -> bool:
         not isinstance(record, dict) or not isinstance(record.get("added_at"), str)
         or not isinstance(record.get("sides"), dict) or not isinstance(record.get("retakes"), list)
         or (record.get("after") is not None and not _valid_shot(record["after"]))
+        or (record.get("session") is not None and not isinstance(record["session"], str))
     ):
         return False
     return all(
@@ -370,20 +372,28 @@ def _infer(pages: list[dict]) -> None:
             )
 
 
-def _gap(pages: list[dict], before: dict, first: int, last: int, next_shot: dict[str, str]) -> dict:
-    after = pages[before["position"] - 1]
-    numbering = before["numbering"]
+def _range_label(first: int, last: int, numbering: str) -> str:
     label = "p." + _label(first, numbering)
     if first != last:
         label += "–" + _label(last, numbering)
+    return label
+
+
+def _gap(pages: list[dict], before: dict, first: int, last: int, next_shot: dict[str, str]) -> dict:
+    after = pages[before["position"] - 1]
+    numbering = before["numbering"]
+    label = _range_label(first, last, numbering)
+    count = last - first + 1
+    skipped = count > MISSING_MAX_PAGES
     after_shot, before_shot = after["shot"], before["shot"]
-    message = f"{label} が抜けています（撮影 {after_shot} と {before_shot} のあいだ）"
+    description = "はまだ撮っていません" if skipped else "が抜けています"
+    message = f"{label} {description}（撮影 {after_shot} と {before_shot} のあいだ）"
     cause = None
-    if next_shot.get(after_shot) == before_shot:
+    if not skipped and next_shot.get(after_shot) == before_shot:
         cause = "double_turn"
         message += "。2 枚同時にめくった可能性があります"
     return {
-        "kind": "missing", "first": first, "last": last, "count": last - first + 1,
+        "kind": "skipped" if skipped else "missing", "first": first, "last": last, "count": count,
         "numbering": numbering, "label": label, "after_page": after["page"], "before_page": before["page"],
         "after_shot": after_shot, "before_shot": before_shot, "cause": cause, "message": message,
     }
@@ -431,12 +441,64 @@ def _find_issues(pages: list[dict], unnumbered: set[str], next_shot: dict[str, s
                 findings.append((j, _mismatch(right, expected)))
             elif 0 < increase < distance and any(page["page"] not in unnumbered for page in pages[i + 1:j]):
                 findings.append((j, _mismatch(right, expected)))
-    issues: dict[str, list] = {"missing": [], "duplicates": [], "mismatches": [], "messages": []}
-    keys = {"missing": "missing", "duplicate": "duplicates", "mismatch": "mismatches"}
-    for _, finding in sorted(findings, key=lambda row: (row[0], row[1]["kind"] != "missing")):
-        issues[keys[finding["kind"]]].append(finding)
-        issues["messages"].append(finding["message"])
+    keys = {"missing": "missing", "skipped": "skipped", "duplicate": "duplicates", "mismatch": "mismatches"}
+    issues: dict[str, list] = {key: [] for key in (*keys.values(), "messages", "skipped_messages")}
+    for _, finding in sorted(findings, key=lambda row: (row[0], row[1]["kind"] not in ("missing", "skipped"))):
+        kind = finding["kind"]
+        issues[keys[kind]].append(finding)
+        issues["skipped_messages" if kind == "skipped" else "messages"].append(finding["message"])
     return issues
+
+
+def _read_ranges(pages: list[dict]) -> list[dict]:
+    ranges = []
+    for numbering in _SERIES:
+        numbers = sorted({page["number"] for page in pages if page["numbering"] == numbering})
+        for number in numbers:
+            if ranges and ranges[-1]["numbering"] == numbering and ranges[-1]["last"] + 1 == number:
+                ranges[-1]["last"] = number
+            else:
+                ranges.append({"numbering": numbering, "first": number, "last": number})
+    for span in ranges:
+        span["label"] = _range_label(span["first"], span["last"], span["numbering"])
+    return ranges
+
+
+def _session_time(group: dict) -> float:
+    session = group["session"]
+    if session is not None:
+        try:
+            return datetime.fromisoformat(session).timestamp()
+        except (ValueError, OSError, OverflowError):
+            pass
+    return -math.inf
+
+
+def _sessions(shots: dict, captures: list[str], pages: list[dict]) -> list[dict]:
+    groups = {}
+    for shot in captures:
+        session = shots[shot].get("session")
+        group = groups.setdefault(session, {
+            "session": session, "shots": [], "pages": 0, "first_label": None, "last_label": None,
+        })
+        group["shots"].append(shot)
+    for page in pages:
+        group = groups[shots[page["shot"]].get("session")]
+        group["pages"] += 1
+        if page["label"] is not None:
+            if group["first_label"] is None:
+                group["first_label"] = page["label"]
+            group["last_label"] = page["label"]
+    return sorted(groups.values(), key=_session_time)
+
+
+def _bookmark(shot: str, pages: list[dict]) -> dict:
+    page = pages[-1] if pages else {}
+    number = page.get("number")
+    return {
+        "shot": shot, "page": page.get("page"), "number": number, "label": page.get("label"),
+        "next_label": _label(number + 1, page["numbering"]) if number is not None else None,
+    }
 
 
 def derive(ledger: dict) -> dict:
@@ -449,6 +511,8 @@ def derive(ledger: dict) -> dict:
     return {
         "direction": direction, "parity": parity, "order": [page["page"] for page in pages],
         "pages": pages, **_find_issues(pages, unnumbered, dict(zip(captures, captures[1:]))),
+        "read_ranges": _read_ranges(pages), "sessions": _sessions(shots, captures, pages),
+        "bookmark": _bookmark(captures[-1], by_shot[captures[-1]]) if captures else None,
     }
 
 
@@ -553,7 +617,7 @@ def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[
 def _ensure(shots: dict, shot: str, sides: Iterable[str], now: str) -> dict:
     if not _valid_shot(shot):
         raise ValueError("撮影番号は 4 桁の数字で指定してください")
-    entry = shots.setdefault(shot, {"added_at": now, "after": None, "retakes": [], "sides": {}})
+    entry = shots.setdefault(shot, {"added_at": now, "session": None, "after": None, "retakes": [], "sides": {}})
     for side in sides:
         if side not in _SIDES:
             raise ValueError("ページの左右は L、R、または空文字で指定してください")
@@ -654,10 +718,12 @@ def record_readings(book_dir: Path, updates: list[tuple[str, str, str, dict]]) -
     return _change(book_dir, change)
 
 
-def ensure_shot(book_dir: Path, shot: str, sides: list[str]) -> dict:
+def ensure_shot(book_dir: Path, shot: str, sides: list[str], *, session: str | None = None) -> dict:
     """撮影とページを登録する。登録済みの読み取りは引き継ぐ。"""
     def change(shots: dict, now: str) -> None:
-        _ensure(shots, shot, sides, now)
+        entry = _ensure(shots, shot, sides, now)
+        if entry.get("session") is None:
+            entry["session"] = session
 
     return _change(book_dir, change)
 
@@ -721,11 +787,35 @@ def book_order(book_dir: Path, page_ids: Iterable[str]) -> list[str]:
     return buckets[None] + [page for anchor in order for page in buckets[anchor]]
 
 
+def bookmark(book_dir: Path) -> dict | None:
+    """最後の撮影の栞を返す。"""
+    return load(book_dir)["derived"]["bookmark"]
+
+
+def find_page(book_dir: Path, number: int, numbering: str = "arabic", *, inferred: bool = False) -> list[dict]:
+    """指定番号のページと、照合に使える画像のパスを本の順で返す。"""
+    matches = []
+    for page in load(book_dir)["derived"]["pages"]:
+        if page["number"] != number or page["numbering"] != numbering or (page["inferred"] and not inferred):
+            continue
+        image = Path("pages") / f"{page['page']}.png"
+        matches.append({
+            **{key: page[key] for key in ("page", "shot", "side", "label", "inferred")},
+            "raw": f"raw/{page['shot']}.jpg",
+            "page_image": image.as_posix() if (book_dir / image).is_file() else None,
+        })
+    return matches
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = cli.ArgumentParser("ledger", description="ページの台帳を更新し、抜けと重複を調べる")
     parser.add_argument("--book", required=True, help="本の ID")
     parser.add_argument("--books-dir", help="本の親フォルダ（既定は BOOK_SCAN_DIR またはリポジトリ直下の books）")
-    parser.add_argument("command", nargs="?", default="check", choices=("check", "place"), help="確認または配置")
+    parser.add_argument("command", nargs="?", default="check", choices=("check", "place", "find"), help="確認・配置・検索")
+    parser.add_argument("--finish", action="store_true", help="仕上げ時の確認で未読も知らせる")
+    parser.add_argument("--number", type=int, help="検索するページ番号")
+    parser.add_argument("--roman", action="store_true", help="ローマ数字のページ番号を検索する")
+    parser.add_argument("--inferred", action="store_true", help="推定したページ番号も検索する")
     parser.add_argument("--shot", help="移動する撮影番号")
     placement = parser.add_mutually_exclusive_group()
     placement.add_argument("--after", help="直前に置く撮影の番号")
@@ -738,23 +828,42 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.invalid("--shot と --after には異なる撮影番号を指定してください")
     elif args.shot is not None or args.after is not None or args.clear:
         parser.invalid("--shot、--after、--clear は place で指定してください")
+    if args.finish and args.command != "check":
+        parser.invalid("--finish は check で指定してください")
+    if args.command == "find":
+        if args.number is None or args.number < 1:
+            parser.invalid("find には正の整数の --number が必要です")
+    elif args.number is not None or args.roman or args.inferred:
+        parser.invalid("--number、--roman、--inferred は find で指定してください")
     return args
 
 
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     book_dir = cli.resolve_books_dir(args.books_dir) / args.book
+    if args.command == "find":
+        matches = find_page(book_dir, args.number, "roman" if args.roman else "arabic", inferred=args.inferred)
+        return cli.emit_summary("ledger", args.book, started, matches=matches)
     notes = []
     if args.command == "place":
         ledger = set_after(book_dir, args.shot, args.after)
     else:
         ledger, notes = refresh_from_results(book_dir)
     derived = ledger["derived"]
-    return cli.emit_summary(
-        "ledger", args.book, started, order=derived["order"], warnings=notes + derived["messages"],
-        unread=[page["page"] for page in derived["pages"] if page["number"] is None],
-        missing=derived["missing"], duplicates=derived["duplicates"], mismatches=derived["mismatches"],
-    )
+    warnings = notes + derived["messages"]
+    if args.finish:
+        warnings += derived["skipped_messages"]
+    # cli.emit_summary の skipped はページ処理用で、台帳の要約には出力されない。
+    summary = {
+        "step": "ledger", "book": args.book, "ok": True, "failed": [], "warnings": warnings,
+        "elapsed_s": round(time.perf_counter() - started, 3), "order": derived["order"],
+        "unread": [page["page"] for page in derived["pages"] if page["number"] is None],
+        **{key: derived[key] for key in (
+            "missing", "duplicates", "mismatches", "skipped", "read_ranges", "bookmark", "sessions",
+        )},
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

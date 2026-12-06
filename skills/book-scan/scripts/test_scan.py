@@ -115,10 +115,11 @@ def test_pagenum_gap():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
         scanner = scan.Scanner(book, record=False, sound=False,
-                               pagenum_reader=FakePagenumReader((22, 23), (26, 27)))
+                               pagenum_reader=FakePagenumReader((22, 23), (26, 27), (50, 51)))
         prefix = "p.24–25 が抜けています（撮影 0001 と 0002 のあいだ）"
 
         def frames():
+            yield spread()
             yield spread()
             yield spread()
             with scanner.changed:
@@ -126,17 +127,32 @@ def test_pagenum_gap():
             messages = scanner.status()["ledger"]["messages"]
             assert len(messages) == 1 and messages[0].startswith(prefix)
 
-        run_pagenum_scan(scanner, frames(), 2)
+        run_pagenum_scan(scanner, frames(), 3)
         saved = ledger.load(book)
         assert [(shot, side, reading["readings"]["capture"]["value"])
                 for shot, entry in saved["shots"].items() for side, reading in entry["sides"].items()] == [
             ("0001", "L", 22), ("0001", "R", 23), ("0002", "L", 26), ("0002", "R", 27),
+            ("0003", "L", 50), ("0003", "R", 51),
         ]
         summary = scanner.summary()
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", summary["session"])
+        assert all(entry["session"] == summary["session"] for entry in saved["shots"].values())
         assert summary["ledger"] == {**scanner.status()["ledger"], "unread": 0}
         missing, = summary["ledger"]["missing"]
         assert missing["message"].startswith(prefix)
         assert summary["warnings"][-1] == missing["message"]
+        skipped, = summary["ledger"]["skipped"]
+        assert skipped["label"] == "p.28–49"
+        assert summary["ledger"]["skipped_messages"] == [skipped["message"]]
+        assert skipped["message"] not in summary["warnings"]
+        assert summary["ledger"]["bookmark"]["next_label"] == "52"
+        assert summary["ledger"]["sessions"] == [{
+            "session": summary["session"], "shots": ["0001", "0002", "0003"], "pages": 6,
+            "first_label": "22", "last_label": "51",
+        }]
+        reopened = scan.Scanner(book, record=False, sound=False)
+        for key in ("skipped", "skipped_messages", "read_ranges", "bookmark", "sessions"):
+            assert reopened.status()["ledger"][key] == saved["derived"][key]
 
 
 def test_pagenum_does_not_delay_capture():
@@ -538,6 +554,13 @@ def test_shot_does_not_overwrite():
             assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
 
 
+def test_scan_page_hides_ledger():
+    html = scan.PAGE_HTML
+    poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
+    assert 'id="ledger"' not in html and 'id="ledger-unavailable"' not in html
+    assert "#ledger" not in html and "status.ledger" not in poll
+
+
 def test_http():
     with tempfile.TemporaryDirectory() as tmp:
         scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
@@ -589,8 +612,6 @@ def test_http():
                 ) in failure
                 assert "finish()" not in failure
                 assert "setTimeout(poll, delay)" in poll
-                assert '<span id="ledger" role="status" hidden>' in html
-                assert 'ledger.textContent = ledgerText' in poll
                 token_match = re.search(rb'const token = "([A-Za-z0-9_-]+)";', body)
                 assert token_match is not None
                 token = token_match[1].decode("ascii")
@@ -601,6 +622,7 @@ def test_http():
                     "blurry": [], "fps": 0.0, "features": {}, "elapsed_s": 0.0,
                     "ledger": {
                         "messages": [], "missing": [], "duplicates": [], "mismatches": [],
+                        "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None, "sessions": [],
                         "pending": 0, "unavailable": None,
                     },
                 }
@@ -685,6 +707,7 @@ if __name__ == "__main__":
     test_recording_overflow_preserves_captures()
     test_scan_lock()
     test_shot_does_not_overwrite()
+    test_scan_page_hides_ledger()
     test_http()
     test_cli_invalid_book_exits()
     test_terminate_flushes_output()

@@ -158,7 +158,8 @@ def test_worker_records_and_retakes() -> None:
         _write_shots(book, *shots)
         updates = []
         reader = FakeReader()
-        worker = pagenum.PagenumWorker(book, reader, on_update=updates.append)
+        session = "2026-12-06T10:00:00+09:00"
+        worker = pagenum.PagenumWorker(book, reader, on_update=updates.append, session=session)
         for shot in shots:
             worker.submit(shot)
         assert worker.close(5) == 0
@@ -166,11 +167,13 @@ def test_worker_records_and_retakes() -> None:
         assert reader.calls == [_SPREAD_ORDER] * 3
         rows = ledger.load(book)["shots"]
         assert tuple(rows) == shots
+        assert all(row["session"] == session for row in rows.values())
         assert all(page["readings"]["capture"]["status"] == "ok" for row in rows.values() for page in row["sides"].values())
         assert len(updates) == 3 and updates[-1] == ledger.load(book)
         worker.retake("0014")
         updated = ledger.load(book)
         retaken = updated["shots"]["0014"]
+        assert retaken["session"] == session
         assert retaken["retakes"][0]["readings"]["L"]["capture"]["value"] == 24
         assert all(not page["readings"] for page in retaken["sides"].values())
         assert len(updates) == 4 and updates[-1] == updated and "derived" in updated
@@ -251,10 +254,10 @@ def test_worker_survives_failures() -> None:
                 raise RuntimeError(f"読み取り失敗 {book} {os.environ['ANTHROPIC_API_KEY']}")
             return results
 
-        def fail_one_write(book_dir: Path, shot: str, sides: list[str]) -> dict:
+        def fail_one_write(book_dir: Path, shot: str, sides: list[str], *, session: str | None = None) -> dict:
             if shot == "0013":
                 raise OSError("台帳への書き込みに失敗しました")
-            return original_ensure(book_dir, shot, sides)
+            return original_ensure(book_dir, shot, sides, session=session)
 
         with (
             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-secret"}),

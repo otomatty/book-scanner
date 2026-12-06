@@ -382,7 +382,10 @@ def run(args: argparse.Namespace) -> int:
     selected = set(all_pages if numbers is None else rebuild._page_ids(pages_dir, numbers, notes))
     shots = _read_shots(book / "scan_log.jsonl", notes)
     overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
-    ledger_summary = {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}
+    ledger_summary = {key: [] for key in (
+        "missing", "duplicates", "mismatches", "messages", "skipped", "skipped_messages", "read_ranges",
+    )}
+    ledger_summary["bookmark"] = None
     try:
         data, ledger_notes = ledger.refresh_from_results(book)
     except Exception as exc:

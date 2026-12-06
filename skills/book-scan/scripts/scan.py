@@ -35,6 +35,7 @@ import cli  # noqa: E402
 import capture  # noqa: E402
 import cv2  # noqa: E402
 import detect  # noqa: E402
+import ledger as page_ledger  # noqa: E402
 import numpy as np  # noqa: E402
 import pagenum  # noqa: E402
 
@@ -90,7 +91,16 @@ class Scanner:
         self.pagenum_enabled = pagenum
         self.pagenum_reader = pagenum_reader
         self.pagenum_worker = None
-        self.ledger_view = {"missing": [], "duplicates": [], "mismatches": [], "messages": []}
+        self.session = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.ledger_view = {key: [] for key in (
+            "missing", "duplicates", "mismatches", "messages",
+            "skipped", "skipped_messages", "read_ranges", "sessions",
+        )}
+        self.ledger_view["bookmark"] = None
+        try:
+            self._update_ledger(page_ledger.load(book_dir))
+        except (OSError, ValueError):
+            pass
         self.pagenum_unread = 0
         self.stop_event = threading.Event()
         self.done = threading.Event()
@@ -195,6 +205,7 @@ class Scanner:
                 warnings.append(f"{ledger['unread']} 枚のページ番号を撮影中に読み終えませんでした。処理のあとで確かめます")
             return {
                 "book": self.book_dir.name,
+                "session": self.session,
                 "shots": list(self.shots),
                 "blurry": blurry,
                 "count": len(self.shots),
@@ -258,7 +269,7 @@ class Scanner:
             self.next_index = capture.next_index(self.raw_dir)
             if self.pagenum_enabled:
                 worker = pagenum.PagenumWorker(
-                    self.book_dir, reader=self.pagenum_reader, on_update=self._update_ledger,
+                    self.book_dir, reader=self.pagenum_reader, on_update=self._update_ledger, session=self.session,
                 )
                 with self.changed:
                     self.pagenum_worker = worker
@@ -559,9 +570,7 @@ PAGE_HTML = """<!doctype html>
   #state[data-state="captured"] { color: #97f0bb; }
   #state[data-state="same_page"] { color: #96d5ff; }
   #fps { color: #b7c0ca; }
-  #warnings, #ledger, #error, figcaption.blurry { color: #ffcb91; }
-  #ledger { flex-basis: 100%; white-space: pre-line; }
-  #ledger-unavailable { font-size: .8rem; }
+  #warnings, #error, figcaption.blurry { color: #ffcb91; }
   #thumbs { display: flex; gap: .75rem; overflow-x: auto; padding-bottom: .5rem; }
   figure { margin: 0; flex: 0 0 8rem; }
   figure img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain;
@@ -588,8 +597,6 @@ PAGE_HTML = """<!doctype html>
     <span id="count">0 枚</span>
     <span id="fps"></span>
     <span id="warnings" role="status"></span>
-    <span id="ledger" role="status" hidden></span>
-    <small id="ledger-unavailable" hidden>ページ番号は処理のあとで確かめます</small>
   </div>
   <p id="error" role="alert" hidden></p>
   <h2>撮影したページ</h2>
@@ -609,7 +616,6 @@ const el = id => document.getElementById(id);
 const view = el("view"), placeholder = el("placeholder");
 let preview = el("preview"), previewPending = false;
 const state = el("state"), count = el("count"), fps = el("fps"), warnings = el("warnings");
-const ledger = el("ledger"), ledgerUnavailable = el("ledger-unavailable");
 const thumbs = el("thumbs"), stop = el("stop"), retake = el("retake"), audio = el("audio");
 const error = el("error");
 let sound, previousCount = 0, previousShots = "", stopped = false;
@@ -690,11 +696,6 @@ async function poll() {
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
     updateThumbnails(status.shots, status.blurry);
-    const messages = status.ledger.messages;
-    const ledgerText = messages.length ? "⚠ 抜け・重複: " + messages.join("\\n") : "";
-    if (ledger.textContent !== ledgerText) ledger.textContent = ledgerText;
-    ledger.hidden = !ledgerText;
-    ledgerUnavailable.hidden = status.ledger.unavailable === null;
     if (status.phase === "stopping") {
       finish();
       return;
