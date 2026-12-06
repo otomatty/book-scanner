@@ -1084,24 +1084,41 @@ class App:
         if gone:
             processor.discard(gone)
         new = names - reading.fed
-        # 置き換えは同じファイル名のまま画像だけ変わるので、増えた分を入れ直す（前の回の撮影も入る）。
-        improved = list(getattr(scanner, "improved", []))
-        new.update(row["file"] for row in improved[reading.improved_seen:]
-                   if isinstance(row, dict) and isinstance(row.get("file"), str) and (raw / row["file"]).exists())
-        reading.improved_seen = len(improved)
-        # 取り消して同じ番号で撮り直した分は、名前の集合が変わらないため、取り消しの記録から拾う。
-        retaken = list(getattr(scanner, "retaken", []))
-        new.update(name for name in retaken[reading.retaken_seen:] if name in names)
-        reading.retaken_seen = len(retaken)
+        new |= self._requeue_changes(reading)
         reading.fed = names
         if new:
             processor.enqueue([Path(name).stem for name in sorted(new)])
+
+    def _requeue_changes(self, reading):
+        """スキャナーが画像を置き換えた撮影（improved）と、取り消して撮り直した撮影（retaken）のうち、
+        まだ裏の処理へ入れていないものの名前を返す（読書・撮り足し・撮り直しで共通）。
+
+        置き換えは同じファイル名のまま画像だけ変わるので、前の回の撮影も入れ直す。取り消して同じ番号で
+        撮り直した分は、名前の集合が変わらないため、取り消しの記録から拾う。
+        撮り直しは、新しい画像 N が差し替えで S の番号に変わる（N の画像は差し替えの時点で最終のもの）ので、
+        差し替えの手順（_finish_retake）に任せ、ここでは数えるだけで入れない。"""
+        scanner = reading.scanner
+        raw = self.root / reading.id / "raw"
+        improved = list(getattr(scanner, "improved", []))
+        fresh_improved = improved[reading.improved_seen:]
+        reading.improved_seen = len(improved)
+        retaken = list(getattr(scanner, "retaken", []))
+        fresh_retaken = retaken[reading.retaken_seen:]
+        reading.retaken_seen = len(retaken)
+        if getattr(reading, "kind", None) == "retake":
+            return set()
+        names = {row["file"] for row in list(getattr(scanner, "shots", []))}
+        found = {row["file"] for row in fresh_improved
+                 if isinstance(row, dict) and isinstance(row.get("file"), str) and (raw / row["file"]).exists()}
+        found.update(name for name in fresh_retaken if name in names)
+        return found
 
     def watch(self, reading):
         """撮影が増えたときの処理。読書は裏の処理へ、撮り足しは台帳へ、撮り直しは止める。"""
         if reading.kind == "fill":
             self._fill_new(reading)
         elif reading.kind == "retake":
+            self._requeue_changes(reading)
             self._retake_ready(reading)
         else:
             self.feed(reading)
@@ -1126,6 +1143,10 @@ class App:
             with reading.result_lock:
                 result["shots"].append(shot)
             self.processor(reading.id).enqueue([shot])
+        # 撮り足し中に置き換えられた画像も入れ直す（台帳の順には入れ直さない）。
+        again = sorted(self._requeue_changes(reading))
+        if again:
+            self.processor(reading.id).enqueue([Path(name).stem for name in again])
 
     def _place_after(self, reading, shot, previous):
         """撮り足した撮影の置き場所を台帳に書く。失敗したら、止めるときにもう一度試す。"""
@@ -1432,8 +1453,10 @@ class App:
                     detector = ArmedDetector(detector)
                 # 撮り直しの撮影は、差し替えたあとの番号でページ番号を読む。
                 options = {"pagenum": False} if kind == "retake" else {}
+                # 撮り直しは台帳の照合をしない batch にする。reading だと、対象の撮影 S が台帳の候補に入り、
+                # 開き直した S が same_page と判定されて撮れない。batch は候補の撮影・置き換えも栞の記録もしない。
                 scanner = scan.Scanner(path, record=self.record, sound=False,
-                                       mode="batch" if kind == "batch" else "reading", **options)
+                                       mode="batch" if kind in ("batch", "retake") else "reading", **options)
                 scanner.session = (self.current_sessions.get(id)
                                    or (self._last_session(path) if capturing else None) or timestamp())
                 result = {}
@@ -1660,11 +1683,17 @@ class App:
             renamed = None
             if reading.kind == "retake":
                 renamed = self._finish_retake(reading)
+                if renamed:
+                    self.processor(reading.id).finalize()
             elif reading.kind == "fill":
                 self._fill_new(reading)
                 self._retry_unplaced(reading)
                 with reading.result_lock:
                     reading.result["done"] = True
+                    fetched = bool(reading.result["shots"])
+                if fetched:
+                    # 閉じたあとの本でも、撮り足しを PDF と Markdown に反映する（止めるとき 1 回だけ）。
+                    self.processor(reading.id).finalize()
             else:
                 self.feed(reading)
             if reading.kind in CAPTURE_KINDS:

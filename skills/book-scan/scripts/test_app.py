@@ -1306,7 +1306,7 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     assert set(decisions) == {"0002"}
     # 最終状態まで待つ: 裏の処理が 0001 を終え、保留が消え、ページ番号の読み取りが終わる。
     processor = library.processor("one")
-    wait_idle(processor, done=1, failed=0)
+    wait_idle(processor, done=2, failed=0)
     wait_pending(path, gone=True)
     assert any("0001" in call[call.index("--pages") + 1].split(",") for call in fake_process.calls()
                if "--pages" in call)
@@ -1328,7 +1328,7 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     wait_until(lambda: library.active is None)
     archived = sorted((path / "raw" / "_retake").rglob("0001.jpg"))
     assert len(archived) == 2
-    wait_idle(processor, done=2, failed=0)
+    wait_idle(processor, done=4, failed=0)
     wait_pending(path, gone=True)
 
 
@@ -1401,6 +1401,124 @@ def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch
     assert jpeg_level(path / "raw" / "0001.jpg") == 50 and (path / "raw" / "0004.jpg").is_file()
     lines = [json.loads(line) for line in (path / "scan_log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["file"] for row in lines[-1]["shots"]] == ["0003.jpg", "0004.jpg"]
+
+
+class LedgerAwareDetector(FakeDetector):
+    """台帳の候補（set_candidates）に入っているページを見ると same_page にする検知器（reading の経路に近い形）。"""
+
+    def __init__(self, page):
+        super().__init__(itertools.repeat(None))
+        self.page = page
+        self.candidates = []
+        self.frame = 0
+        self.captured = False
+
+    def set_candidates(self, names):
+        super().set_candidates(names)
+        self.candidates = list(names)
+
+    def update(self, t, small):
+        self.frame += 1
+        if self.frame <= 2:
+            return FakeDecision("moving")
+        if self.page in self.candidates:
+            return FakeDecision("same_page", match=self.page)
+        if self.captured:
+            return FakeDecision("captured")
+        self.captured = True
+        return FakeDecision("stable", capture=True)
+
+
+def test_retake_target_in_ledger_candidates_still_captures(capture_app, fake_process, monkeypatch):
+    # 撮り直しの対象 S が台帳の照合の候補に入っていても、S と一致したページを撮って確認画面に戻れる。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    seen = []
+
+    def make(config):
+        detector = app.ArmedDetector(LedgerAwareDetector("0001"))
+        seen.append(detector)
+        return detector
+
+    monkeypatch.setattr(detect, "Detector", make)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    assert library.active.scanner.mode == "batch"
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    result = library.last_capture
+    assert result["done"] and result["pages"] == ["0001"] and "error" not in result
+    assert seen[0].inner.candidates == []
+    assert jpeg_level(path / "raw" / "0001.jpg") == 120
+    wait_idle(library.processor("one"), failed=0)
+
+
+def finalize_calls(library, monkeypatch):
+    calls = []
+    real = app.Processor.finalize
+
+    def counted(self):
+        calls.append(self.book)
+        return real(self)
+
+    monkeypatch.setattr(app.Processor, "finalize", counted)
+    return calls
+
+
+def test_retake_and_fill_request_finalize_on_closed_book(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    calls = finalize_calls(library, monkeypatch)
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    # 何も撮れなかったときは要求しない。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active.scanner.frames >= 5)
+    assert library.capture_stop()["done"] is False
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.active.scanner.frames >= 5)
+    assert library.capture_stop()["shots"] == []
+    assert calls == []
+    # 撮り直しが反映できたら要求し、保留にも立つ（処理は止めてある）。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] and calls == ["one"]
+    wait_pending(path, finalize=True)
+    # 撮り足しは、2 枚撮れても止めたとき 1 回だけ。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True),
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 2)
+    assert calls == ["one"]
+    assert len(library.capture_stop()["shots"]) == 2
+    assert calls == ["one", "one"]
+    wait_pending(path, finalize=True)
+    fake_process.gate.touch()
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_requeues_improved_shots(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    processor = library.processor("one")
+    wait_idle(processor, done=1, failed=0)
+    before = called_pages(fake_process).count("0002")
+    # スキャナーが 0002 を置き換えたことにする。撮り足しの最中の確認で入れ直される。
+    scanner = library.active.scanner
+    with scanner.changed:
+        scanner.improved.append({"file": "0002.jpg"})
+    wait_until(lambda: called_pages(fake_process).count("0002") == before + 1)
+    # 止めるときにも拾う（途中で見落とした分）。
+    with scanner.changed:
+        scanner.improved.append({"file": "0002.jpg"})
+    library.capture_stop()
+    wait_idle(processor, failed=0)
+    assert called_pages(fake_process).count("0002") >= before + 1
 
 
 def test_capture_start_validation(capture_app, monkeypatch):
@@ -2034,7 +2152,7 @@ def test_retake_success_drops_new_shot_from_pending(capture_app, fake_process, m
     wait_pending(path, shots=["0001"])
     assert "0002" not in ledger.load(path)["shots"]
     fake_process.gate.touch()
-    wait_idle(library.processor("one"), done=1, failed=0)
+    wait_idle(library.processor("one"), done=2, failed=0)
     wait_pending(path, gone=True)
 
 
