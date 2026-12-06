@@ -623,7 +623,9 @@ def test_replay_retake() -> None:
 def test_replay_candidates_quality_and_matches() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         rec = Path(tmp)
-        (rec / "config.json").write_text('{"still_s": 0.25, "improve_interval_s": 0.5}', encoding="utf-8")
+        (rec / "config.json").write_text(
+            '{"still_s": 0.25, "improve_interval_s": 0.5, "improve_retry_s": 0.5}', encoding="utf-8"
+        )
         for index in (1, 2):
             ok, jpeg = cv2.imencode(".jpg", page(index))
             assert ok
@@ -657,6 +659,27 @@ def test_replay_candidates_quality_and_matches() -> None:
         ]
 
 
+def test_replay_retries_until_quality_improves() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        ok, jpeg = cv2.imencode(".jpg", page())
+        assert ok
+        (rec / "1.jpg").write_bytes(jpeg.tobytes())
+        rows = [
+            {"i": i, "t": (i - 1) * 0.125, "file": "1.jpg", "capture": i == 6}
+            for i in range(1, 57)
+        ]
+        rows.extend({"event": "quality", "i": i, "blur": blur} for i, blur in ((6, 0.3), (22, 0.31), (38, 0.0)))
+        (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        summary = detect.replay(rec)
+        assert summary["captures"] == [{"i": 6, "t": 0.625}]
+        assert summary["candidates"] == [
+            {"i": 22, "t": 2.625, "shot": "0001"}, {"i": 38, "t": 4.625, "shot": "0001"},
+        ]
+        assert [row["i"] for row in summary["replacements"]] == [38]
+
+
 if __name__ == "__main__":
     test_first_capture()
     test_blur_score()
@@ -688,4 +711,5 @@ if __name__ == "__main__":
     test_replay_missing_config()
     test_replay_retake()
     test_replay_candidates_quality_and_matches()
+    test_replay_retries_until_quality_improves()
     print("OK")

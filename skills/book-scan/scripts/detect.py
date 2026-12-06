@@ -589,13 +589,16 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
                 blur, source = blur_score(frame), "small"
             measured = shot_quality(blur, decision.features, detector.config)
             quality.append({"i": index, "t": t, "shot": shot, "blur_source": source, **measured})
+            # 候補を見送った場合は、現在の画像の画質と再試行間隔を保つ。
             if decision.capture:
                 current_quality[shot] = measured
+                detector.set_needs_better(shot, not measured["good"])
             elif better(measured, current_quality[shot], detector.config):
                 replacements.append({
                     "i": index, "shot": shot, "from": current_quality[shot]["score"], "to": measured["score"],
                 })
                 current_quality[shot] = measured
+                detector.set_needs_better(shot, not measured["good"])
         if row["capture"]:
             recorded_captures.append(index)
         states[decision.state] += 1
