@@ -667,6 +667,59 @@ def test_ledger_update_reads_newer_visit():
         assert scanner.ledger_view["bookmark"]["shot"] == "0001"
 
 
+def test_ledger_update_retries_after_load_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        ledger.ensure_shot(book, "0001", ["L"])
+        old = ledger.ensure_shot(book, "0002", ["L"])
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        new = ledger.record_visit(book, "0001")
+
+        with patch.object(ledger, "load", side_effect=[OSError, new]) as load:
+            with patch.object(scan.time, "sleep") as sleep:
+                scanner._update_ledger(old)
+
+        assert load.call_count == 2
+        sleep.assert_called_once_with(0.05)
+        assert scanner.ledger is new
+        assert scanner.ledger_view["bookmark"] == new["derived"]["bookmark"]
+
+
+def test_ledger_update_keeps_published_visit_after_load_failures():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        ledger.ensure_shot(book, "0001", ["L"])
+        old = ledger.ensure_shot(book, "0002", ["L"])
+        ledger.record_visit(book, "0001")
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        published = scanner.ledger
+        bookmark = scanner.ledger_view["bookmark"]
+        assert bookmark["shot"] == "0001" and bookmark["visited"]
+
+        with patch.object(ledger, "load", side_effect=OSError) as load:
+            scanner._update_ledger(old)
+
+        assert load.call_count == 2
+        assert scanner.ledger is published
+        assert scanner.ledger_view["bookmark"] is bookmark
+
+
+def test_ledger_update_uses_fallback_when_nothing_is_published():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        data = ledger.ensure_shot(book, "0001", ["L"])
+
+        with patch.object(ledger, "load", side_effect=ValueError) as load:
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            assert scanner.ledger is None
+            load.reset_mock()
+            scanner._update_ledger(data)
+
+        assert load.call_count == 2
+        assert scanner.ledger is data
+        assert scanner.ledger_view["bookmark"] == data["derived"]["bookmark"]
+
+
 def test_visit_only_when_match_differs_from_last_shot():
     for match in ("0002", "0001"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1391,6 +1444,9 @@ if __name__ == "__main__":
     test_retake_discards_candidates()
     test_visits_and_ledger_candidates()
     test_ledger_update_reads_newer_visit()
+    test_ledger_update_retries_after_load_failure()
+    test_ledger_update_keeps_published_visit_after_load_failures()
+    test_ledger_update_uses_fallback_when_nothing_is_published()
     test_visit_only_when_match_differs_from_last_shot()
     test_return_to_last_shot_clears_visit_after_delayed_registration()
     test_return_to_last_shot_retries_failed_clear_after_five_seconds()

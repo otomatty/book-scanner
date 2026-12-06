@@ -187,8 +187,12 @@ class Scanner:
             try:
                 ledger = page_ledger.load(self.book_dir)
             except (OSError, ValueError):
-                if ledger is None:
-                    return
+                time.sleep(0.05)
+                try:
+                    ledger = page_ledger.load(self.book_dir)
+                except (OSError, ValueError):
+                    if self.ledger is not None or ledger is None:
+                        return
             derived = ledger["derived"]
             config = self.config
             names = [] if config is None else page_ledger.match_candidates(
