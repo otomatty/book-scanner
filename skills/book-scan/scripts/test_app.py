@@ -216,30 +216,16 @@ def test_shelf_with_invalid_metadata_and_rows(tmp_path, invalid_total):
     assert app.read_json(first / "reading.json", {}) == {"sessions": [{"session": TODAY, "closed": True}]}
 
 
-def test_attention_boundaries():
-    now = [0]
-    attention = app.Attention(lambda: now[0])
-    assert attention.update({"state": "no_book"}) is None
-    now[0] = 30
-    assert attention.update({"state": "no_book"}) is None
-    assert attention.update({"state": "stable", "warnings": ["blur"]}) is None
-    assert attention.update({"state": "no_book"}) is None
-    now[0] = 49.99
-    assert attention.update({"state": "no_book"}) is None
-    now[0] = 50
-    assert attention.update({"state": "no_book"})["code"] == "no_book"
-    assert attention.update({"state": "stable"}) is None
-    for kind in ("edge", "dark"):
-        status = {"state": "dark" if kind == "dark" else "no_book", "warnings": [kind]}
-        assert attention.update(status) is None
-        now[0] += 9.99
-        assert attention.update(status) is None
-        now[0] = round(now[0] + .01)
-        assert attention.update(status)["code"] == kind
-        assert attention.update({**status, "attention": None}) is None
-        custom = {"title": "Scanner の知らせ"}
-        assert attention.update({**status, "attention": custom}) is custom
-        assert attention.update({"state": "moving"}) is None
+def test_attention_notice_priority_and_unknown():
+    assert app.attention_notice({}) is None
+    assert app.attention_notice({"attention": []}) is None
+    assert app.attention_notice({"attention": None}) is None
+    assert app.attention_notice({"attention": ["blur", "unknown"]}) is None
+    assert app.attention_notice({"attention": ["dark", "edge", "lost"]})["code"] == "lost"
+    assert app.attention_notice({"attention": ["dark", "edge"]})["code"] == "edge"
+    assert app.attention_notice({"attention": ["x", "dark"]}) == {
+        "code": "dark", "title": "照明が暗い", "instruction": "本に照明を当ててください"}
+    assert app.attention_notice({"attention": ["lost"]})["title"] == "カメラが本を見失いました"
 
 
 class FakeCamera:
@@ -307,6 +293,7 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
         wait_for_shots(scanner, 1)
         assert app_instance.reading_status()["latest"] == "0001.jpg"
         clock[0] += 85
+        assert scanner.mode == "reading"
         stopped = app_instance.stop()
         assert stopped["session"] == started["session"] and stopped["pages"] == 2
         assert stopped["ended_at"] and not stopped["closed"]
@@ -329,6 +316,7 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
         again = app_instance.start("one", "batch")
         assert again["session"] == started["session"]
         assert app_instance.reading_status()["mode"] == "batch"
+        assert app_instance.active.scanner.mode == "batch"
         wait_for_shots(app_instance.active.scanner, 1)
         clock[0] += 73
         app_instance.quit("interrupt")
@@ -337,6 +325,7 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
         app_instance.shutdown()
     assert len(app_instance.sessions) == 2 and [row["shots"] for row in app_instance.sessions] == [1, 1]
     assert app_instance.sessions[-1]["pages"] == 4
+    assert all(row["attention_counts"] == {} and row["improvements"] == 0 for row in app_instance.sessions)
     assert app_instance.shelf()["books"][0]["unclosed"]["session"] == started["session"]
     assert (camera.opened, camera.settled, camera.closed) == (1, 1, 1)
     history = app_instance.history(path)

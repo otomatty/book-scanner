@@ -40,39 +40,21 @@ CSP = (
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 ATTENTION = {
-    "edge": (10, "本が画面の端にかかっています", "本をマットの中央に寄せてください"),
-    "dark": (10, "照明が暗い", "本に照明を当ててください"),
-    "no_book": (20, "カメラが本を見失いました", "本をマットの中央に戻してください"),
+    "lost": ("カメラが本を見失いました", "本をマットの中央に戻してください"),
+    "edge": ("本が画面の端にかかっています", "本をマットの中央に寄せてください"),
+    "dark": ("照明が暗い", "本に照明を当ててください"),
 }
 SHUTDOWN_STOP_TIMEOUT = 30
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
-class Attention:
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
-        self.seen_book = False
-        self.since = {}
-
-    def update(self, status: dict):
-        if "attention" in status:
-            return status.get("attention")
-        state = status.get("state")
-        if state is not None and state not in {"dark", "no_book"}:
-            self.seen_book = True
-        conditions = {
-            "dark": state == "dark",
-            "edge": "edge" in (status.get("warnings") or []),
-            "no_book": self.seen_book and state == "no_book",
-        }
-        now = self.clock()
-        notice = None
-        for code, (delay, title, instruction) in ATTENTION.items():
-            if not conditions[code]:
-                self.since.pop(code, None)
-            elif now - self.since.setdefault(code, now) >= delay and notice is None:
-                notice = {"code": code, "title": title, "instruction": instruction}
-        return notice
+def attention_notice(status: dict):
+    """Scanner の知らせ（配列）を、画面に出す 1 件に変える。"""
+    codes = status.get("attention") or []
+    for code, (title, instruction) in ATTENTION.items():
+        if code in codes:
+            return {"code": code, "title": title, "instruction": instruction}
+    return None
 
 
 class CameraHub:
@@ -390,14 +372,13 @@ class Reading:
     lock: object
     started: float = field(default_factory=time.perf_counter)
     reading_started: float = field(init=False)
-    attention: Attention = field(default_factory=Attention)
     status_lock: object = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
 
     def status(self):
         with self.status_lock:
             status = self.scanner.status()
-            return status, self.attention.update(status)
+            return status, attention_notice(status)
 
 
 class App:
@@ -527,7 +508,8 @@ class App:
             try:
                 config = detect.load_config(self.config)
                 detector = detect.Detector(config)
-                scanner = scan.Scanner(path, record=self.record, sound=False)
+                scanner = scan.Scanner(path, record=self.record, sound=False,
+                                       mode="batch" if mode == "batch" else "reading")
                 scanner.session = self.current_sessions.get(id, timestamp())
                 reading = Reading(id, book.title, mode, scanner, guard)
                 self.active = reading
@@ -664,6 +646,8 @@ class App:
             row = {key: data[key] for key in ("book", "session", "pages", "first_label", "last_label",
                                              "skipped", "closed", "processing_left")}
             row.update(shots=summary["count"],
+                       attention_counts=summary.get("attention_counts", {}),
+                       improvements=len(summary.get("improved", [])),
                        missing=[gap["label"] for gap in book.derived["missing"]])
             self.sessions.append(row)
             return data

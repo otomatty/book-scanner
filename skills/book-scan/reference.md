@@ -27,12 +27,19 @@
 
 | キー | 意味 |
 | --- | --- |
+| `mode` | `reading` または `batch`。要約と `/api/status` に出る |
 | `count` | 今回保存した撮影画像の枚数。見開きは 1 枚と数える |
 | `session` | 撮影画面の起動時刻 |
-| `shots` | 今回保存した撮影画像の記録。`file` は `0001.jpg` のようなファイル名で、`blurry` はその画像のぶれの有無 |
-| `blurry` | ぶれのある撮影画像のファイル名の配列 |
+| `shots` | 今回保存した撮影画像の記録。`file` は `0001.jpg` のようなファイル名、`blurry` はぶれの有無。`quality` は `blur`（ぼけ）、`hand_frac`（紙の内側の肌色の割合）、`book_fill`（紙の四角形らしさ）、`book_sides`（画面の端に接する辺の数）、`score`（点数）、`good`（ぼけと肌色の割合が基準内か）を持つ。置き換えた項目には `improved`（置き換えの回数）も入る |
+| `blurry` | 候補で置き換えた結果も反映した、ぶれのある撮影画像のファイル名の配列。この回に新しく撮った撮影だけを数える。前の回の撮影を候補で置き換えた場合は `improved` の `blur_to` で確かめる |
 | `retaken` | 「直前を撮り直す」で取り消した撮影画像のファイル名の配列 |
-| `warning_counts` | 撮影中に画面に出た警告の種類ごとの回数。撮り漏れの枚数ではない。`dark` は暗すぎる、`edge` は本が画面の端にかかっているか本がないと判定した、`hand` は手が写っている、`blur` は直前の撮影にぶれがあったことを示す |
+| `warning_counts` | 画面表示にかかわらず、警告の種類ごとに、めくり検知がその警告を出したフレームを数える。`dark` は暗すぎる、`edge` は本が画面の端にかかっている、`hand` は手が写っていることを示す |
+| `attention` | いま続いている、人の操作が要る状態の配列。要約と `/api/status` に出る |
+| `attention_counts` | 人の操作が要る状態が始まった回数。状態の種類ごとに数える。要約と `/api/status` に出る |
+| `improved` | 置き換えの配列。`file`（ファイル名）、`from`、`to`（前後の点数）、`blur_from`、`blur_to`（前後のぼけ）、`replaced`（残した前の画像の本のフォルダからの相対パス。残さなければ `null`）を持つ |
+| `candidates` | 撮った候補の数 |
+| `visits` | 戻って読んだ撮影番号の配列。新しく撮らずに読み直しただけの回では `count` が 0 になる。`count` が 0 でも `visits` か `improved` に項目があれば、成功した回として扱う |
+| `improvements` | 置き換えの数。`/api/status` に出る |
 | `stopped_by` | 撮影が終わったきっかけ |
 | `ledger` | 台帳の `missing`（小さな抜け）、`duplicates`（重複）、`mismatches`（食い違い）、`messages`（小さな抜け・重複・食い違いの文）、`skipped`（未読）、`skipped_messages`（未読の文）、`read_ranges`（読んだ範囲）、`bookmark`（栞）、`sessions`（撮影の回ごとの撮影番号とページの範囲）、`pending`（読み取り待ちと読み取り中の撮影の合計）、`unavailable`（撮影時の読み取りを使えない理由。使えれば `null`）、`unread`（撮影中にページ番号を読み終えなかった撮影の数） |
 
@@ -41,6 +48,15 @@
 `ledger.skipped` の各項目は同じ形式で、`kind` は `skipped`、`cause` は `null`。停止時の要約の `warnings` に入る台帳の文は小さな抜け・重複・食い違いだけで、未読の文は `ledger.skipped_messages` に残す。
 
 `GET /api/status` にも `ledger` がある。撮影画面には表示しない。`ledger.unread` と最上位の `session` は終了時の要約にだけ出る。
+
+### 読書の使い方とまとめて撮る使い方
+
+- 読みながら撮るときは `--mode reading` を使う。省略時も `reading`（8-32）。撮れた音と、ぼけ・手の警告は出さない。同じ見開きが続く間に候補を撮り、条件を満たしたときだけ画像を置き換える。候補は間隔（`improve_interval_s` または `improve_retry_s`）が経つ前に止めると撮らない。置き換えは、ぼけ・指・紙の形を合わせた点数が `improve_margin` を超えてよくなり、かつ候補が見開きの全体（左右の両方のページ）で現在の画像と一致したときだけ行う。片側だけ一致するめくりかけのフレームは使わない。要約の `candidates_rejected` は、点数が `improve_margin` を超えて改善したのに見開き全体の照合に通らなかった候補だけを数え、改善幅を満たさない候補は数えない。`edge`（本が画面の端にかかる）または `dark`（暗い）が `attention_s`（既定 3 秒）続いたら、画面に出して低い音を 1 回鳴らす。撮影後に本なしが `attention_lost_s`（既定 10 秒）続いたら `lost` として同じように知らせる。
+- データ化のためにまとめて撮るときは `--mode batch` を使う。1 見開き約 5 秒でめくる使い方で、撮れた音とすべての警告を出す。直前の撮影にぼけがあれば、画面で撮り直しを促す。
+
+候補の撮影と置き換え、台帳の候補との照合は `reading` だけで行う。`batch` は、この回の直近の撮影との照合と新規撮影だけを行う。候補の間隔や点数の設定は [めくり検知の設定](scan_config.md) を参照する。
+
+`reading` で再開すると、最初の判定の前に前の回の撮影の特徴の読み込みを最大 `initial_feature_wait_s`（既定 3 秒）、カメラの起動と並行して待つ。間に合わなければ撮影を始め、要約に警告を出す。`batch` は待たない。
 
 ### `process.py` の主なキー
 
@@ -71,6 +87,8 @@
 | 本のフォルダ内のパス | 内容 |
 | --- | --- |
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
+| `raw/_replaced/NNNN-<k>.jpg` | 置き換え前の画像。実機で点数を確かめるために残す。消してよい |
+| `rec/<日時>/` | 撮影中の縮小フレームと判定の録画 |
 | `ledger.json` | ページの台帳。撮影番号とページ番号の対応、本の順、抜け、未読、栞 |
 | `ledger.broken-<日時>.json` | 壊れた台帳の退避 |
 | `pages/0001L.png` | 補正・分割後のページ画像。`L` は左、`R` は右 |
@@ -124,7 +142,7 @@
 
 ページ番号が飛んだとき、足りないページが 2 ページ以下（見開き 1 枚分）なら小さな抜け `missing` として、本を閉じるとき（撮影停止）に知らせる。それより大きい飛びは拾い読みなどの未読 `skipped` として台帳に残す。未読は 1 冊を仕上げるときか、利用者が尋ねたときに知らせる。
 
-同じ本の ID で撮影を分けても、記録は 1 つの台帳に積み上がる。`bookmark` は最新の撮影の最後のページを示す。`bookmark.next_label` があれば、次に読むページの番号として使う。最後のページ番号が決まらなければ `next_label` は `null`。
+同じ本の ID で撮影を分けても、記録は 1 つの台帳に積み上がる。前に撮った見開きに戻り、最後に撮った見開きと違う撮影に一致したら、二重に撮らずに台帳の `visit` に残す。`bookmark` は戻った撮影の最後のページを示し、`bookmark.visited` は `true` になる。新しく撮ったら、栞は最新の撮影に戻り、`visited` は `false` になる。`bookmark.next_label` があれば、次に読むページの番号として使う。最後のページ番号が決まらなければ `next_label` は `null`。
 
 PDF、`review/issues.json`、Markdown はページ番号をもとに台帳で決めた本の順に並ぶ。抜けたページを同じ本の ID で撮り足すと、撮影番号は続きから振られる。ページ番号が読めれば、撮り足した撮影が本の順に入る。
 
@@ -192,6 +210,7 @@ CLI は専用の一時フォルダで起動し、渡した画像と文章で応�
 | 工程 | コマンド |
 | --- | --- |
 | 自動撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID` |
+| 自動撮影（まとめて撮る） | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID --mode batch` |
 | 指定枚数の撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/capture.py" --book BOOK_ID --count 1` |
 | 見開きの補正と分割 | `uv run "${CLAUDE_SKILL_DIR}/scripts/correct.py" --book BOOK_ID` |
 | OCR | `uv run "${CLAUDE_SKILL_DIR}/scripts/ocr.py" --book BOOK_ID` |
