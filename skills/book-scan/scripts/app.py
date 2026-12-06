@@ -44,6 +44,7 @@ ATTENTION = {
     "dark": (10, "照明が暗い", "本に照明を当ててください"),
     "no_book": (20, "カメラが本を見失いました", "本をマットの中央に戻してください"),
 }
+_SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
 class Attention:
@@ -237,6 +238,11 @@ def session_group(derived, session):
 def label_range(first, last):
     if first is None:
         return None
+    if isinstance(first, str) and isinstance(last, str) and first != last:
+        parsed_first = ledger.parse_page_number(first)
+        parsed_last = ledger.parse_page_number(last)
+        if parsed_first and parsed_last and parsed_first[1] != parsed_last[1]:
+            return f"p.{first} 〜 p.{last}"
     return f"p.{first}" if first == last else f"p.{first}–{last}"
 
 
@@ -289,17 +295,7 @@ class Book:
         unclosed = next((row for row in reversed(self.reading)
                          if not row.get("closed") and row["session"] != active_session), None)
         skipped = self.derived["skipped"]
-        if self.total is None:
-            unread = sum(gap["count"] for gap in skipped)
-        else:
-            last_numbers = {kind: max((number for series, number in numbers if series == kind), default=0)
-                            for kind in ("arabic", "roman")}
-            bookmark = self.derived["bookmark"]
-            if bookmark and bookmark["label"] is not None:
-                number, kind = ledger.parse_page_number(bookmark["label"])
-                last_numbers[kind] = number
-            unread = sum(max(0, min(gap["last"], last_numbers[gap["numbering"]]) - gap["first"] + 1)
-                         for gap in skipped)
+        unread = sum(gap["count"] for gap in skipped)
         has_shots = bool(self.derived["sessions"]) or any(
             path.is_file() and scan.SHOT_NAME.fullmatch(path.name)
             for path in (self.path / "raw").glob("*.jpg")
@@ -414,6 +410,7 @@ class App:
         self.finished = threading.Event()
         self.stopped_by = None
         self.active = None
+        self.stopping = False
         self.current_sessions = {}
         self.sessions = []
         self.warnings = []
@@ -518,6 +515,8 @@ class App:
         with self.mutations:
             if self.finished.is_set():
                 raise ValueError("画面を終了しています")
+            if self.stopping:
+                raise ValueError("前の読書を止めています")
             if self.active is not None:
                 raise ValueError("読書中の本があります")
             path = self.path(id)
@@ -607,7 +606,7 @@ class App:
                     row["closed"] = True
         return {"closed": True}
 
-    def stop(self, reason="button", *, allow_idle=False):
+    def stop(self, reason="button", *, allow_idle=False, timeout=None):
         with self.mutations:
             reading = self.active
             if reading is None:
@@ -616,11 +615,15 @@ class App:
                 raise ValueError("読書中の本がありません")
             scanner = reading.scanner
             path = scanner.book_dir
+            self.stopping = True
             try:
                 elapsed_reading = time.perf_counter() - reading.reading_started
                 scanner.stop(reason)
-                scanner.done.wait()
-                reading.thread.join()
+                if not scanner.done.wait(timeout):
+                    self.warnings.append(_SAVE_UNFINISHED)
+                    raise RuntimeError(_SAVE_UNFINISHED)
+                if reading.thread is not None:
+                    reading.thread.join()
                 ended_at = timestamp()
                 scanner._close_pagenum()
                 summary = scanner.summary()
@@ -651,8 +654,11 @@ class App:
                 self.sessions.append(row)
                 return data
             finally:
-                self.active = None
-                reading.lock.__exit__(None, None, None)
+                thread = reading.thread
+                if scanner.done.is_set() and thread is not None and not thread.is_alive():
+                    self.active = None
+                    self.stopping = False
+                    reading.lock.__exit__(None, None, None)
 
     def quit(self, reason):
         if not self.finished.is_set():
@@ -660,9 +666,12 @@ class App:
             self.finished.set()
 
     def shutdown(self):
-        # 開きかけのセッションは quit を見てロックを解放する。
+        # 開きかけのセッションは quit を見てロックを解放する。保存が戻らなければロックは残す。
         try:
-            self.stop(self.stopped_by, allow_idle=True)
+            self.stop(self.stopped_by, allow_idle=True, timeout=30)
+        except RuntimeError as exc:
+            if str(exc) != _SAVE_UNFINISHED:
+                raise
         finally:
             self.camera.close()
 

@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -110,6 +111,19 @@ def test_book_create_and_shelf(map_app, tmp_path):
     assert legacy["title"] == "legacy" and legacy["has_shots"]
 
 
+def test_unread_counts_skipped_pages_when_bookmark_moves_back(tmp_path):
+    # p.1 と p.20 を撮ったあと、最後の撮影が p.3 でも未読は飛ばした 18 ページ。
+    # p.21 と p.3 の重複は、台帳が p.20 を外れ値にしたり p.3 をそのあいだへ動かしたりしない並び。
+    library = app.App(tmp_path)
+    library.create({"title": "拾い読み", "id": "skip", "total_pages": 40})
+    path = tmp_path / "skip"
+    for index, label in enumerate(("1", "20", "21", "3", "3"), 1):
+        add_page(path, f"{index:04d}", label, TODAY)
+    item = library.shelf()["books"][0]
+    assert item["total_pages"] == 40 and item["bookmark"]["label"] == "3"
+    assert item["unread"] == sum(gap["count"] for gap in ledger.load(path)["derived"]["skipped"]) == 18
+
+
 def test_close_and_map(map_app):
     library = map_app
     item = library.close_data("map")
@@ -139,6 +153,23 @@ def test_close_and_map(map_app):
     assert cells[14]["state"] == "review" and cells[14]["duplicate"]
     assert cells[14]["shots"] == ["0007", "0009"]
     assert result["unnumbered"] == 1
+
+
+def test_close_range_splits_roman_and_arabic(tmp_path):
+    library = app.App(tmp_path)
+    library.create({"title": "前付け", "id": "front"})
+    path = tmp_path / "front"
+    add_page(path, "0001", "ii", TODAY)
+    add_page(path, "0002", "12", TODAY)
+    app.write_json(path / "reading.json", {"sessions": [
+        {"session": TODAY, "started_at": TODAY, "ended_at": TODAY, "closed": False},
+    ]})
+    item = library.close_data("front", TODAY)
+    assert item["first_label"] == "ii" and item["last_label"] == "12"
+    assert item["range"] == "p.ii 〜 p.12"
+    assert app.label_range("ii", "iv") == "p.ii–iv"
+    assert app.label_range("8", "14") == "p.8–14"
+    assert app.label_range(1, 30) == "p.1–30"
 
 
 @pytest.mark.parametrize("contents", [b"{", b"\xff", b"[]"])
@@ -311,6 +342,99 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
     minutes = app_instance.close_data("one")["minutes"]
     assert minutes == 3 and type(minutes) is int
     assert not (path / "scan.lock").exists()
+
+
+class _Gate:
+    def __init__(self, event):
+        self.event = event
+
+    def is_set(self):
+        return self.event.is_set()
+
+    def wait(self, timeout=None):
+        return self.event.wait(timeout)
+
+
+def _hanging_reading(library, path):
+    guard = capture.book_lock(path)
+    guard.__enter__()
+    done = threading.Event()
+
+    class Scanner:
+        def __init__(self):
+            self.done = _Gate(done)
+            self.book_dir = path
+
+        def stop(self, reason):
+            self.stopped_by = reason
+
+    thread = threading.Thread(target=lambda: done.wait(5))
+    thread.start()
+    reading = app.Reading(path.name, path.name, "reading", Scanner(), guard)
+    reading.thread = thread
+    reading.reading_started = time.perf_counter()
+    library.active = reading
+    return reading, done
+
+
+def _release_hanging(library, path, reading, done):
+    done.set()
+    reading.thread.join(timeout=2)
+    if (path / "scan.lock").exists():
+        reading.lock.__exit__(None, None, None)
+    library.active = None
+    library.stopping = False
+
+
+def test_stop_timeout_keeps_lock_and_blocks_start(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    reading, done = _hanging_reading(library, path)
+    try:
+        with pytest.raises(RuntimeError, match="撮影の保存が終わらないまま終了しました"):
+            library.stop(timeout=0)
+        assert library.warnings == [app._SAVE_UNFINISHED]
+        assert library.active is reading and (path / "scan.lock").is_file()
+        with pytest.raises(ValueError, match="前の読書を止めています"):
+            library.start("one", "reading")
+    finally:
+        _release_hanging(library, path, reading, done)
+
+
+def test_stop_interrupt_keeps_lock_until_scanner_finishes(tmp_path):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    reading, done = _hanging_reading(library, path)
+
+    def wait(timeout=None):
+        raise KeyboardInterrupt
+
+    reading.scanner.done.wait = wait
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            library.stop()
+        assert library.warnings == []
+        assert library.active is reading and (path / "scan.lock").is_file()
+        with pytest.raises(ValueError, match="前の読書を止めています"):
+            library.start("one", "reading")
+    finally:
+        _release_hanging(library, path, reading, done)
+
+
+def test_shutdown_bounds_save_and_continues(tmp_path):
+    camera = FakeCamera()
+    library = app.App(tmp_path, book="one", camera_factory=lambda: camera)
+    seen = {}
+
+    def stop(reason, *, allow_idle=False, timeout=None):
+        seen.update(reason=reason, allow_idle=allow_idle, timeout=timeout)
+        raise RuntimeError(app._SAVE_UNFINISHED)
+
+    library.stop = stop
+    library.quit("interrupt")
+    library.shutdown()
+    assert seen == {"reason": "interrupt", "allow_idle": True, "timeout": 30}
+    assert library.camera.closing
 
 
 def test_camera_error_releases_lock(tmp_path):
