@@ -81,6 +81,7 @@ ATTENTION = {
 SHUTDOWN_STOP_TIMEOUT = 30
 PAGENUM_JOIN_TIMEOUT = 20
 PENDING_FILE = "app_pending.json"
+ISSUED_FILE = "app_issues.json"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
@@ -367,6 +368,18 @@ def _pending_on_disk(book_dir, exclude=()):
             if name not in exclude and (book_dir / "raw" / f"{name}.jpg").is_file()]
 
 
+def read_issued(book_dir):
+    """logs/app_issues.json を {撮影番号: 確認一覧まで処理が成功したバッチの開始時刻（秒）} に読む。"""
+    data = read_json(Path(book_dir) / "logs" / ISSUED_FILE, {})
+    rows = data.get("shots") if isinstance(data, dict) else None
+    found = {}
+    for shot, value in (rows.items() if isinstance(rows, dict) else ()):
+        at = session_time(value)
+        if at is not None:
+            found[shot] = at
+    return found
+
+
 def read_pending(book_dir):
     """logs/app_pending.json を {"finalize": bool, "shots": [撮影番号]} に読む（古い形も受け付ける）。"""
     path = Path(book_dir) / "logs" / PENDING_FILE
@@ -504,6 +517,23 @@ class Processor:
             self.warn(f"{PENDING_FILE} に書けませんでした（{cli.safe_message(exc)}）")
             return False
 
+    def _record_issued(self, shots, started):
+        """確認一覧（issues）までの処理が成功したバッチの撮影に、そのバッチの開始時刻を記録する。
+
+        撮り直した撮影の判定は、この時刻が撮り直しより新しいときだけ許す。self.changed の中で呼ぶ。"""
+        path = self.books_dir / self.book / "logs" / ISSUED_FILE
+        if not path.parent.parent.is_dir():
+            return
+        try:
+            current = read_json(path, {}).get("shots")
+            rows = {shot: value for shot, value in (current.items() if isinstance(current, dict) else ())
+                    if isinstance(value, str)}
+            rows.update({shot: started for shot in shots})
+            path.parent.mkdir(exist_ok=True)
+            write_json(path, {"shots": rows})
+        except OSError as exc:
+            self.warn(f"{ISSUED_FILE} に書けませんでした（{cli.safe_message(exc)}）")
+
     def finalize(self):
         with self.changed:
             if self.closing:
@@ -590,6 +620,7 @@ class Processor:
             options["start_new_session"] = True
         reason = None
         summary = None
+        started = timestamp()
         try:
             proc = subprocess.Popen(
                 build(self.book, self.books_dir, shots), stdin=subprocess.DEVNULL,
@@ -632,6 +663,7 @@ class Processor:
                     self.update_pending(finalize=self.finalize_requested > self.finalize_done)
                 else:
                     self.update_pending(remove=shots)
+                    self._record_issued(shots, started)
             else:
                 succeeded = False
                 self.failed_batches += 1
@@ -1208,38 +1240,35 @@ class App:
 
         次の見開き（before_shot）が同じ前の撮影か撮り足しの列の後ろに付いているときは、最後に撮り足した
         撮影の後ろへ付け替える（台帳は同じ after を持つ撮影を番号順に並べるので、そのままだと後から撮った
-        撮影が次の見開きの後ろに並ぶ）。付け替えに失敗したら、置き場所も元に戻す。"""
+        撮影が次の見開きの後ろに並ぶ）。両方を 1 回の更新で書くので、失敗したらどちらも書かれない。"""
         book_dir = reading.scanner.book_dir
+        # 置き場所と付け替えは 1 回の台帳の更新で書く（片方だけ書けて、同じ after が並ぶ状態を作らない）。
         try:
-            ledger.set_after(book_dir, shot, previous)
+            afters = {shot: previous}
+            if last:
+                anchored = self._anchor_before(reading, shot)
+                if anchored is not None:
+                    afters[anchored] = shot
+            ledger.set_afters(book_dir, afters)
         except Exception as exc:
             reading.unplaced.append((shot, previous))
             self.warnings.append(f"撮り足した {shot} の置き場所を台帳に書けませんでした（{cli.safe_message(exc)}）")
             return False
-        try:
-            if last:
-                self._anchor_before(reading, shot)
-        except Exception as exc:
-            try:
-                ledger.set_after(book_dir, shot, None)
-            except Exception:
-                self.warnings.append(f"撮り足した {shot} の置き場所を元に戻せませんでした（台帳を確かめてください）")
-            reading.unplaced.append((shot, previous))
-            self.warnings.append(f"撮り足した {shot} の次の見開きの置き場所を台帳に書けませんでした（{cli.safe_message(exc)}）")
-            return False
         return True
 
     def _anchor_before(self, reading, shot):
+        """付け替える次の見開きの番号（付け替えが要らなければ None）。書き込みはしない。"""
         before = (reading.target or {}).get("before_shot")
         if not before:
-            return
+            return None
         entry = ledger.load(reading.scanner.book_dir)["shots"].get(before)
         if entry is None:
-            return
+            return None
         with reading.result_lock:
             chain = {reading.target["after_shot"], *reading.result.get("shots", ())}
         if entry.get("after") in chain and entry.get("after") != shot:
-            ledger.set_after(reading.scanner.book_dir, before, shot)
+            return before
+        return None
 
     def _retry_unplaced(self, reading):
         left, reading.unplaced = reading.unplaced, []
@@ -1384,7 +1413,9 @@ class App:
                 pass
             processor.enqueue([extra])
         try:
-            self._forget_decisions(path, old)
+            # 判定の確認と保存（review_decide）と同じ retake_lock の中で消す。順序は retake_lock → decisions_lock。
+            with self.retake_lock:
+                self._forget_decisions(path, old)
         except OSError as exc:
             self.warnings.append(f"確認の判定を消せませんでした（{cli.safe_message(exc)}）")
         processor.enqueue([old])
@@ -1654,9 +1685,10 @@ class App:
         # 撮り直しなどで裏の処理に入っている見開きは、まだ処理中として見せる。
         waiting = self.in_flight(id)
         retaken = self._retaken_at(self.root / id)
+        issued = read_issued(self.root / id)
         for page in data["pages"]:
             page["processing"] = page["processing"] or page["shot"] in waiting
-            page["can_decide"] = self._decidable(self.root / id, page["page"], waiting, retaken)
+            page["can_decide"] = self._decidable(self.root / id, page["page"], waiting, retaken, issued)
         return data
 
     @staticmethod
@@ -1671,14 +1703,18 @@ class App:
         return found
 
     @staticmethod
-    def _decidable(path, page, waiting, retaken):
-        """撮り直したページは、新しい成果物（pages の画像と html が撮り直しより新しい）ができるまで判定できない。"""
+    def _decidable(path, page, waiting, retaken, issued=None):
+        """撮り直したページは、新しい成果物（pages の画像と html が撮り直しより新しい）ができ、
+        確認一覧までの処理が撮り直しのあとに成功するまで判定できない。"""
         shot = page[:4]
         if shot in waiting:
             return False
         at = retaken.get(shot)
         if at is None:
             return True
+        done = (issued or {}).get(shot)
+        if done is None or done < at:
+            return False
         times = [mtime(path / "pages" / f"{page}.png"), mtime(path / "html" / f"{page}.html")]
         return None not in times and min(times) / 1e9 >= at
 
@@ -1689,10 +1725,13 @@ class App:
         if decision not in DECISIONS:
             raise ValueError("判定は ok、later、retake のどれかにしてください")
         path = self.path(data.get("book"))
-        # 裏の処理の状態は、判定の鍵の外で読む（鍵の順序を増やさない）。
-        decidable = self._decidable(path, page, self.in_flight(path.name), self._retaken_at(path))
-        # 読書の停止（mutations）を待たせないよう、判定は別の鍵で書く。
-        with self.decisions_lock:
+        # 裏の処理の状態は、鍵の外で読む（鍵の順序を増やさない）。
+        waiting = self.in_flight(path.name)
+        # 判定の可否の確認と保存は、撮り直しの差し替え（_finish_retake）と同じ retake_lock で守る。
+        # 鍵の順序は retake_lock → decisions_lock にそろえる。読書の停止（mutations）は待たせない。
+        with self.retake_lock, self.decisions_lock:
+            decidable = self._decidable(path, page, waiting, self._retaken_at(path),
+                                        read_issued(path))
             row = Book(path, []).issue_pages.get(page)
             if row is None:
                 raise ValueError("そのページは確認の一覧にありません")

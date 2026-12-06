@@ -812,6 +812,23 @@ def set_after(book_dir: Path, shot: str, after: str | None) -> dict:
     return _change(book_dir, change)
 
 
+def set_afters(book_dir: Path, afters: dict) -> dict:
+    """複数の撮影の置き場所を 1 回の台帳の更新でまとめて指定または解除する。
+
+    検証は set_after と同じ。1 件でも不正なら何も書かない。"""
+    afters = dict(afters)
+
+    def change(ledger: dict, now: str) -> None:
+        shots = ledger["shots"]
+        for shot, after in afters.items():
+            if shot not in shots or (after is not None and after not in shots):
+                raise ValueError("置き場所に指定した撮影が台帳にありません")
+        for shot, after in afters.items():
+            shots[shot]["after"] = after
+
+    return _change(book_dir, change)
+
+
 def remove_shot(book_dir: Path, shot: str) -> dict:
     """撮影を取り除き、その撮影を参照していた置き場所や訪問を解除する。"""
     def change(ledger: dict, now: str) -> None:

@@ -2089,7 +2089,8 @@ def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, mo
     processor.enqueue(["0001"])
     wait_idle(processor, done=1)
     assert processor.status()["failed_batches"] == 0 and len(warnings) >= 1
-    assert all(w.startswith("app_pending.json に書けませんでした") for w in warnings)
+    assert all(w.startswith(("app_pending.json に書けませんでした", "app_issues.json に書けませんでした"))
+               for w in warnings)
     processor.close(5)
 
 
@@ -2164,21 +2165,21 @@ def test_fill_set_after_failure_is_retried_at_stop(capture_app, monkeypatch):
     seed_shot(path, "0001", 50, "20")
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
-    real = ledger.set_after
+    real = ledger.set_afters
     calls = []
 
-    def flaky(book, shot, after):
-        calls.append(shot)
+    def flaky(book, afters):
+        calls.append(sorted(afters))
         if len(calls) == 1:
             raise OSError("disk")
-        return real(book, shot, after)
+        return real(book, afters)
 
-    monkeypatch.setattr(ledger, "set_after", flaky)
+    monkeypatch.setattr(ledger, "set_afters", flaky)
     library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
     wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
     result = library.capture_stop()
     assert result["done"] and result["shots"] == ["0002"]
-    assert calls == ["0002", "0002"] and ledger.load(path)["shots"]["0002"]["after"] == "0001"
+    assert calls == [["0002"], ["0002"]] and ledger.load(path)["shots"]["0002"]["after"] == "0001"
     assert not [text for text in library.warnings if "並んでいない" in text]
     wait_idle(library.processor("one"), failed=0)
 
@@ -2189,10 +2190,10 @@ def test_fill_set_after_keeps_failing_warns_and_continues(capture_app, monkeypat
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
 
-    def broken(book, shot, after):
+    def broken(book, afters):
         raise RuntimeError("台帳が壊れています")
 
-    monkeypatch.setattr(ledger, "set_after", broken)
+    monkeypatch.setattr(ledger, "set_afters", broken)
     library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
     wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
     result = library.capture_stop()
@@ -2439,28 +2440,30 @@ def test_fill_between_two_shots_keeps_book_order(capture_app, monkeypatch, expli
     wait_idle(library.processor("one"), failed=0)
 
 
-def test_fill_anchor_failure_rolls_back_and_is_retried(capture_app, monkeypatch):
+def test_fill_anchor_failure_writes_nothing_and_is_retried(capture_app, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "20")
     seed_shot(path, "0002", 60, "26")
     ledger.set_after(path, "0002", "0001")
-    real = ledger.set_after
+    real = ledger.set_afters
     calls = []
 
-    def flaky(book, shot, after):
-        calls.append((shot, after))
-        # 0003 の置き場所は書けたが、0002 の付け替えが 1 回失敗する。
-        if (shot, after) == ("0002", "0003") and calls.count(("0002", "0003")) == 1:
+    def flaky(book, afters):
+        calls.append(dict(afters))
+        # 0003 の置き場所と 0002 の付け替えは 1 回の更新。1 回目は丸ごと失敗する。
+        if len(calls) == 1:
             raise OSError("disk")
-        return real(book, shot, after)
+        return real(book, afters)
 
-    monkeypatch.setattr(ledger, "set_after", flaky)
+    monkeypatch.setattr(ledger, "set_afters", flaky)
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
     library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": "0002"})
     wait_until(lambda: library.reading_status()["result"]["shots"] == ["0003"])
-    # 付け替えに失敗した 0003 の置き場所は元に戻っている（0001 → 0002 の並びが崩れない）。
-    assert ("0003", None) in calls and ledger.load(path)["shots"]["0002"]["after"] == "0001"
+    # 失敗した更新は何も書かない: 0003 は置かれず、0002 は 0001 の後ろのまま（同じ after が並ばない）。
+    assert calls == [{"0003": "0001", "0002": "0003"}]
+    shots = ledger.load(path)["shots"]
+    assert shots["0003"]["after"] is None and shots["0002"]["after"] == "0001"
     result = library.capture_stop()
     assert result["done"]
     shots = ledger.load(path)["shots"]
@@ -2594,8 +2597,14 @@ def retake_review_book(tmp_path):
     return library, path
 
 
+def mark_issued(path, shot, at):
+    """確認一覧までの処理が成功した記録（Processor が書くもの）を置く。"""
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {shot: at}})
+
+
 def test_review_blocks_retaken_page_until_new_outputs(tmp_path):
     library, path = retake_review_book(tmp_path)
+    (path / "logs").mkdir(exist_ok=True)
     assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": True, "0002": True}
     ledger.record_retake(path, "0001")
     # 撮り直しより古い成果物しかない: 0001 だけ判定できない（ほかのページは続けられる）。
@@ -2612,8 +2621,86 @@ def test_review_blocks_retaken_page_until_new_outputs(tmp_path):
     os.utime(path / "pages" / "0001.png", (now + 100, now + 100))
     assert library.review("rt")["pages"][0]["can_decide"] is False
     os.utime(path / "html" / "0001.html", (now + 100, now + 100))
+    # 成果物が新しくても、確認一覧までの処理が撮り直しのあとに成功した記録がなければ待つ。
+    assert library.review("rt")["pages"][0]["can_decide"] is False
+    mark_issued(path, "0001", "2000-01-01T00:00:00+00:00")
+    assert library.review("rt")["pages"][0]["can_decide"] is False
+    mark_issued(path, "0001", app.timestamp())
     assert library.review("rt")["pages"][0]["can_decide"] is True
     assert library.review_decide({"book": "rt", "page": "0001", "decision": "later"})["decision"] == "later"
+
+
+def test_review_retaken_page_needs_issues_step_to_succeed(tmp_path, fake_process, monkeypatch):
+    library, path = retake_review_book(tmp_path)
+    ledger.record_retake(path, "0001")
+    now = time.time()
+    # 新しい png と html はできているが、確認一覧（issues）の前で処理が止まった。
+    for name in ("0001", "0002"):
+        os.utime(path / "pages" / f"{name}.png", (now + 100, now + 100))
+        os.utime(path / "html" / f"{name}.html", (now + 100, now + 100))
+    (path / "raw").mkdir(exist_ok=True)
+    (path / "raw" / "0001.jpg").write_bytes(b"x")
+    processor = app.Processor("rt", tmp_path, command=fake_process.command)
+    library.processors["rt"] = processor
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=0, failed=1)
+    assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": False, "0002": True}
+    with pytest.raises(app.Conflict, match="撮り直したページ"):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+    assert not (path / "review" / "decisions.json").exists()
+    # 処理をやり直して成功したら判定できる。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=1, failed=1)
+    assert library.review("rt")["pages"][0]["can_decide"] is True
+    assert library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})["decision"] == "ok"
+    processor.close(5)
+
+
+def test_review_decide_does_not_save_stale_decision_across_retake_swap(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "issues.json", {"pages": [
+        {"page": "0001", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]}]})
+    monkeypatch.setattr(pagenum, "_read_capture", lambda book, shot, reader: ([], {}, None))
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("moving"),
+        FakeDecision("stable", capture=True)))
+    checked, go = threading.Event(), threading.Event()
+    real = app.App._decidable
+
+    def paused(*args, **kwargs):
+        result = real(*args, **kwargs)
+        checked.set()
+        go.wait(10)
+        return result
+
+    monkeypatch.setattr(app.App, "_decidable", staticmethod(paused))
+    outcome = []
+
+    def decide():
+        try:
+            outcome.append(library.review_decide({"book": "one", "page": "0001", "decision": "ok"}))
+        except Exception as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=decide, daemon=True)
+    worker.start()
+    assert checked.wait(5)
+    # 判定の確認と保存のあいだに撮り直しの差し替えが来る。差し替えは判定の保存が終わるまで待たされる。
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    time.sleep(0.5)
+    assert library.last_capture is None and not ledger.load(path)["shots"]["0001"]["retakes"]
+    go.set()
+    worker.join(10)
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] and len(ledger.load(path)["shots"]["0001"]["retakes"]) == 1
+    assert isinstance(outcome[0], dict)
+    # 古い判定は差し替えのあとに消えている。
+    assert app.read_json(path / "review" / "decisions.json", {}).get("pages", {}) == {}
+    wait_idle(library.processor("one"), failed=0)
 
 
 def test_review_blocks_page_in_flight(tmp_path):
