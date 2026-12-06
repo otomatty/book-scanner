@@ -413,6 +413,7 @@ def run(args: argparse.Namespace) -> int:
             invalid_html = [item["page"] for item in failed if item["page"] not in invalid]
             if invalid_html:
                 error += rebuild_guidance(args, invalid_html)
+            error += "元の実行で --no-haiku や --llm を指定していた場合は、同じ指定を付けてください。"
             if args.books_dir is not None:
                 error += "markdown と同じ --books-dir を付けてください。"
         else:
