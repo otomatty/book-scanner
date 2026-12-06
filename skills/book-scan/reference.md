@@ -132,6 +132,8 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages 3,5 --for
 
 ふだんは `process.py` を使う。原因を調べるときや、工程を指定して実行するよう利用者に頼まれたときは、該当するコマンドを使う。`BOOK_ID` と `${CLAUDE_SKILL_DIR}` の扱いは [SKILL.md](SKILL.md) と同じ。工程を順に実行する場合は、各工程の要約で `ok` が `true` であることを確認してから次へ進む。
 
+案内にある個別のコマンドを使うときは、`skills/book-scan/scripts/` から始まるパスを、下の表と同じ形の `"${CLAUDE_SKILL_DIR}/scripts/<スクリプト名>"` に読み替える。
+
 | 工程 | コマンド |
 | --- | --- |
 | 自動撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID` |

@@ -310,7 +310,7 @@ def _book_markdown(pages: list[Page]) -> str:
 
 def _repair_command(args: argparse.Namespace, script: str, page_ids: list[str]) -> str:
     numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in page_ids))
-    return f"uv run skills/book-scan/scripts/{script}.py --book {args.book} --pages {numbers} --force"
+    return f"uv run skills/book-scan/scripts/{script}.py --book={args.book} --pages {numbers} --force"
 
 
 def rebuild_guidance(args: argparse.Namespace, page_ids: list[str], *, ocr: str = "") -> str:

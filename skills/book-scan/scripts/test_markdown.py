@@ -30,7 +30,7 @@ NOTE = (
 
 def run_markdown(book: Path, code: int = 0, *args: str) -> dict:
     with redirect_stdout(io.StringIO()) as stdout:
-        result = markdown.main(["--book", book.name, "--books-dir", str(book.parent), *args])
+        result = markdown.main([f"--book={book.name}", "--books-dir", str(book.parent), *args])
     output = stdout.getvalue()
     assert result == code, output
     summary = json.loads(output)
@@ -294,16 +294,26 @@ def test_bad_inputs_preserve_existing_output() -> None:
         assert summary["output"] is None and summary["md_bytes"] == summary["figures"] == 0
         assert summary["error"] == (
             "ページの入力を確認できないため Markdown を書き出せません。"
-            "uv run skills/book-scan/scripts/correct.py --book sample --pages 0003,0006 --force "
+            "uv run skills/book-scan/scripts/correct.py --book=sample --pages 0003,0006 --force "
             "から作り直してください。その後、ocr.py と rebuild.py も実行してください。"
-            "ocr.py からやり直し、uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0004,0005,0007 "
+            "ocr.py からやり直し、uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0004,0005,0007 "
             "--force で作り直してください。"
-            "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002,0008 --force "
+            "uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0001,0002,0008 --force "
             "で作り直してください。markdown と同じ --books-dir を付けてください。"
         )
         assert md.read_bytes() == b"original markdown\n"
         assert list(figure.parent.iterdir()) == [figure]
         assert figure.read_bytes() == b"original figure"
+
+
+def test_repair_guidance_for_book_id_starting_with_hyphen() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "-sample"
+        make_page(book, "0001L", [], mode=None)
+
+        summary = run_markdown(book, 1)
+        assert summary["missing"] == ["0001L"]
+        assert "uv run skills/book-scan/scripts/rebuild.py --book=-sample --pages 0001 --force" in summary["error"]
 
 
 def test_figure_ocr_when_image_is_missing() -> None:
@@ -382,6 +392,7 @@ if __name__ == "__main__":
     test_page_continuations()
     test_fallback_and_unreadable_response()
     test_bad_inputs_preserve_existing_output()
+    test_repair_guidance_for_book_id_starting_with_hyphen()
     test_figure_ocr_when_image_is_missing()
     test_figure_cleanup_and_missing_image()
     test_ordered_pages_and_empty_book()
