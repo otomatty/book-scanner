@@ -371,7 +371,7 @@ def test_bad_inputs_preserve_existing_output() -> None:
             "--force で作り直してください。"
             "uv run skills/book-scan/scripts/rebuild.py --book=sample --pages 0001,0002,0008 --force "
             "で作り直してください。"
-            "元の実行で --no-haiku や --llm を指定していた場合は、同じ指定を付けてください。"
+            "元の実行で --no-haiku や --llm を指定していた場合は、rebuild.py に同じ指定を付けてください。"
             "markdown と同じ --books-dir を付けてください。"
         )
         assert md.read_bytes() == b"original markdown\n"
