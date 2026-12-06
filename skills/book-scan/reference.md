@@ -125,9 +125,9 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages 3,5 --for
 | `auto` | `ANTHROPIC_API_KEY` があれば API、次に `claude`、最後に `codex` の順に探す。キーが無効、コマンドが起動できない、未ログインなどの場合は次の経路へ進む。拒否、レート制限、通信や応答形式の失敗はそのページの結果として扱う |
 | `api` | `ANTHROPIC_API_KEY` を使って Anthropic API の Haiku を呼ぶ |
 | `claude-cli` | `claude` で Haiku を呼ぶ。API キーと認証トークンを子プロセスに渡さず、Claude Code のログインでサブスクリプションを使う |
-| `codex-cli` | `codex` を ChatGPT のログインで使う。Codex の既定のモデルを使うので、Haiku と結果が変わることがある |
+| `codex-cli` | `codex` を ChatGPT のログインで使う。Codex では Claude Haiku は使えず、Haiku の代わりに OpenAI のモデル（既定は Codex の既定のモデル）で同じ処理を行う。結果は Haiku と変わることがある |
 
-`BOOK_SCAN_CLAUDE_BIN` と `BOOK_SCAN_CODEX_BIN` で CLI の実行ファイルを指定できる。省略すると PATH で探す。`BOOK_SCAN_CODEX_MODEL` で Codex のモデルを指定できる。
+`BOOK_SCAN_CLAUDE_BIN` と `BOOK_SCAN_CODEX_BIN` で CLI の実行ファイルを指定できる。省略すると PATH で探す。`BOOK_SCAN_CODEX_MODEL` で Codex が使う OpenAI のモデルを指定できる。費用や利用枠を抑えるときは安いモデルを指定する。指定しなければ Codex の既定のモデルを使い、`usage.jsonl` の `model` は `codex-default` になる。
 
 CLI は専用の一時フォルダで起動し、渡した画像と文章で応答させる。Claude Code では道具を無効にする。Codex では道具を使わないよう指示し、シェルとウェブ検索を無効にする。利用者の設定やルールの読み込みを無効にし、読み取り専用で実行する。
 

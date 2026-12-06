@@ -39,7 +39,7 @@ description: iOCHOW S5 で紙の本を自動撮影し、補正、OCR、HTML の�
 
    - `.env` に `ANTHROPIC_API_KEY` があれば API を使う。API では費用がかかる。
    - API を使えなければ Claude Code（`claude`）のサブスクリプションを使う。
-   - Claude Code を使えなければ Codex（`codex`）のサブスクリプションを使う。
+   - Claude Code を使えなければ Codex（`codex`）のサブスクリプションを使う。Codex では Haiku ではなく OpenAI のモデルで同じ処理を行うので、結果が Haiku と変わることがある。
    - どの経路も使えなければ、新しく再現するページは画像のページにし、見た目の補正は行わない。
 
    サブスクリプションでは利用枠を使うと伝える。経路を固定するときは、例えば実行コマンドに `--llm claude-cli` を付けるか、利用者に `.env` へ `BOOK_SCAN_LLM=claude-cli` を書いてもらう。
