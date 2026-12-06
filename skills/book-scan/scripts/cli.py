@@ -13,7 +13,7 @@ from typing import NoReturn
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BOOK_ID_RE = re.compile(r"[0-9A-Za-z_-]+")
-PAGE_STEPS = {"correct", "ocr", "rebuild", "refine", "export", "issues"}
+PAGE_STEPS = {"correct", "ocr", "rebuild", "refine", "export", "issues", "markdown"}
 
 
 def resolve_books_dir(arg: str | None) -> Path:

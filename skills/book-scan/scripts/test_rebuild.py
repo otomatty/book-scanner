@@ -79,6 +79,7 @@ def test_render_haiku() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 2456, 3720, {6: ("0001L-fig1.jpg", 10.26)}, notes)
     assert '<meta name="page-size-mm" content="209.9 317.9">' in html
     assert '<meta name="rebuild" content="haiku">' in html
+    assert rebuild._parse_rebuild_meta(html).haiku_response is None
     assert 'padding: 0.85mm 201.37mm 311.11mm 0.85mm; font-size: 2.39mm;' in html
     assert "line-height: 1.5;" in html
     assert 'line-height: ' not in html.split('<div class="page" style="', 1)[1].split('">', 1)[0]
@@ -756,13 +757,15 @@ def test_haiku_response() -> None:
             )
             assert html_path.with_suffix(".fallback.jpg").read_bytes().startswith(b"\xff\xd8")
             assert raw_path.read_bytes() == b' {"blocks": []}\n'
-            assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+            saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            assert saved_meta == {
                 "sent_width": 117, "sent_height": 234, "scale": 1.0,
                 "page_width": 117, "page_height": 234,
                 "model": "claude-haiku-5-5", "effort": "medium", "backend": "api",
                 "response_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
                 **_saved_input_hashes(book),
             }
+            assert rebuild._parse_rebuild_meta(html).haiku_response == saved_meta["response_sha256"]
             original_meta = meta_path.read_bytes()
             expected_effort = "high"
             for content, stop_reason, reason in [
@@ -1062,6 +1065,8 @@ def test_reuse_without_key() -> None:
         assert json.loads(saved.read_text(encoding="utf-8")) == data
         html = html_path.read_text(encoding="utf-8")
         assert '<meta name="rebuild" content="haiku">' in html
+        saved_meta = json.loads(saved.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        assert rebuild._parse_rebuild_meta(html).haiku_response == saved_meta["response_sha256"]
         assert re.search(r'<p class="li" data-block="\d+" data-orig="[\d.]+ [\d.]+" data-orig-x="[\d.]+">テスト</p>', html)
         assert "padding: 0.85mm" in html
         (figure_path,) = (book / "figures").glob("0001L-fig1-*.jpg")
