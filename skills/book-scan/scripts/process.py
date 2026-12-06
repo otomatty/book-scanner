@@ -45,6 +45,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--pages", type=page_spec, help="対象の撮影番号（例 1-3,5）。PDF は全ページ")
     parser.add_argument("--force", action="store_true", help="補正、OCR、HTML 再現、再現精度の測定をやり直す")
     parser.add_argument("--no-haiku", action="store_true", help="Haiku を使わず画像のページを作る（見た目は測定のみ）")
+    parser.add_argument("--no-export", action="store_true", help="PDF と Markdown の工程を飛ばす（本を閉じるときに作る）")
     parser.add_argument("--pdf-name", default="book.pdf", help="pdf/ に保存するファイル名（既定は book.pdf）")
     llm.add_llm_args(parser)
     args = parser.parse_args(argv)
@@ -106,6 +107,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         # Markdown は副産物なので、失敗しても PDF と確認の一覧が残るよう最後に作る。
         ("markdown", markdown.main, book_args),
     )
+    if args.no_export:
+        steps = tuple(item for item in steps if item[0] not in ("export", "markdown"))
     summaries = {}
     progress, warnings = [], []
     stopped_at = error = None
@@ -175,7 +178,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
             counts=summaries["issues"]["counts"],
             ledger=summaries["issues"].get("ledger", {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}),
         )
-    if stopped_at is None:
+    if stopped_at is None and "markdown" in summaries:
         details["markdown"] = summaries["markdown"]["output"]
 
     # 共通 CLI が pages を付けるのは個別工程のため、process の対象ページを補う。

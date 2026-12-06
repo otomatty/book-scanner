@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -48,6 +49,13 @@ def issues(path):
         {"page": "0007", "items": [{"kind": "blur"}]},
         {"page": "0008", "items": [], "info": [{"kind": "example"}]},
     ]})
+
+
+@pytest.fixture(autouse=True)
+def no_real_process(monkeypatch):
+    # 実際の process.py は動かさない。何もしない子プロセスに差し替える。
+    monkeypatch.setattr(app, "build_command", lambda book, books_dir, pages=None: [
+        sys.executable, "-c", "print('{\"ok\": true}')"])
 
 
 @pytest.fixture
@@ -544,3 +552,219 @@ def test_cli_summary(tmp_path, monkeypatch, capsys):
     assert summary["sessions"] == [] and summary["stopped_by"] == "timeout"
     assert app.main([*argv, "--book", "valid", "--max-seconds", "nan"]) == 2
     assert json.loads(capsys.readouterr().out)["book"] == "valid"
+
+
+FAKE_PROCESS = r"""
+import json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+mode = os.environ.get("FAKE_MODE", "ok")
+gate = os.environ.get("FAKE_GATE")
+if gate:
+    while not os.path.exists(gate):
+        time.sleep(0.01)
+if mode == "sleep":
+    print("[process] correct: 1 ページ", file=sys.stderr, flush=True)
+    time.sleep(60)
+steps = ["correct", "ocr", "rebuild", "refine", "ledger", "issues"]
+for step in steps:
+    print(f"[process] {step}: 1 ページ（済み 0）", file=sys.stderr, flush=True)
+    if mode == "fail" and step == "ocr":
+        print(json.dumps({"ok": False, "stopped_at": "rebuild", "error": "rebuild で止まりました: 失敗しました"}))
+        sys.exit(1)
+    if step == os.environ.get("FAKE_PAUSE"):
+        time.sleep(0.3)
+print(json.dumps({"ok": True, "stopped_at": None}))
+"""
+
+
+@pytest.fixture
+def fake_process(tmp_path, monkeypatch):
+    script = tmp_path / "fake_process.py"
+    script.write_text(FAKE_PROCESS, encoding="utf-8")
+    log = tmp_path / "calls.log"
+    monkeypatch.setenv("FAKE_LOG", str(log))
+
+    def command(book, books_dir, pages=None):
+        argv = [sys.executable, str(script), "--book", book, "--books-dir", str(books_dir)]
+        return argv + (["--pages", ",".join(pages), "--no-export"] if pages is not None else [])
+
+    def calls():
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    return SimpleNamespace(command=command, calls=calls, gate=tmp_path / "gate")
+
+
+def wait_until(condition, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "待ち時間を超えました"
+        time.sleep(0.01)
+
+
+def make_processor(tmp_path, fake, warnings=None):
+    warnings = [] if warnings is None else warnings
+    return app.Processor("one", tmp_path, command=fake.command, warn=warnings.append), warnings
+
+
+def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002", "0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert processor.status()["batch"] == ["0001", "0002"] and processor.status()["step"] == "correct"
+    # 実行中に来た撮影は次のバッチ。実行中のバッチの撮影も、もう一度来たら入れる。
+    processor.enqueue(["0003", "0002", "0003"])
+    assert processor.status()["queued"] == ["0003", "0002"]
+    fake_process.gate.touch()
+    wait_until(lambda: processor.status()["done_batches"] == 2)
+    first, second = fake_process.calls()
+    assert first[:4] == ["--book", "one", "--books-dir", str(tmp_path)]
+    assert first[4:] == ["--pages", "0001,0002", "--no-export"]
+    assert second[4:] == ["--pages", "0003,0002", "--no-export"]
+    status = processor.status()
+    assert status == {"running": False, "step": None, "batch": [], "queued": [], "done_batches": 2,
+                      "failed_batches": 0, "last_error": None}
+    assert warnings == [] and processor.close(5) == 0
+
+
+def test_processor_reads_steps(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "ocr")
+    processor, _ = make_processor(tmp_path, fake_process)
+    seen = []
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["done_batches"] == 1 or seen.append(processor.status()["step"]))
+    # ocr の行のあとは、いまの工程が rebuild になる。
+    assert "rebuild" in seen and "correct" in seen and "export" not in seen
+    assert processor.close(5) == 0
+
+
+def test_processor_failure_is_not_repeated(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    time.sleep(0.2)
+    status = processor.status()
+    assert status["last_error"] == "rebuild で止まりました: 失敗しました" and status["queued"] == []
+    assert len(fake_process.calls()) == 1 and status["done_batches"] == 0
+    assert warnings == ["裏の処理が rebuild で止まりました: 失敗しました"]
+    assert "/" not in warnings[0]
+    processor.close(5)
+
+
+def test_processor_failure_without_summary(tmp_path, monkeypatch):
+    command = lambda book, books_dir, pages=None: [sys.executable, "-c", "import sys; sys.exit(3)"]
+    warnings = []
+    processor = app.Processor("one", tmp_path, command=command, warn=warnings.append)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    assert "終了コード 3" in processor.status()["last_error"] and len(warnings) == 1
+    processor.close(5)
+
+
+def test_processor_finalize_once(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.finalize()
+    processor.finalize()
+    fake_process.gate.touch()
+    wait_until(lambda: processor.status()["done_batches"] == 2)
+    time.sleep(0.2)
+    first, full = fake_process.calls()
+    assert "--pages" in first and full == ["--book", "one", "--books-dir", str(tmp_path)]
+    assert "--no-export" not in full and processor.status()["done_batches"] == 2
+    processor.close(5)
+
+
+def test_processor_close_terminates(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep")
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["step"] == "ocr")
+    processor.enqueue(["0003"])
+    started = time.monotonic()
+    assert processor.close(0.3) == 3
+    assert time.monotonic() - started < 8
+    assert not processor.status()["running"] and processor.proc is None
+    assert warnings == [] and processor.status()["failed_batches"] == 0
+    processor.enqueue(["0004"])
+    assert processor.status()["queued"] == ["0003"] or processor.status()["queued"] == []
+
+
+def test_app_feeds_processor(tmp_path, fake_process, monkeypatch):
+    camera = FakeCamera()
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(camera),
+                      process_command=fake_process.command)
+    path = tmp_path / "one"
+    # 前回の残り（HTML がない）は読書の開始で入る。
+    add_page(path, "0005", "5", PRIOR)
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "Detector", lambda c: FakeDetector(itertools.chain(
+        [FakeDecision("ready", capture=True)], itertools.repeat(FakeDecision("ready")))))
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    try:
+        library.start("one", "reading")
+        wait_for_shots(library.active.scanner, 1)
+        wait_until(lambda: library.processing("one")["queued"] or library.processing("one")["done_batches"])
+        assert library.reading_status()["processing"] is not None
+        library.stop()
+        wait_until(lambda: library.processing("one")["done_batches"] >= 1 and not library.processing("one")["running"]
+                   and not library.processing("one")["queued"])
+        pages = {page for call in fake_process.calls() for page in call[call.index("--pages") + 1].split(",")}
+        assert pages == {"0005", "0001"}
+        assert library.shelf()["books"][0]["processing"] is not None
+        assert library.close_data("one")["processing"] is not None
+        before = len(fake_process.calls())
+        session = library.history(path)[-1]["session"]
+        library.close_done("one", session)
+        wait_until(lambda: len(fake_process.calls()) == before + 1)
+        assert "--pages" not in fake_process.calls()[-1]
+    finally:
+        library.quit("test")
+        library.shutdown()
+
+
+def camera_factory(camera):
+    return lambda: camera
+
+
+def test_app_feed_uses_file_name_difference(tmp_path):
+    library = app.App(tmp_path, book="one")
+    queued = []
+    library.processor("one").enqueue = queued.append
+    scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
+    reading = SimpleNamespace(id="one", scanner=scanner, fed=set())
+    library.feed(reading)
+    library.feed(reading)
+    assert queued == [["0001", "0002"]]
+    # 撮り直しで 0002 が消え、また同じ番号で撮れたら、もう一度入れる。
+    scanner.shots = [{"file": "0001.jpg"}]
+    library.feed(reading)
+    scanner.shots = [{"file": "0001.jpg"}, {"file": "0002.jpg"}]
+    library.feed(reading)
+    assert queued == [["0001", "0002"], ["0002"]]
+
+
+def test_shutdown_closes_processors(tmp_path):
+    library = app.App(tmp_path, book="one")
+    seen = []
+
+    class Fake:
+        def close(self, timeout):
+            seen.append(timeout)
+            return 4
+
+        def status(self):
+            return {"running": False}
+
+    library.processors["one"] = Fake()
+    library.quit("test")
+    library.shutdown()
+    assert seen == [60]
+    assert library.warnings == ["裏の処理が 4 枚分残りました。次に開いたときか process.py で処理できます"]
+    assert library.processing_summary() == {"one": {"running": False}}

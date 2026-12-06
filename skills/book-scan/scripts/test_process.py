@@ -84,6 +84,30 @@ class ProcessTest(unittest.TestCase):
     def read_log(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
 
+    def test_no_export_skips_export_and_markdown(self):
+        code, summary, stderr = self.invoke(self.base_args + ["--pages", "1-3", "--no-export"])
+        self.assertEqual(code, 0)
+        page_args = self.base_args + ["--pages", "1-3"]
+        self.assertEqual(self.calls, [
+            ("correct", page_args), ("ocr", page_args), ("rebuild", page_args), ("refine", page_args),
+            ("ledger", self.base_args + ["check"]),
+            ("issues", page_args + ["--pdf-name", "book.pdf"]),
+        ])
+        self.assertEqual([line.split(":")[0] for line in stderr if line.startswith("[process]")], [
+            "[process] correct", "[process] ocr", "[process] rebuild", "[process] refine",
+            "[process] ledger", "[process] issues",
+        ])
+        self.assertTrue(summary["ok"])
+        self.assertIsNone(summary["stopped_at"])
+        self.assertNotIn("pdf", summary)
+        self.assertNotIn("markdown", summary)
+        self.assertEqual(summary["review"], "review.json")
+        self.assertEqual([row["step"] for row in summary["steps"]],
+                         ["correct", "ocr", "rebuild", "refine", "ledger", "issues"])
+        self.assertEqual(summary["fallback_pages"], ["0001L"])
+        record, = self.read_log()
+        self.assertEqual(record["summary"], summary)
+
     def test_all_steps_and_append_log(self):
         flags = ["--pages", "1-3,5", "--force", "--no-haiku", "--pdf-name", "custom.pdf"]
         code, summary, stderr = self.invoke(self.base_args + flags)

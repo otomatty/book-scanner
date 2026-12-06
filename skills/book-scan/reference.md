@@ -150,6 +150,7 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID place --shot 0051 
 | `--force` | 補正、OCR、HTML の再現、見た目の測定をやり直す。通常は既存の結果を再利用する |
 | `--llm claude-cli` | HTML の再現と見た目の補正で使う経路を固定する。[Haiku の呼び出し経路](#haiku-の呼び出し経路) を参照する |
 | `--no-haiku` | Haiku を呼ばず、新たに再現するページを画像のページにする。見た目の工程は測定だけ行う。既存の HTML も画像のページとして作り直すときは `--force` を併用する |
+| `--no-export` | `export` と `markdown` の工程を飛ばす。`app.py` が読書中に裏で流すときに使う。要約に `pdf` と `markdown` は出ない |
 | `--pdf-name scan.pdf` | 本の `pdf/` に別名で出力する。ファイル名だけを渡す。既定は `book.pdf` |
 
 `--pages` を付けずに `--force` を使うと全ページをやり直し、全ページ分の API 費用またはサブスクリプションの利用枠を使う。ふつうは `--pages` で対象を絞る。
