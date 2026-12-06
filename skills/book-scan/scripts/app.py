@@ -1006,6 +1006,9 @@ class App:
         self.last_book = None
         self.last_capture = None
         self.pagenum_threads = []
+        # 撮り直しの世代（本, 撮影）。古い読み取りが新しい画像の結果を上書きしないための番号。
+        self.retake_generation = {}
+        self.retake_lock = threading.Lock()
         self.raw_cache = {}
         self.raw_cache_lock = threading.Lock()
         self.error = None
@@ -1255,9 +1258,13 @@ class App:
             capture.publish_no_overwrite(raw / f"{new}.jpg", raw / f"{old}.jpg")
             swapped = True
             pages = [row["page"] for row in ledger.load(path)["derived"]["pages"] if row["shot"] == old]
-            ledger.record_retake(path, old)
-            ledger.ensure_shot(path, old, [], session=scanner.session)
-            ledger.remove_shot(path, new)
+            with self.retake_lock:
+                ledger.record_retake(path, old)
+                ledger.ensure_shot(path, old, [], session=scanner.session)
+                ledger.remove_shot(path, new)
+                key = (path.name, old)
+                generation = self.retake_generation.get(key, 0) + 1
+                self.retake_generation[key] = generation
         except Exception as exc:
             # 戻せるところまで戻す（撮った新しい画像は N の番号に残す）。
             try:
@@ -1292,7 +1299,7 @@ class App:
         except OSError as exc:
             self.warnings.append(f"確認の判定を消せませんでした（{cli.safe_message(exc)}）")
         processor.enqueue([old])
-        thread = threading.Thread(target=self._read_page_numbers, args=(path, old), daemon=True)
+        thread = threading.Thread(target=self._read_page_numbers, args=(path, old, generation), daemon=True)
         self.pagenum_threads.append(thread)
         thread.start()
         with reading.result_lock:
@@ -1310,9 +1317,16 @@ class App:
             if len(kept) != len(pages):
                 write_json(file, {"version": 1, "pages": kept})
 
-    def _read_page_numbers(self, path, shot):
+    def _read_page_numbers(self, path, shot, generation):
         try:
-            pagenum.read_shot(path, shot, pagenum.LlmReader(usage_path=path / "usage.jsonl"))
+            reader = pagenum.LlmReader(usage_path=path / "usage.jsonl")
+            sides, readings, unavailable = pagenum._read_capture(path, shot, reader)
+            # 確認と書き込みは同じ鍵の中で行う。新しい撮り直しがあれば、この結果は捨てる。
+            with self.retake_lock:
+                if self.retake_generation.get((path.name, shot), 0) == generation:
+                    pagenum._record_capture(path, shot, sides, readings, session=None)
+            if unavailable is not None:
+                raise unavailable
         except pagenum.ReaderUnavailable:
             self.warnings.append("撮り直した見開きのページ番号の読み取りは使えませんでした。処理のあとで確かめます")
         except Exception:

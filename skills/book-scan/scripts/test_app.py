@@ -1281,7 +1281,8 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
         "version": 1, "pages": {"0001": {"decision": "retake"}, "0001R": {"decision": "ok"},
                                  "0002": {"decision": "ok"}}})
     reads = []
-    monkeypatch.setattr(pagenum, "read_shot", lambda book, shot, reader: reads.append((book, shot, reader)))
+    monkeypatch.setattr(pagenum, "_read_capture",
+                        lambda book, shot, reader: reads.append((book, shot, reader)) or ([], {}, None))
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("moving"),
         FakeDecision("stable", capture=True)))
@@ -2253,8 +2254,9 @@ def test_shutdown_waits_for_retake_page_number_reading(capture_app, monkeypatch)
     def slow(book, shot, reader):
         started.set()
         release.wait(10)
+        return [], {}, None
 
-    monkeypatch.setattr(pagenum, "read_shot", slow)
+    monkeypatch.setattr(pagenum, "_read_capture", slow)
     monkeypatch.setattr(app, "PAGENUM_JOIN_TIMEOUT", 0.3)
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("moving"), FakeDecision("stable", capture=True)))
@@ -2366,3 +2368,34 @@ def test_interrupted_shots_reads_in_flight_and_pending_under_one_lock(tmp_path, 
     processor.running = False
     processor.batch = []
     assert library.interrupted_shots("one") == ["0001"]
+
+
+def test_stale_page_number_reading_is_discarded(tmp_path, monkeypatch):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    gate, started = threading.Event(), threading.Event()
+    recorded = []
+
+    def read(book, shot, reader):
+        if not recorded and not started.is_set():
+            started.set()
+            gate.wait(10)
+            return ["L"], {"L": "old"}, None
+        return ["R"], {"R": "new"}, None
+
+    monkeypatch.setattr(pagenum, "LlmReader", lambda **kwargs: None)
+    monkeypatch.setattr(pagenum, "_read_capture", read)
+    monkeypatch.setattr(pagenum, "_record_capture",
+                        lambda book, shot, sides, readings, session=None: recorded.append(readings))
+    library.retake_generation[("one", "0001")] = 1
+    first = threading.Thread(target=library._read_page_numbers, args=(path, "0001", 1))
+    first.start()
+    assert started.wait(5)
+    library.retake_generation[("one", "0001")] = 2
+    library._read_page_numbers(path, "0001", 2)
+    gate.set()
+    first.join(5)
+    assert recorded == [{"R": "new"}]
+    # 世代が同じなら書かれる。
+    library._read_page_numbers(path, "0001", 2)
+    assert recorded == [{"R": "new"}, {"R": "new"}]
