@@ -719,7 +719,7 @@ def test_replay_retries_until_quality_improves() -> None:
         assert ok
         (rec / "1.jpg").write_bytes(jpeg.tobytes())
         rows = [
-            {"i": i, "t": (i - 1) * 0.125, "file": "1.jpg", "capture": i == 6}
+            {"i": i, "t": (i - 1) * 0.125, "file": "1.jpg", "capture": i == 3}
             for i in range(1, 57)
         ]
         rows.extend({"event": "quality", "i": i, "blur": blur} for i, blur in ((6, 0.3), (22, 0.31), (38, 0.0)))
@@ -780,13 +780,13 @@ def test_replay_recorded_shot_comes_only_from_quality_events() -> None:
             assert ok
             (rec / f"{index}.jpg").write_bytes(jpeg.tobytes())
         rows = [
-            {"i": i, "t": (i - 1) * 0.125, "file": f"{number}.jpg", "capture": False}
+            {"i": i, "t": (i - 1) * 0.125, "file": f"{number}.jpg", "capture": i == 3}
             for i, number in enumerate([1] * 12 + [2] * 8 + [1] * 8, 1)
         ]
         rows.extend((
             {"event": "quality", "i": 1, "shot": "9999", "blur": 0.2},
             {"event": "quality", "i": 3, "shot": "0012", "blur": 0.4},
-            {"event": "quality", "i": 7, "blur": 0.0},
+            {"event": "quality", "i": 7, "shot": "0013", "blur": 0.0},
         ))
         (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
@@ -795,10 +795,66 @@ def test_replay_recorded_shot_comes_only_from_quality_events() -> None:
         assert all(summary[name] for name in groups)
         for name in groups:
             for row in summary[name]:
-                assert row["recorded_shot"] == ("0012" if row["shot"] == "0001" else None)
+                assert row["recorded_shot"] == ("0012" if row["shot"] == "0001" else None), (name, row)
         assert summary["replacements"][0]["shot"] == "0001"
         assert any(row["shot"] == "0002" and row["recorded_shot"] is None for row in summary["quality"])
         assert all(row["recorded_shot"] != "9999" for name in groups for row in summary[name])
+        assert all(row["recorded_shot"] != "0013" for name in groups for row in summary[name])
+
+
+def test_replay_recorded_shot_not_mapped_from_candidate_frames() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "config.json").write_text(
+            '{"still_s": 0.25, "improve_interval_s": 0.5, "improve_retry_s": 0.5}', encoding="utf-8"
+        )
+        ok, jpeg = cv2.imencode(".jpg", page(1))
+        assert ok
+        (rec / "1.jpg").write_bytes(jpeg.tobytes())
+        # 再生は 3 フレーム目で撮影し、7・11 フレーム目は候補にする。録画は 11 フレーム目で別の撮影をした。
+        rows = [
+            {"i": i, "t": (i - 1) * 0.125, "file": "1.jpg", "capture": i == 11}
+            for i in range(1, 13)
+        ]
+        rows.append({"event": "quality", "i": 11, "shot": "0005", "blur": 0.1})
+        (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        summary = detect.replay(rec)
+        assert any(row["i"] == 11 for row in summary["candidates"])
+        assert summary["quality"]
+        for name in ("quality", "candidates", "matches", "replacements"):
+            assert all(row["recorded_shot"] is None for row in summary[name])
+
+
+def test_replay_batch_config_makes_no_candidates() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "config.json").write_text(
+            '{"still_s": 0.25, "improve_interval_s": 0.5, "improve_retry_s": 0.5,'
+            ' "ledger_candidates": 0, "improve_max": 0}', encoding="utf-8",
+        )
+        ok, jpeg = cv2.imencode(".jpg", page(1))
+        assert ok
+        (rec / "1.jpg").write_bytes(jpeg.tobytes())
+        rows = [{"i": i, "t": (i - 1) * 0.125, "file": "1.jpg", "capture": i == 3} for i in range(1, 41)]
+        (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        summary = detect.replay(rec)
+        assert summary["captures"] and summary["candidates"] == [] and summary["replacements"] == []
+
+
+def test_same_spread() -> None:
+    config = detect.Config()
+    first, second = page(1), page(2)
+    assert detect.same_spread(first, first.copy(), config)
+    assert not detect.same_spread(first, second, config)
+    half = first.shape[1] // 2
+    composite = np.hstack([first[:, :half], second[:, half:]])
+    assert not detect.same_spread(composite, first, config)
+    assert not detect.same_spread(first, composite, config)
+    # 紙面がない側どうしは許す。片側だけ紙面があるときは許さない。
+    single = first.copy()
+    single[:, half:] = 0
+    assert detect.same_spread(single, single.copy(), config)
+    assert not detect.same_spread(single, first, config)
 
 
 if __name__ == "__main__":
@@ -838,4 +894,7 @@ if __name__ == "__main__":
     test_replay_retries_until_quality_improves()
     test_replay_replaces_features_with_accepted_candidate()
     test_replay_recorded_shot_comes_only_from_quality_events()
+    test_replay_recorded_shot_not_mapped_from_candidate_frames()
+    test_replay_batch_config_makes_no_candidates()
+    test_same_spread()
     print("OK")

@@ -49,6 +49,7 @@ except ImportError:
 SHOT_NAME = re.compile(r"[0-9]{4}\.jpg")
 RECORD_QUEUE_SIZE = 32
 PAGENUM_WAIT_S = 15
+INITIAL_FEATURE_RETRY_S = 0.2
 
 
 def json_text(value) -> str:
@@ -89,6 +90,7 @@ class PendingVisit:
 class ClearVisit:
     """保存キューで栞を最新の撮影に戻す。"""
     shot: str | None = None
+    at: str | None = None
 
 
 class Scanner:
@@ -122,6 +124,9 @@ class Scanner:
         # 再開時に最初に読み込む前の回の撮影。空になるか終了したら initial_features を立てる。
         self.initial_feature_names = set()
         self.initial_features = threading.Event()
+        self.initial_failed = set()
+        self.initial_retried = set()
+        self.initial_noted = False
         self.pagenum_unread = 0
         self.stop_event = threading.Event()
         self.done = threading.Event()
@@ -142,13 +147,17 @@ class Scanner:
         self.recent = deque()
         self.shots = []
         self.thumbs = {}
+        # 置き換え候補が同じ見開きかを確かめるための、現在の画像の縮小画像。
+        self.smalls = {}
         self.quality = {}
         self.improved = []
         self.candidates = 0
+        self.candidates_rejected = 0
         self.visits = []
         self.last_visit = None
         self.visit_pending = None
         self.clear_pending = False
+        # 解除に失敗した訪問の (撮影, 記録時刻)。記録時刻が違う新しい訪問は消さない。
         self.clear_targets = set()
         self.last_clear_request = -math.inf
         self.last_shot_name = None
@@ -244,26 +253,56 @@ class Scanner:
     def _load_features(self, names) -> None:
         try:
             for name in names:
+                done, ok = True, False
                 try:
-                    self._load_feature(name)
+                    ok = self._load_feature(name)
+                    if not ok and self._requeue_initial(name):
+                        done = False
                 finally:
-                    self._finish_initial(name)
+                    if done:
+                        self._finish_initial(name, ok)
         finally:
             # 停止などで抜けても、撮影開始を待つ側が待ちっぱなしにならないようにする。
             self.initial_features.set()
 
-    def _finish_initial(self, name: str) -> None:
+    def _requeue_initial(self, name: str) -> bool:
+        """最初の読み込みに失敗した名前を、一度だけ少し待ってから入れ直す。他の名前は待たせない。"""
         with self.changed:
+            if (
+                name not in self.initial_feature_names or name in self.initial_retried
+                or self.initial_features.is_set() or self.input_done or self.stop_event.is_set()
+            ):
+                return False
+            self.initial_retried.add(name)
+        timer = threading.Timer(INITIAL_FEATURE_RETRY_S, self._enqueue_retry, args=(name,))
+        timer.daemon = True
+        timer.start()
+        return True
+
+    def _enqueue_retry(self, name: str) -> None:
+        with self.changed:
+            if not self.input_done:
+                self.feature_requested.add(name)
+                self.feature_queue.append(name)
+                self.changed.notify_all()
+                return
+        self._finish_initial(name, False)
+
+    def _finish_initial(self, name: str, ok: bool = True) -> None:
+        with self.changed:
+            if not ok:
+                self.initial_failed.add(name)
             self.initial_feature_names.discard(name)
             if not self.initial_feature_names:
                 self.initial_features.set()
 
-    def _load_feature(self, name: str) -> None:
+    def _load_feature(self, name: str) -> bool:
+        """前の回の撮影の特徴を読み込む。add_known まで進めたら True、画像を読めなければ False。"""
         image = self._read_shot(name)
         if image is None:
             with self.changed:
                 self.feature_requested.discard(name)
-            return
+            return False
         small = detect.downscale(image)
         features = detect.describe_page(small, self.config)
         metrics, _, _ = detect.frame_features(small, self.config)
@@ -275,6 +314,7 @@ class Scanner:
             if name not in self.quality:
                 self.quality[name] = quality
                 self.detector.set_needs_better(name, not quality["good"])
+        return True
 
     def _ledger_status(self) -> dict:
         worker = self.pagenum_worker
@@ -294,6 +334,27 @@ class Scanner:
             visits = list(self.save_queue)
             self.save_queue.clear()
         self._save_shots(visits, self.config)
+        self._retry_clears_on_stop()
+
+    def _retry_clears_on_stop(self) -> None:
+        """終了時に、解除できていない栞を一度だけ戻し直す。それでも失敗したら注意を残す。"""
+        with self.changed:
+            if self.error is not None:
+                return
+            items = []
+            if self.clear_pending and self.last_visit is None:
+                items.append(ClearVisit())
+            self._prune_clear_targets()
+            items.extend(
+                ClearVisit(name, at)
+                for name, at in sorted(self.clear_targets, key=lambda target: (target[0], target[1] or ""))
+            )
+            if not items:
+                return
+        self._save_shots(items, self.config)
+        with self.changed:
+            if (self.clear_pending and self.last_visit is None) or self.clear_targets:
+                self.notes.append("栞を最新の撮影に戻せませんでした。次の撮影で直ります")
 
     def status(self) -> dict:
         with self.changed:
@@ -343,6 +404,7 @@ class Scanner:
                 "retaken": list(self.retaken),
                 "improved": list(self.improved),
                 "candidates": self.candidates,
+                "candidates_rejected": self.candidates_rejected,
                 "visits": list(self.visits),
                 "warnings": [*warnings, *ledger["messages"]],
                 "ledger": ledger,
@@ -386,6 +448,7 @@ class Scanner:
                 (self.raw_dir / filename).rename(destination)
                 self.shots.pop()
                 del self.thumbs[filename]
+                self.smalls.pop(Path(filename).stem, None)
                 saved = filename
             name = Path(filename).stem
             remaining = [
@@ -396,7 +459,7 @@ class Scanner:
             self.save_queue.clear()
             self.save_queue.extend(remaining)
             if self.ledger is not None and self.ledger.get("visit", {}).get("shot") == name:
-                self.save_queue.append(ClearVisit(name))
+                self.save_queue.append(ClearVisit(name, self.ledger["visit"].get("at")))
                 self.last_clear_request = self._elapsed()
                 self.changed.notify_all()
             if self.last_visit is not None and self.last_visit.name == name:
@@ -496,14 +559,20 @@ class Scanner:
         while not self.stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                with self.changed:
-                    self.notes.append(
-                        "前の回の撮影の照合の準備が間に合わないまま撮影を始めました。"
-                        "同じ見開きをもう一度撮った場合は撮り直しで取り消してください"
-                    )
+                self._note_initial_features(timed_out=True)
                 return
             if self.initial_features.wait(min(0.1, remaining)):
+                self._note_initial_features(timed_out=False)
                 return
+
+    def _note_initial_features(self, *, timed_out: bool) -> None:
+        with self.changed:
+            if (timed_out or self.initial_failed) and not self.initial_noted:
+                self.initial_noted = True
+                self.notes.append(
+                    "前の回の撮影の照合の準備が間に合わないまま撮影を始めました。"
+                    "同じ見開きをもう一度撮った場合は撮り直しで取り消してください"
+                )
 
     def _update_attention(self, t: float) -> None:
         active = set(self.warnings) & {"edge", "dark"}
@@ -669,6 +738,7 @@ class Scanner:
                         self.shots.append(shot.info)
                         self.thumbs[filename] = thumbnail
                         name = f"{index:04d}"
+                        self.smalls[name] = shot.small
                         self.quality[name] = quality
                         self.detector.set_needs_better(name, not quality["good"])
                         self._record_quality(shot, name, blur, quality, replaced=False)
@@ -743,11 +813,13 @@ class Scanner:
     def _prune_clear_targets(self) -> None:
         if self.ledger is None:
             return
-        visit = self.ledger.get("visit", {}).get("shot")
-        if visit is None:
-            self.clear_targets.clear()
-        else:
-            self.clear_targets.intersection_update((visit,))
+        visit = self.ledger.get("visit", {})
+        current = visit.get("shot"), visit.get("at")
+        # 現在の訪問と別の訪問（同じ番号の新しい訪問を含む）への解除は不要。
+        self.clear_targets = {
+            (shot, at) for shot, at in self.clear_targets
+            if (shot, at) == current or (at is None and shot == current[0])
+        }
 
     def _retry_clears(self, t: float) -> None:
         """解除の失敗を、状態にかかわらず 5 秒ごとに入れ直す。"""
@@ -763,21 +835,21 @@ class Scanner:
                 self.visit_pending = None
                 self.clear_pending = False
                 requested = True
-        for name in sorted(self.clear_targets):
-            self.save_queue.append(ClearVisit(name))
+        for name, at in sorted(self.clear_targets, key=lambda target: (target[0], target[1] or "")):
+            self.save_queue.append(ClearVisit(name, at))
             requested = True
         if requested:
             self.last_clear_request = t
 
     def _clear_visit(self, item: ClearVisit) -> None:
         try:
-            data = page_ledger.clear_visit(self.book_dir, shot=item.shot)
+            data = page_ledger.clear_visit(self.book_dir, shot=item.shot, at=item.at)
         except OSError:
             with self.changed:
                 if item.shot is None:
                     self.clear_pending = True
                 else:
-                    self.clear_targets.add(item.shot)
+                    self.clear_targets.add((item.shot, item.at))
                 self.changed.notify_all()
             return
         except ValueError:
@@ -788,7 +860,7 @@ class Scanner:
             if item.shot is None:
                 self.clear_pending = False
             else:
-                self.clear_targets.discard(item.shot)
+                self.clear_targets.discard((item.shot, item.at))
 
     @staticmethod
     def _thumbnail(small: np.ndarray) -> bytes:
@@ -829,9 +901,24 @@ class Scanner:
 
         replaced = False
         if detect.better(quality, old, config):
-            replaced = self._replace_candidate(shot, destination, blur, quality, old, config)
+            if self._same_spread(name, shot.small, config):
+                replaced = self._replace_candidate(shot, destination, blur, quality, old, config)
+            else:
+                with self.changed:
+                    self.candidates_rejected += 1
         with self.changed:
             self._record_quality(shot, name, blur, quality, replaced=replaced)
+
+    def _same_spread(self, name: str, small: np.ndarray, config) -> bool:
+        """候補のフレームが、いまの画像と見開きの全体で同じかを確かめる。"""
+        with self.changed:
+            current = self.smalls.get(name)
+        if current is None:
+            image = self._read_shot(name)
+            if image is None:
+                return False
+            current = detect.downscale(image)
+        return detect.same_spread(small, current, config)
 
     @staticmethod
     def _replace_with_retry(source: Path, destination: Path) -> None:
@@ -884,6 +971,7 @@ class Scanner:
                                         improved=info.get("improved", 0) + 1)
                             break
                     self.thumbs[filename] = thumbnail
+                    self.smalls[shot.replace] = shot.small
                     self.improved.append({
                         "file": filename, "from": old["score"], "to": quality["score"],
                         "blur_from": old["blur"], "blur_to": quality["blur"],
@@ -1295,10 +1383,10 @@ def make_detector(config: detect.Config, mode: str) -> tuple[detect.Detector, de
 
     batch は直近 dedupe_window 枚との照合と新規撮影だけを行う。追加の照合
     （台帳の候補、この回の古い撮影）をしないよう ledger_candidates を 0 にし、
-    候補の撮影と置き換えも行わない。記録する設定も実際の値にして replay で再現できるようにする。
+    候補の撮影と置き換えも行わない（improve_max を 0 にする）。記録する設定も実際の値にして replay で再現できるようにする。
     """
     if mode == "batch":
-        config = replace(config, ledger_candidates=0)
+        config = replace(config, ledger_candidates=0, improve_max=0)
     return detect.Detector(config, improve=mode != "batch"), config
 
 

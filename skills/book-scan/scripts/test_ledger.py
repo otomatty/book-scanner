@@ -363,7 +363,8 @@ def test_record_visit_and_remove_shot() -> None:
         assert "visit" not in ledger.load(book)
 
         data = ledger.record_visit(book, "0001", session=_AT)
-        assert data["visit"] == {"shot": "0001", "at": data["updated_at"], "latest": "0002", "session": _AT}
+        assert data["visit"] == {"shot": "0001", "at": data["visit"]["at"], "latest": "0002", "session": _AT}
+        assert "." in data["visit"]["at"]
         assert ledger.bookmark(book) == {
             "shot": "0001", "page": "0001", "number": 24, "label": "24", "next_label": "25", "visited": True,
         }
@@ -375,6 +376,27 @@ def test_record_visit_and_remove_shot() -> None:
         assert "visit" not in ledger.remove_shot(book, "0001")
         assert "visit" not in ledger.load(book)
         assert not ledger.bookmark(book)["visited"]
+
+
+def test_clear_visit_matches_shot_and_time() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        ledger.ensure_shot(book, "0001", ["L"])
+        ledger.ensure_shot(book, "0002", ["L"])
+        first = ledger.record_visit(book, "0001")["visit"]
+        assert "." in first["at"]
+        second = ledger.record_visit(book, "0001")["visit"]
+        assert second["at"] != first["at"]
+        # 古い訪問の時刻を指定した解除は、同じ番号の新しい訪問を消さない。
+        ledger.clear_visit(book, "0001", at=first["at"])
+        assert ledger.load(book)["visit"] == second
+        ledger.clear_visit(book, "0002", at=second["at"])
+        assert ledger.load(book)["visit"] == second
+        ledger.clear_visit(book, "0001", at=second["at"])
+        assert "visit" not in ledger.load(book)
+        ledger.record_visit(book, "0002")
+        ledger.clear_visit(book)
+        assert "visit" not in ledger.load(book)
 
 
 def test_record_retake_clears_only_matching_visit() -> None:
@@ -809,6 +831,7 @@ if __name__ == "__main__":
     test_retake_replaces_page_sides()
     test_sessions_and_bookmark_with_legacy_ledger()
     test_record_visit_and_remove_shot()
+    test_clear_visit_matches_shot_and_time()
     test_record_retake_clears_only_matching_visit()
     test_invalid_visit()
     test_visit_latest_can_precede_ledger_registration()

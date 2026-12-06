@@ -831,7 +831,7 @@ def record_visit(book_dir: Path, shot: str, *, session: str | None = None, lates
     if latest is not None and not _valid_shot(latest):
         raise ValueError("latest は 4 桁の撮影番号で指定してください")
 
-    def change(ledger: dict, now: str) -> None:
+    def change(ledger: dict, _unused: str) -> None:
         shots = ledger["shots"]
         if shot not in shots:
             raise ValueError(f"{shot} は台帳にありません")
@@ -840,15 +840,22 @@ def record_visit(book_dir: Path, shot: str, *, session: str | None = None, lates
         latest_shot = max(shots)
         if latest is not None:
             latest_shot = max(latest, latest_shot)
-        ledger["visit"] = {"shot": shot, "at": now, "session": session, "latest": latest_shot}
+        # 同じ撮影番号への訪問を区別できるよう、時刻はマイクロ秒まで記録する。
+        ledger["visit"] = {"shot": shot, "at": _now(timespec="microseconds"), "session": session, "latest": latest_shot}
 
     return _change(book_dir, change)
 
 
-def clear_visit(book_dir: Path, shot: str | None = None) -> dict:
-    """訪問を消す。撮影を指定した場合は、その撮影への訪問だけを消す。"""
-    def change(ledger: dict, _now: str) -> bool:
-        if shot is not None and ledger.get("visit", {}).get("shot") != shot:
+def clear_visit(book_dir: Path, shot: str | None = None, at: str | None = None) -> dict:
+    """訪問を消す。撮影を指定した場合は、その撮影への訪問だけを消す。
+
+    at を指定した場合は、記録時刻も一致する訪問だけを消す（同じ番号を再利用した新しい訪問を守る）。
+    """
+    def change(ledger: dict, _unused: str) -> bool:
+        visit = ledger.get("visit", {})
+        if shot is not None and visit.get("shot") != shot:
+            return False
+        if at is not None and visit.get("at") != at:
             return False
         return ledger.pop("visit", None) is not None
 

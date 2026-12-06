@@ -28,6 +28,7 @@ import ledger  # noqa: E402
 import pagenum  # noqa: E402
 import scan  # noqa: E402
 from test_cli import assert_summary
+from test_detect import page as detect_page
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
@@ -442,6 +443,61 @@ def test_attention():
         assert scanner.summary()["attention_counts"] == {"edge": 2, "dark": 1, "lost": 2}
 
 
+def assume_same_spread(test):
+    """間引いただけの乱数画像では見開きの照合ができないので、同じ見開きとして扱う。"""
+    def wrapped():
+        with patch.object(scan.detect, "same_spread", return_value=True):
+            test()
+
+    wrapped.__name__ = test.__name__
+    return wrapped
+
+
+def run_candidate_on_blurred(first, candidate):
+    """ぼけた first を撮影し、鮮明な candidate の候補が置き換えに使われるかを返す。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        detector = FakeDetector([
+            FakeDecision("captured", True), FakeDecision("captured", candidate="0001"),
+        ], small_shape=first.shape)
+        scanner.run(nullcontext([first, candidate]), detector, lambda image: image, scan.detect.Config())
+        assert scanner.error is None, scanner.error
+        result = scanner.summary()
+        assert result["candidates"] == 1
+        return result["improved"], result["candidates_rejected"], detector.replaced_features
+
+
+def test_candidate_of_another_spread_is_not_used():
+    sharp = detect_page(1)
+    blurred = cv2.GaussianBlur(sharp, (0, 0), 1.5)
+    half = sharp.shape[1] // 2
+    half_turned = np.hstack([sharp[:, :half], detect_page(2)[:, half:]])
+    improved, rejected, replaced = run_candidate_on_blurred(blurred, sharp)
+    assert len(improved) == 1 and rejected == 0 and len(replaced) == 1
+    # 片側だけ同じ（めくりかけ）のフレームは、鮮明でも置き換えに使わない。
+    improved, rejected, replaced = run_candidate_on_blurred(blurred, half_turned)
+    assert improved == [] and rejected == 1 and replaced == []
+
+
+def test_candidate_check_reads_earlier_session_shot():
+    sharp = detect_page(1)
+    blurred = cv2.GaussianBlur(sharp, (0, 0), 1.5)
+    for candidate, count in ((sharp, 1), (detect_page(3), 0)):
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+            scanner.raw_dir.mkdir()
+            # 前の回の撮影は縮小画像の 8 倍の大きさで保存されているものとして、読み直して縮小する。
+            earlier = cv2.resize(blurred, None, fx=8, fy=8, interpolation=cv2.INTER_LINEAR)
+            scan.capture.save_jpeg(earlier, scanner.raw_dir / "0012.jpg")
+            detector = FakeDetector(
+                [FakeDecision("same_page", candidate="0012")], small_shape=sharp.shape,
+            )
+            scanner.run(nullcontext([candidate]), detector, lambda image: image, scan.detect.Config())
+            assert scanner.error is None, scanner.error
+            result = scanner.summary()
+            assert len(result["improved"]) == count and result["candidates_rejected"] == 1 - count
+
+
 def quality_frames():
     rng = np.random.default_rng(4)
     gray = rng.integers(0, 256, (480, 640), dtype=np.uint8)
@@ -449,6 +505,7 @@ def quality_frames():
     return sharp, cv2.GaussianBlur(sharp, (0, 0), 4)
 
 
+@assume_same_spread
 def test_replace_with_better_candidate():
     sharp, blurred = quality_frames()
     for keep in (True, False):
@@ -494,6 +551,7 @@ def test_replace_with_better_candidate():
             assert quality[1]["score"] == improvement["to"] and quality[1]["blur"] == improvement["blur_to"]
 
 
+@assume_same_spread
 def test_replace_previous_shot():
     sharp, blurred = quality_frames()
     with tempfile.TemporaryDirectory() as tmp:
@@ -552,6 +610,7 @@ def test_loaded_blurry_shot_uses_short_retry_interval():
         assert scanner.detector.needs_better == [("0012", True)]
 
 
+@assume_same_spread
 def test_replace_keeps_original_during_failed_retries():
     sharp, blurred = quality_frames()
     with tempfile.TemporaryDirectory() as tmp:
@@ -583,6 +642,7 @@ def test_replace_keeps_original_during_failed_retries():
         assert detector.replaced_features == []
 
 
+@assume_same_spread
 def test_retake_discards_candidates():
     sharp, blurred = quality_frames()
     with tempfile.TemporaryDirectory() as tmp:
@@ -911,6 +971,90 @@ def test_return_to_last_shot_clears_visit_after_delayed_registration():
         assert bookmark["shot"] == "0002" and not bookmark["visited"]
 
 
+def test_stale_targeted_clear_keeps_newer_visit():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        ledger.ensure_shot(book, "0001", ["L"])
+        old_at = ledger.record_visit(book, "0001")["visit"]["at"]
+        # 同じ番号への新しい訪問が記録されたあとに、古い訪問への解除が届く。
+        scanner._update_ledger(ledger.record_visit(book, "0001"))
+        new_at = ledger.load(book)["visit"]["at"]
+        assert new_at != old_at
+        scanner._clear_visit(scan.ClearVisit("0001", old_at))
+        assert ledger.load(book)["visit"]["at"] == new_at
+        assert scanner.clear_targets == set()
+        scanner._clear_visit(scan.ClearVisit("0001", new_at))
+        assert "visit" not in ledger.load(book)
+
+        ledger.record_visit(book, "0001")
+        with patch.object(ledger, "clear_visit", side_effect=OSError("書けない")):
+            scanner._clear_visit(scan.ClearVisit("0001", old_at))
+        assert scanner.clear_targets == {("0001", old_at)}
+        scanner._update_ledger(ledger.load(book))
+        assert scanner.clear_targets == set()
+
+
+def test_stop_retries_pending_clears_once():
+    for fail in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            scanner.config = FakeConfig()
+            ledger.ensure_shot(book, "0001", ["L"])
+            scanner._update_ledger(ledger.record_visit(book, "0001"))
+            scanner.clear_pending = True
+            with patch.object(
+                ledger, "clear_visit", side_effect=OSError("書けない") if fail else ledger.clear_visit
+            ) as clear:
+                scanner._close_pagenum()
+                assert clear.call_count == 1
+            warning = "栞を最新の撮影に戻せませんでした。次の撮影で直ります"
+            assert (warning in scanner.notes) is fail
+            assert (warning in scanner.summary()["warnings"]) is fail
+            assert ("visit" in ledger.load(book)) is fail
+
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        ledger.ensure_shot(book, "0001", ["L"])
+        scanner._update_ledger(ledger.record_visit(book, "0001"))
+        scanner.clear_targets = {("0001", ledger.load(book)["visit"]["at"])}
+        scanner._close_pagenum()
+        assert "visit" not in ledger.load(book) and not scanner.clear_targets and not scanner.notes
+
+
+def test_initial_feature_read_failure_is_retried_once():
+    original = scan.Scanner._read_shot
+    for always_fail in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            make_resumed_book(book)
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            detector = FakeDetector([FakeDecision("no_book")])
+            reads = []
+
+            def read(self, name):
+                reads.append(name)
+                if always_fail or len(reads) == 1:
+                    return None
+                return original(self, name)
+
+            with patch.object(scan.Scanner, "_read_shot", read):
+                scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig(initial_feature_wait_s=5))
+            assert scanner.error is None, scanner.error
+            assert reads[:2] == ["0001", "0001"]
+            notes = [note for note in scanner.notes if "間に合わないまま" in note]
+            if always_fail:
+                assert len(notes) == 1 and scanner.initial_failed == {"0001"}
+                assert detector.known == []
+            else:
+                assert notes == [] and not scanner.initial_failed
+                assert detector.order[0] == ("add_known", "0001"), detector.order
+        assert always_fail or len(reads) == 2
+
+
 def test_return_to_last_shot_retries_failed_clear_after_five_seconds():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
@@ -926,11 +1070,11 @@ def test_return_to_last_shot_retries_failed_clear_after_five_seconds():
         scanner.detector = FakeDetector([FakeDecision("same_page", match="0001"), *([same_page] * 4)])
         clear_visit = ledger.clear_visit
 
-        def fail_once(book_dir, *, shot=None):
+        def fail_once(book_dir, *, shot=None, at=None):
             assert shot is None
             if clear.call_count == 1:
                 raise OSError("一時的に台帳を書けない")
-            return clear_visit(book_dir, shot=shot)
+            return clear_visit(book_dir, shot=shot, at=at)
 
         with (
             patch.object(scanner, "_elapsed", side_effect=[0.0, 1.0, 3.0, 5.99, 6.0]),
@@ -960,10 +1104,10 @@ def test_return_to_last_shot_retries_failed_clear_after_five_seconds():
 
 def test_failed_clear_retries_while_captured():
     def fail_once(clear_visit):
-        def wrapped(book_dir, *, shot=None):
+        def wrapped(book_dir, *, shot=None, at=None):
             if clear.call_count == 1:
                 raise OSError("一時的に台帳を書けない")
-            return clear_visit(book_dir, shot=shot)
+            return clear_visit(book_dir, shot=shot, at=at)
 
         return wrapped
 
@@ -1287,13 +1431,14 @@ def test_retake_does_not_clear_a_newer_visit_to_another_shot():
         for shot in ("0001", "0002", "0003"):
             ledger.ensure_shot(book, shot, ["L"])
         scanner._update_ledger(ledger.record_visit(book, "0002"))
+        visit_at = ledger.load(book)["visit"]["at"]
 
         scanner._process(image, small)
         assert ledger.load(book)["visit"]["shot"] == "0002"
         assert scanner.retake() == {"retaken": True, "count": 2}
         assert scanner.retake() == {"retaken": True, "count": 1}
         assert scanner.retaken == ["0003.jpg", "0002.jpg"]
-        assert list(scanner.save_queue) == [scan.PendingVisit("0001", "0003"), scan.ClearVisit("0002")]
+        assert list(scanner.save_queue) == [scan.PendingVisit("0001", "0003"), scan.ClearVisit("0002", visit_at)]
 
         scanner.input_done = True
         scanner._write(scanner.save_queue, lambda items: scanner._save_shots(items, scanner.config))
@@ -1327,13 +1472,14 @@ def test_retake_clears_visit_when_record_retake_fails():
         scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
         ledger.ensure_shot(book, "0001", ["L"])
         scanner._update_ledger(ledger.record_visit(book, "0001"))
+        visit_at = ledger.load(book)["visit"]["at"]
         worker = FakeWorker(book)
         scanner.pagenum_worker = worker
         with patch.object(ledger, "record_retake", side_effect=OSError("台帳を更新できない")):
             assert scanner.retake() == {"retaken": True, "count": 0}
         assert worker.shots == ["0001"]
         assert ledger.load(book)["visit"]["shot"] == "0001"
-        assert list(scanner.save_queue) == [scan.ClearVisit("0001")]
+        assert list(scanner.save_queue) == [scan.ClearVisit("0001", visit_at)]
         scanner.input_done = True
         scanner._write(scanner.save_queue, lambda items: scanner._save_shots(items, scanner.config))
         assert scanner.error is None, scanner.error
@@ -1352,14 +1498,15 @@ def test_retake_clears_visit_when_record_retake_fails():
         scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
         ledger.ensure_shot(book, "0001", ["L"])
         scanner._update_ledger(ledger.record_visit(book, "0001"))
+        visit_at = ledger.load(book)["visit"]["at"]
         scanner.pagenum_worker = FakeWorker(book)
         now = [0.0]
         clear_visit = ledger.clear_visit
 
-        def fail_once(book_dir, *, shot=None):
+        def fail_once(book_dir, *, shot=None, at=None):
             if clear.call_count == 1:
                 raise OSError("一時的に台帳を書けない")
-            return clear_visit(book_dir, shot=shot)
+            return clear_visit(book_dir, shot=shot, at=at)
 
         with (
             patch.object(scanner, "_elapsed", side_effect=lambda: now[0]),
@@ -1368,7 +1515,7 @@ def test_retake_clears_visit_when_record_retake_fails():
         ):
             assert scanner.retake()["retaken"] is True
             scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
-            assert clear.call_count == 1 and scanner.clear_targets == {"0001"}
+            assert clear.call_count == 1 and scanner.clear_targets == {("0001", visit_at)}
             assert ledger.load(book)["visit"]["shot"] == "0001"
             scanner.detector = FakeDetector([FakeDecision("captured"), FakeDecision("captured")])
 
@@ -1378,7 +1525,7 @@ def test_retake_clears_visit_when_record_retake_fails():
 
             now[0] = 5.0
             scanner._process(image, small)
-            assert list(scanner.save_queue) == [scan.ClearVisit("0001")]
+            assert list(scanner.save_queue) == [scan.ClearVisit("0001", visit_at)]
             scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
             assert clear.call_count == 2 and not scanner.clear_targets
         assert "visit" not in ledger.load(book)
@@ -1396,6 +1543,7 @@ def test_retake_clears_visit_when_record_retake_fails():
         ledger.ensure_shot(book, "0001", ["L"])
         ledger.ensure_shot(book, "0002", ["L"])
         scanner._update_ledger(ledger.record_visit(book, "0001"))
+        visit_at = ledger.load(book)["visit"]["at"]
         scanner.pagenum_worker = FakeWorker(book)
         now = [0.0]
         with (
@@ -1404,9 +1552,9 @@ def test_retake_clears_visit_when_record_retake_fails():
             patch.object(ledger, "clear_visit", side_effect=OSError("一時的に台帳を書けない")),
         ):
             assert scanner.retake()["retaken"] is True
-            assert list(scanner.save_queue) == [scan.ClearVisit("0001")]
+            assert list(scanner.save_queue) == [scan.ClearVisit("0001", visit_at)]
             scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
-            assert scanner.clear_targets == {"0001"}
+            assert scanner.clear_targets == {("0001", visit_at)}
             scanner._update_ledger(ledger.record_visit(book, "0002"))
             assert scanner.clear_targets == set()
             now[0] = 5.0
@@ -1637,10 +1785,11 @@ def test_make_detector_by_mode() -> None:
     config = scan.detect.Config(ledger_candidates=6)
     detector, used = scan.make_detector(config, "batch")
     assert used.ledger_candidates == 0 and detector.config.ledger_candidates == 0
+    assert used.improve_max == 0 and detector.config.improve_max == 0
     assert detector.improve is False
     assert config.ledger_candidates == 6
     detector, used = scan.make_detector(config, "reading")
-    assert used is config and detector.config.ledger_candidates == 6
+    assert used is config and detector.config.ledger_candidates == 6 and used.improve_max == 30
     assert detector.improve is True
 
 
@@ -1793,6 +1942,8 @@ if __name__ == "__main__":
     test_attention()
     test_replace_with_better_candidate()
     test_replace_previous_shot()
+    test_candidate_of_another_spread_is_not_used()
+    test_candidate_check_reads_earlier_session_shot()
     test_previous_shot_keeps_retry_interval_without_replacement()
     test_loaded_blurry_shot_uses_short_retry_interval()
     test_replace_keeps_original_during_failed_retries()
@@ -1802,6 +1953,9 @@ if __name__ == "__main__":
     test_batch_does_not_use_ledger_candidates()
     test_resume_waits_for_initial_features()
     test_resume_proceeds_when_initial_features_are_late()
+    test_initial_feature_read_failure_is_retried_once()
+    test_stale_targeted_clear_keeps_newer_visit()
+    test_stop_retries_pending_clears_once()
     test_batch_does_not_wait_for_features()
     test_batch_does_not_replace_with_candidates()
     test_ledger_update_reads_newer_visit()

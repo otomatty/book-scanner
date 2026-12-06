@@ -285,6 +285,58 @@ def better(new: dict, old: dict, config: Config) -> bool:
     return new["score"] < old["score"] - config.improve_margin
 
 
+def match_features(
+    current: PageFeatures, previous: PageFeatures, matcher: cv2.BFMatcher | None = None
+) -> int:
+    """二つの紙面の特徴を照合し、ホモグラフィの RANSAC で残った点の数を返す。"""
+    if (
+        len(current.points) < 8 or len(previous.points) < 8
+        or current.descriptors is None or previous.descriptors is None
+    ):
+        return 0
+    if matcher is None:
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    pairs = matcher.knnMatch(current.descriptors, previous.descriptors, k=2)
+    good = [near for near, far in (p for p in pairs if len(p) == 2) if near.distance < 0.75 * far.distance]
+    if len(good) < 8:
+        return 0
+
+    source = current.points[[match.queryIdx for match in good]]
+    target = previous.points[[match.trainIdx for match in good]]
+    homography, inliers = cv2.findHomography(source, target, cv2.RANSAC, 4.0)
+    return int(np.count_nonzero(inliers)) if homography is not None and inliers is not None else 0
+
+
+def same_spread(small_a: np.ndarray, small_b: np.ndarray, config: Config) -> bool:
+    """二つの縮小画像が同じ見開きかを、左右の半分ごとの照合で確かめる。
+
+    半分ずつ紙面の特徴を求めて照合し、両方が same_page_min_inliers の半分以上なら同じ見開きとする。
+    片側に紙面がほとんどない（単ページなど）ときは、もう一方も同じ側の紙面が 5% 未満なら許す。
+    """
+    orb = cv2.ORB_create(nfeatures=config.orb_features, fastThreshold=10)
+    kernel = np.ones((15, 15), dtype=np.uint8)
+    need = config.same_page_min_inliers // 2
+    halves = []
+    for small in (small_a, small_b):
+        _, gray, paper = frame_features(small, config)
+        center = gray.shape[1] // 2
+        sides = []
+        for lo, hi in ((0, center), (center, gray.shape[1])):
+            part = np.zeros_like(paper)
+            part[:, lo:hi] = paper[:, lo:hi]
+            frac = float(np.count_nonzero(part)) / max(1, gray.shape[0] * (hi - lo))
+            sides.append((_describe_page(gray, part, orb, kernel), frac))
+        halves.append(sides)
+    for (page_a, frac_a), (page_b, frac_b) in zip(*halves):
+        if frac_a < 0.05 or frac_b < 0.05:
+            if frac_a < 0.05 and frac_b < 0.05:
+                continue
+            return False
+        if match_features(page_a, page_b) < need:
+            return False
+    return True
+
+
 class Detector:
     def __init__(self, config: Config, improve: bool = True):
         if config.dedupe_window < 1:
@@ -392,21 +444,7 @@ class Detector:
         return _describe_page(gray, paper, self._orb, self._orb_mask_kernel)
 
     def _match_pages(self, current: PageFeatures, previous: PageFeatures) -> int:
-        if (
-            len(current.points) < 8 or len(previous.points) < 8
-            or current.descriptors is None or previous.descriptors is None
-        ):
-            return 0
-
-        pairs = self._matcher.knnMatch(current.descriptors, previous.descriptors, k=2)
-        good = [near for near, far in pairs if near.distance < 0.75 * far.distance]
-        if len(good) < 8:
-            return 0
-
-        source = current.points[[match.queryIdx for match in good]]
-        target = previous.points[[match.trainIdx for match in good]]
-        homography, inliers = cv2.findHomography(source, target, cv2.RANSAC, 4.0)
-        return int(np.count_nonzero(inliers)) if homography is not None and inliers is not None else 0
+        return match_features(current, previous, self._matcher)
 
     def _extra_pages(self, first_recent: int, seen: set[str]) -> Iterator[tuple[str | None, PageFeatures]]:
         for name in self._candidate_names:
@@ -541,7 +579,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     台帳の候補（set_candidates）と以前の撮影の回の特徴（add_known）は録画にないので使わない。
     ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。
     quality、candidates、matches、replacements の shot は再生内の連番にする。
-    同じフレームの quality イベントに撮影番号があれば recorded_shot に入れ、なければ null にする。
+    録画と再生が同じフレームで新規に撮影し、そのフレームの quality イベントに撮影番号があるときだけ
+    recorded_shot に入れ、それ以外（候補のフレームなど）は null にする。
     """
     if config_path is not None and not config_path.is_file():
         raise FileNotFoundError(config_path)
@@ -608,7 +647,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
             active_shots.append(shot)
         elif shot is not None:
             candidates.append({"i": index, "t": t, "shot": shot})
-        if shot is not None and shot not in replay_to_recorded:
+        # 録画と再生の両方が同じフレームで新規に撮影したときだけ対応づける。候補のフレームからは作らない。
+        if decision.capture and row["capture"] and shot not in replay_to_recorded:
             recorded_shot = recorded_shot_by_frame.get(index)
             if recorded_shot is not None:
                 replay_to_recorded[shot] = recorded_shot
