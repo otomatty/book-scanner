@@ -57,6 +57,7 @@ class Config:
     keep_replaced: bool = True
     attention_s: float = 3.0
     attention_lost_s: float = 10.0
+    initial_feature_wait_s: float = 3.0
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -292,6 +293,8 @@ class Detector:
             raise ValueError("ledger_candidates は 0 以上で指定してください")
         if config.improve_max < 0:
             raise ValueError("improve_max は 0 以上で指定してください")
+        if config.initial_feature_wait_s < 0:
+            raise ValueError("initial_feature_wait_s は 0 以上で指定してください")
         self.config = config
         self.improve = improve
         self.moved_since_capture = False

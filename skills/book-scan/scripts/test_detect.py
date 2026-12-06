@@ -309,7 +309,7 @@ def test_load_config() -> None:
         improve_interval_s=10.0, improve_retry_s=2.0, improve_max=30, improve_margin=0.01,
         improve_hand_ok=0.001, quality_hand_weight=10.0, quality_shape_weight=0.5,
         ledger_candidates=6, ledger_span_pages=20, keep_replaced=True,
-        attention_s=3.0, attention_lost_s=10.0,
+        attention_s=3.0, attention_lost_s=10.0, initial_feature_wait_s=3.0,
     )
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "config.json"
@@ -327,6 +327,14 @@ def test_load_config() -> None:
         for flag in (True, False):
             path.write_text(json.dumps({"keep_replaced": flag}), encoding="utf-8")
             assert detect.load_config(path).keep_replaced is flag
+        path.write_text(json.dumps({"initial_feature_wait_s": 1.5}), encoding="utf-8")
+        assert detect.load_config(path).initial_feature_wait_s == 1.5
+        try:
+            detect.Detector(detect.Config(initial_feature_wait_s=-1.0))
+        except ValueError:
+            pass
+        else:
+            assert False, "initial_feature_wait_s negative"
         for invalid in (
             '{"dark_max": 40.0}', '{"dark_max": true}', '{"still_s": "0.6"}',
             '{"improve_retry_s": true}', '{"keep_replaced": 1}', '{"keep_replaced": "true"}',

@@ -30,5 +30,6 @@
   "ledger_span_pages": 20,
   "keep_replaced": true,
   "attention_s": 3.0,
-  "attention_lost_s": 10.0
+  "attention_lost_s": 10.0,
+  "initial_feature_wait_s": 3.0
 }

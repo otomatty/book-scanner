@@ -761,9 +761,9 @@ def test_resume_proceeds_when_initial_features_are_late():
         scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
         detector = FakeDetector([FakeDecision("no_book")])
         started = time.monotonic()
-        with patch.object(scan, "INITIAL_FEATURE_WAIT_S", 0.2), \
-                patch.object(scan.Scanner, "_read_shot", slow_read_shot(1.0)):
-            scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig())
+        with patch.object(scan.Scanner, "_read_shot", slow_read_shot(1.0)):
+            scanner.run(nullcontext([frame(0)]), detector, downscale,
+                        FakeConfig(initial_feature_wait_s=0.2))
             assert detector.order[0] == "update", detector.order
         assert scanner.error is None, scanner.error
         assert any("間に合わないまま" in note for note in scanner.notes)
@@ -776,8 +776,8 @@ def test_batch_does_not_wait_for_features():
         make_resumed_book(book)
         scanner = scan.Scanner(book, record=False, sound=False, pagenum=False, mode="batch")
         detector = FakeDetector([FakeDecision("no_book")])
-        with patch.object(scan, "INITIAL_FEATURE_WAIT_S", 0.2):
-            scanner.run(nullcontext([frame(0)]), detector, downscale, FakeConfig())
+        scanner.run(nullcontext([frame(0)]), detector, downscale,
+                    FakeConfig(initial_feature_wait_s=0.2))
         assert scanner.initial_features.is_set()
         assert scanner.error is None, scanner.error
         assert not scanner.notes

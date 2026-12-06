@@ -49,8 +49,6 @@ except ImportError:
 SHOT_NAME = re.compile(r"[0-9]{4}\.jpg")
 RECORD_QUEUE_SIZE = 32
 PAGENUM_WAIT_S = 15
-# 再開時、前の回の撮影の特徴が読み込まれるのを撮影開始前に待つ上限（秒）。
-INITIAL_FEATURE_WAIT_S = 10
 
 
 def json_text(value) -> str:
@@ -494,7 +492,7 @@ class Scanner:
 
     def _wait_initial_features(self) -> None:
         # カメラを開く間に読み込みが進むので、最初の判定の前に残りだけ待つ。
-        deadline = time.monotonic() + INITIAL_FEATURE_WAIT_S
+        deadline = time.monotonic() + self.config.initial_feature_wait_s
         while not self.stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
