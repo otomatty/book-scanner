@@ -12,7 +12,7 @@ const detectorStates = { dark: "照明が暗い", no_book: "本なし", moving: 
   hand: "手が写っています", settling: "静止待ち", same_page: "同じページ",
   stable: "静止", waiting: "待機中", captured: "撮影済み", turning: "めくり中" };
 const attentionCopy = {
-  no_book: ["カメラが本を見失いました", "本をマットの中央に戻してください"],
+  lost: ["カメラが本を見失いました", "本をマットの中央に戻してください"],
   edge: ["本が画面の端にかかっています", "本をマットの中央に寄せてください"],
   dark: ["照明が暗い", "本に照明を当ててください"],
 };
