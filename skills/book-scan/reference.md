@@ -36,17 +36,19 @@
 
 ### `process.py` の主なキー
 
-`correct` → `ocr` → `rebuild` → `refine` → `export` → `issues` の順に実行し、失敗した工程で止まる。
+`correct` → `ocr` → `rebuild` → `refine` → `export` → `issues` → `markdown` の順に実行し、失敗した工程で止まる。
 
 | キー | 意味 |
 | --- | --- |
 | `steps` | 実行した工程ごとの要約。`step`、`ok`、`elapsed_s` と、`pages`、`skipped`、`failed` の件数を持つ |
 | `stopped_at` | 失敗して止まった工程。最後まで完了すれば `null` |
 | `pages` | 成功時は補正工程の対象ページ ID、失敗時は停止した工程の対象ページ ID |
-| `pdf`、`review` | PDF と確認用 JSON の、本のフォルダからの相対パス。全工程が成功したときに出る |
-| `review_pages` | 確認が必要なページ ID の配列。全工程が成功したときに出る |
+| `pdf` | PDF の、本のフォルダからの相対パス。`export` が成功したときに出る |
+| `review` | 確認用 JSON の、本のフォルダからの相対パス。`issues` が成功したときに出る |
+| `review_pages` | 確認が必要なページ ID の配列。`issues` が成功したときに出る |
+| `markdown` | Markdown の、本のフォルダからの相対パス。全工程が成功したときに出る |
 | `fallback_pages` | 画像のページの ID の配列。PDF の印刷記録を読めた場合は PDF に実際に入った画像のページ。印刷記録を読めなければ再現工程の結果を使う |
-| `counts` | 要確認の理由ごとのページ数 |
+| `counts` | 要確認の理由ごとのページ数。`issues` が成功したときに出る |
 | `cost_usd` | HTML の再現と見た目の補正で使った Haiku の費用の合計（米ドル） |
 | `log` | 本のフォルダからのログの相対パス。書き込めなければ `null` |
 
@@ -65,8 +67,20 @@
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
 | `pdf/book.pdf` | 全ページをまとめた PDF。`pdf/book.pages.json` にページごとの印刷方式を記録する |
 | `review/issues.json` | 要確認の理由と箇所 |
+| `md/book.md` | 全ページをまとめた Markdown。図は `md/figures/` の画像を `![](figures/...)` の形で参照する |
 | `logs/process.jsonl` | `process.py` 1 回につき 1 行。全体の要約と各工程の要約を記録する |
 | `scan_log.jsonl` | 撮影の要約。撮影画像ごとのぶれの記録を含む |
+
+## Markdown の形
+
+- ページの区切りに `<!-- 0012R p.23 -->` のような HTML コメントを入れる。紙面のページ番号をコメントに入れられないときはページ ID だけを入れる。柱とページ番号は本文に出さない。
+- 見出しは Haiku の `heading_level` の 1〜4 を `#`〜`####` に対応させる。
+- 前のページの本文の末尾と次のページの本文の先頭がともに空でない段落で、前の段落が文末の記号（`。．.！？!?」』）)：:`）で終わらなければ結合する。つなぎ目にページのコメントを残し、前後が英数字なら空白を 1 つ入れる。
+- 図は `![キャプション](figures/...)` の形で入れる。直後のキャプションを代替テキストに使い、なければ直前を見る。キャプション自体も本文に残す。
+- 脚注はページ末尾に `> ` の引用で入れる。未配置の OCR 行もページ末尾に `<!-- 未配置の OCR 行 -->` を付けて残す。
+- 数式は LaTeX があれば `$$` のブロックにする。コードは言語を指定しないフェンスで囲む。
+- 表は GFM の表にし、1 行目を見出し行にする。セルに文字がなければ OCR の行を載せる。
+- 再現時に画像のページになった場合や、保存した Haiku の応答を読めない場合は、`> [!NOTE]` の注記と OCR の文字を載せる。
 
 ## 確認が必要な理由
 
@@ -99,7 +113,7 @@
 
 | 引数 | 使う場面 |
 | --- | --- |
-| `--pages 1-3,5` | 特定の撮影分だけを補正、OCR、再現、見た目の補正、確認一覧の更新の対象にする。省略時は全ページを対象にする。PDF は指定にかかわらず全ページをまとめる |
+| `--pages 1-3,5` | 特定の撮影分だけを補正、OCR、再現、見た目の補正、確認一覧の更新の対象にする。省略時は全ページを対象にする。PDF と Markdown は指定にかかわらず全ページをまとめる |
 | `--force` | 補正、OCR、HTML の再現、見た目の測定をやり直す。通常は既存の結果を再利用する |
 | `--no-haiku` | Haiku を呼ばず、新たに再現するページを画像のページにする。見た目の工程は測定だけ行う。既存の HTML も画像のページとして作り直すときは `--force` を併用する |
 | `--pdf-name scan.pdf` | 本の `pdf/` に別名で出力する。ファイル名だけを渡す。既定は `book.pdf` |
@@ -128,5 +142,6 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages 3,5 --for
 | HTML の見た目の補正 | `uv run "${CLAUDE_SKILL_DIR}/scripts/refine.py" --book BOOK_ID` |
 | PDF の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/export.py" --book BOOK_ID --output book.pdf` |
 | 要確認ページの一覧 | `uv run "${CLAUDE_SKILL_DIR}/scripts/issues.py" --book BOOK_ID --pdf-name book.pdf` |
+| Markdown の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/markdown.py" --book BOOK_ID` |
 
 `export.py` に `--output` で指定したファイル名を `issues.py` の `--pdf-name` にも渡すと、その PDF の印刷記録を参照して画像に差し替わったページを一覧に反映する。

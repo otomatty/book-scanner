@@ -25,6 +25,7 @@ import cli
 import correct
 import export
 import issues
+import markdown
 import ocr
 import rebuild
 import refine
@@ -97,6 +98,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         ("refine", refine.main, work_args + (["--max-rounds", "0"] if args.no_haiku else [])),
         ("export", export.main, book_args + option_args("--output", args.pdf_name)),
         ("issues", issues.main, page_args + option_args("--pdf-name", args.pdf_name)),
+        # Markdown は副産物なので、失敗しても PDF と確認の一覧が残るよう最後に作る。
+        ("markdown", markdown.main, book_args),
     )
     summaries = {}
     progress, warnings = [], []
@@ -147,6 +150,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
     if "rebuild" in summaries:
         details["fallback_pages"] = [item["page"] for item in summaries["rebuild"].get("fallback", [])]
     if "export" in summaries and stopped_at != "export":
+        details["pdf"] = summaries["export"]["pdf"]
         pages_record = summaries["export"].get("pages_record")
         try:
             if not isinstance(pages_record, str) or not pages_record:
@@ -155,13 +159,14 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         except (OSError, ValueError):
             record_name = pages_record if isinstance(pages_record, str) and pages_record else "pages_record"
             warnings.append(f"{record_name} を読めないため fallback_pages は rebuild の結果だけです")
-    if stopped_at is None:
+    if "issues" in summaries and stopped_at != "issues":
         details.update(
-            pdf=summaries["export"]["pdf"],
             review=summaries["issues"]["output"],
             review_pages=summaries["issues"]["review_pages"],
             counts=summaries["issues"]["counts"],
         )
+    if stopped_at is None:
+        details["markdown"] = summaries["markdown"]["output"]
 
     # 共通 CLI が pages を付けるのは個別工程のため、process の対象ページを補う。
     stdout = io.StringIO()
