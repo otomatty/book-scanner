@@ -421,9 +421,10 @@
     if (!Audio) return;
     audio ??= new Audio();
     await audio.resume();
-    outputEnabled = audio.state === "running";
+    if (outputEnabled || audio.state !== "running") return;
+    outputEnabled = true;
     const control = document.querySelector('[data-action="enable-sound"]');
-    if (control && outputEnabled) {
+    if (control) {
       control.textContent = "音は有効";
       control.disabled = true;
     }
@@ -528,6 +529,15 @@
   app.addEventListener("change", event => {
     if (event.target.id === "capture-sound") captureSound = event.target.checked;
   });
+
+  const firstInteraction = new AbortController();
+  function enableSoundOnFirstInteraction() {
+    firstInteraction.abort();
+    void enableSound();
+  }
+  for (const type of ["pointerdown", "keydown"]) {
+    document.addEventListener(type, enableSoundOnFirstInteraction, { signal: firstInteraction.signal });
+  }
 
   document.addEventListener("pointermove", showControls);
   app.addEventListener("focusin", event => {

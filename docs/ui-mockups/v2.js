@@ -465,6 +465,10 @@
   }
 
   function fill() {
+    if (!job) {
+      scene = "scan";
+      return design === "tabs" ? scan() : captureOverlay();
+    }
     const gap = job.kind === "fill" ? missingGap(job.target) : null;
     const range = gap ? pageRange(gap.first, gap.last) : shotLabel(job.shot);
     const reference = (shot, label) => `<figure class="reference">
@@ -599,11 +603,12 @@
       list: design === "side" ? ledgerTable : design === "ribbon" ? ribbonMap : list,
       review, fill, end
     };
+    const content = windows[scene]();
     document.body.dataset.scene = scene;
     app.innerHTML = `
       ${header()}<div id="messages">${messages()}</div>
       <main class="workspace ${design === "side" && scene !== "list" ? "has-ledger" : ""}">
-        ${windows[scene]()}
+        ${content}
         ${design === "side" && scene !== "list" ? ledger() : ""}
       </main>
       ${footer()}
@@ -703,7 +708,8 @@
   function beginJob(kind, target, origin, shot = null, reason = "") {
     if (kind === "fill" && !missingGap(target)) return;
     if (kind === "retake" && !shot) return;
-    job = { kind, target, origin, shot, reason, started: Date.now() };
+    const returnScene = job?.origin ?? (origin === "fill" ? "scan" : origin);
+    job = { kind, target, origin: returnScene, shot, reason, started: Date.now() };
     camera = "still";
     toast = null;
     notice = null;
