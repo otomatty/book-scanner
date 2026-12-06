@@ -173,7 +173,8 @@ function shelfCard(item) {
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>
     <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}${label === "処理の残り" && item.processing?.running
-      ? ' <small class="running">処理中</small>' : ""}</dd></div>`).join("")}</dl>
+      ? ' <small class="running">処理中</small>' : ""}${label === "処理の残り" && item.pending_shots
+      ? ` <small>中断 ${item.pending_shots} 枚</small>` : ""}</dd></div>`).join("")}</dl>
     ${unclosed ? link(hash("close", item.id, unclosed.session),
       `前回（${dateLabel(unclosed.ended_at || unclosed.started_at)}）の読み終えをまだ見ていません`, "button plain unclosed") : ""}
     <div class="actions">${readButton(item)}${link(hash("book", item.id), "1 冊の全体", "button plain")}</div>

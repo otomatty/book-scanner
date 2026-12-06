@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+import numpy as np
 import pytest
 
 import app
@@ -21,6 +22,7 @@ import capture
 import detect
 import ledger
 import pagenum
+import scan
 from test_scan import FakeConfig, FakeDecision, FakeDetector, downscale, frame, wait_for_shots
 
 TODAY = "2026-12-06T08:00:00+00:00"
@@ -51,6 +53,9 @@ def issues(path):
         {"page": "0007", "items": [{"kind": "blur"}]},
         {"page": "0008", "items": [], "info": [{"kind": "example"}]},
     ]})
+
+
+REAL_BUILD_COMMAND = app.build_command
 
 
 @pytest.fixture(autouse=True)
@@ -603,6 +608,11 @@ for step in steps:
     if mode == "fail" and step == "ocr":
         print(json.dumps({"ok": False, "stopped_at": "rebuild", "error": "rebuild で止まりました: 失敗しました"}))
         sys.exit(1)
+    if mode == "fail_late" and step == "refine":
+        print(json.dumps({"ok": False, "stopped_at": "ledger", "error": "ledger で止まりました: 失敗しました"}))
+        sys.exit(1)
+    if mode == "sleep_late" and step == "refine":
+        time.sleep(60)
     if step == os.environ.get("FAKE_PAUSE"):
         time.sleep(0.3)
 print(json.dumps({"ok": True, "stopped_at": None}))
@@ -830,6 +840,7 @@ def test_run_windows_creationflags(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     processor = app.Processor("one", tmp_path, command=lambda *a: ["x"], warn=lambda m: None)
+    processor.update_pending = lambda **kwargs: None
     processor._run(["0001"])
     flags = seen["creationflags"]
     for name, default in [("BELOW_NORMAL_PRIORITY_CLASS", 0x4000), ("CREATE_NO_WINDOW", 0x08000000),
@@ -924,6 +935,8 @@ def test_shutdown_closes_processors(tmp_path):
     seen = []
 
     class Fake:
+        left_shots = []
+
         def close(self, timeout):
             seen.append(timeout)
             return {"shots": 4, "finalize": False}
@@ -1088,3 +1101,91 @@ def test_purge_orphans_keeps_everything_without_raw(tmp_path):
     assert app.purge_orphans(tmp_path) == []
     assert sorted(path for path in tmp_path.rglob("*") if path.is_file()) == sorted(
         before + [tmp_path / "raw" / "notes.txt"])
+
+
+def test_build_command_hyphen_book_id(tmp_path):
+    import process
+
+    command = REAL_BUILD_COMMAND("-example", tmp_path, ["0001", "0002"])
+    assert "--book=-example" in command and f"--books-dir={tmp_path}" in command
+    assert "--pages=0001,0002" in command and "--book" not in command
+    args = process.parse_args(command[command.index("--book=-example"):])
+    assert args.book == "-example" and args.pages and args.no_export
+    whole = REAL_BUILD_COMMAND("-example", tmp_path)
+    assert process.parse_args(whole[whole.index("--book=-example"):]).book == "-example"
+
+
+def make_raw(path, *names):
+    (path / "raw").mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (path / "raw" / f"{name}.jpg").write_bytes(scan.jpeg_bytes(np.zeros((8, 8, 3), np.uint8), 90))
+
+
+def read_pending_file(path):
+    return json.loads((path / "logs" / "app_pending.json").read_text(encoding="utf-8"))
+
+
+def test_pending_shots_after_late_failure(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor, warnings = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001", "0002", "0003"])
+    wait_until(lambda: processor.status()["failed_batches"] == 1)
+    wait_until(lambda: (path / "logs" / "app_pending.json").exists())
+    data = read_pending_file(path)
+    # raw にない 0003 は入れない。
+    assert data["shots"] == ["0001", "0002"] and data["finalize"] is False and data["at"]
+    processor.close(5)
+    # 成功したバッチの撮影は外れ、空になればファイルが消える。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor, _ = make_processor(tmp_path, fake_process)
+    processor.enqueue(["0001"])
+    wait_until(lambda: processor.status()["done_batches"] == 1)
+    wait_until(lambda: read_pending_file(path)["shots"] == ["0002"])
+    processor.enqueue(["0002"])
+    wait_until(lambda: not (path / "logs" / "app_pending.json").exists())
+    processor.close(5)
+
+
+def test_pending_shots_kept_on_terminate_and_resumed(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "sleep_late")
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002", "0003")
+    processor = library.processor("one")
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["step"] == "ledger")
+    processor.enqueue(["0003"])
+    library.close_processors(0.3)
+    pending = path / "logs" / "app_pending.json"
+    assert read_pending_file(path)["shots"] == ["0001", "0002", "0003"]
+    assert any("3 枚分残りました" in row for row in library.warnings)
+    item = library.shelf()["books"][0]
+    assert item["pending_shots"] == 3 and item["finalize_pending"] is False
+    # 新しい App の読書の開始で enqueue され、成功で外れる。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      process_command=fake_process.command)
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "Detector", lambda c: FakeDetector(itertools.repeat(FakeDecision("ready"))))
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    try:
+        library.start("one", "reading")
+        wait_until(lambda: not pending.exists())
+        assert library.processing("one")["done_batches"] >= 1
+        assert fake_process.calls()[-1][-3:] == ["--pages", "0001,0002,0003", "--no-export"]
+    finally:
+        library.quit("test")
+        library.shutdown()
+
+
+def test_pending_reads_old_form(tmp_path):
+    path = tmp_path / "one"
+    (path / "logs").mkdir(parents=True)
+    (path / "logs" / "app_pending.json").write_text(
+        json.dumps({"finalize": True, "at": "2026-01-01T00:00:00+09:00"}), encoding="utf-8")
+    assert app.read_pending(path) == {"finalize": True, "shots": []}
+    library = app.App(tmp_path, book="one")
+    assert library.finalize_pending("one") is True and library.pending_shots("one") == []
