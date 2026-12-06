@@ -116,14 +116,17 @@ def _ensure_cache(directory: Path) -> tuple[list[str], str | None]:
 def install_for_book(book: Path) -> str | None:
     """使用できなければ、パスを含まない警告用の理由を返す。"""
     try:
+        target = book / "katex"
+        fonts = target / "fonts"
+        if not target.is_symlink() and not fonts.is_symlink() and _asset_paths(target):
+            return None
         directory = cache_dir()
         names, error = _ensure_cache(directory)
-        target = book / "katex"
-        if target.is_symlink() or (target / "fonts").is_symlink():
-            return error or "本のフォルダに KaTeX を保存できませんでした"
         if error is not None:
-            return None if _asset_paths(target) else error
-        (target / "fonts").mkdir(parents=True, exist_ok=True)
+            return error
+        if target.is_symlink() or fonts.is_symlink():
+            return "本のフォルダに KaTeX を保存できませんでした"
+        fonts.mkdir(parents=True, exist_ok=True)
         for name in names:
             contents = (directory / name).read_bytes()
             path = target / name

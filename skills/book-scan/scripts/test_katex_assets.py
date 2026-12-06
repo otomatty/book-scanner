@@ -73,15 +73,17 @@ def test_only_allowed_assets_are_written_and_reused(paths, monkeypatch):
     assert script.stat().st_mtime_ns == original_mtime
     fetch.assert_called_once()
 
-    # CSS に載っているフォントが欠けたキャッシュは、取得して置き直す。
+    # 本とキャッシュで CSS に載っているフォントが欠けていれば、取得して置き直す。
+    (book / "katex" / "fonts" / "KaTeX_Main-Regular.woff2").unlink()
     (cache / "fonts" / "KaTeX_Main-Regular.woff2").unlink()
     assert katex_assets.install_for_book(book) is None
     assert fetch.call_count == 2
     assert (cache / "fonts" / "KaTeX_Main-Regular.woff2").read_bytes() == b"font"
+    assert (book / "katex" / "fonts" / "KaTeX_Main-Regular.woff2").read_bytes() == b"font"
 
 
 @pytest.mark.parametrize("font_present", [True, False], ids=["complete", "missing-font"])
-def test_use_book_assets_when_download_fails(paths, monkeypatch, font_present):
+def test_download_only_when_book_assets_are_incomplete(paths, monkeypatch, font_present):
     book, _ = paths
     for name, data in ASSETS.items():
         relative = name.removeprefix("package/").removeprefix("dist/")
@@ -91,12 +93,22 @@ def test_use_book_assets_when_download_fails(paths, monkeypatch, font_present):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     download = Mock(side_effect=OSError("offline"))
+    cache_dir = Mock(wraps=katex_assets.cache_dir)
+    ensure_cache = Mock(wraps=katex_assets._ensure_cache)
     monkeypatch.setattr(katex_assets, "_download", download)
+    monkeypatch.setattr(katex_assets, "cache_dir", cache_dir)
+    monkeypatch.setattr(katex_assets, "_ensure_cache", ensure_cache)
 
     error = katex_assets.install_for_book(book)
 
-    download.assert_called_once_with()
-    assert error == (None if font_present else "npm レジストリからダウンロードできませんでした")
+    if font_present:
+        assert error is None
+        cache_dir.assert_not_called()
+        ensure_cache.assert_not_called()
+        download.assert_not_called()
+    else:
+        download.assert_called_once_with()
+        assert error == "npm レジストリからダウンロードできませんでした"
 
 
 @pytest.mark.parametrize("extra,link", [
