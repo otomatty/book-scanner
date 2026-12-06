@@ -118,11 +118,11 @@ def install_for_book(book: Path) -> str | None:
     try:
         directory = cache_dir()
         names, error = _ensure_cache(directory)
-        if error is not None:
-            return error
         target = book / "katex"
         if target.is_symlink() or (target / "fonts").is_symlink():
-            return "本のフォルダに KaTeX を保存できませんでした"
+            return error or "本のフォルダに KaTeX を保存できませんでした"
+        if error is not None:
+            return None if _asset_paths(target) else error
         (target / "fonts").mkdir(parents=True, exist_ok=True)
         for name in names:
             contents = (directory / name).read_bytes()

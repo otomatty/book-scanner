@@ -2112,6 +2112,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                     return
                 body, content_type = found
                 headers = {"X-Content-Type-Options": "nosniff"}
+                if kind == "katex/fonts":
+                    headers["Access-Control-Allow-Origin"] = "*"
                 if content_type.startswith("text/html"):
                     headers["Content-Security-Policy"] = BOOK_HTML_CSP
                 elif content_type == "image/svg+xml":

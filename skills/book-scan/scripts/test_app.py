@@ -1221,6 +1221,10 @@ def test_book_katex_files(review_app, tmp_path, monkeypatch):
         status, headers, body = send("GET", f"/book/rev/katex/{name}")
         assert status == 200 and body == data and headers["Content-Type"] == content_type
         assert headers["X-Content-Type-Options"] == "nosniff"
+        if content_type == "font/woff2":
+            assert headers["Access-Control-Allow-Origin"] == "*"
+        else:
+            assert "Access-Control-Allow-Origin" not in headers
 
     for name in ("LICENSE", "other.js", "fonts/Other.woff2", "fonts/KaTeX_Main-Regular.woff"):
         (katex / name).write_bytes(b"private")

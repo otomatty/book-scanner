@@ -80,6 +80,25 @@ def test_only_allowed_assets_are_written_and_reused(paths, monkeypatch):
     assert (cache / "fonts" / "KaTeX_Main-Regular.woff2").read_bytes() == b"font"
 
 
+@pytest.mark.parametrize("font_present", [True, False], ids=["complete", "missing-font"])
+def test_use_book_assets_when_download_fails(paths, monkeypatch, font_present):
+    book, _ = paths
+    for name, data in ASSETS.items():
+        relative = name.removeprefix("package/").removeprefix("dist/")
+        if not font_present and relative.startswith("fonts/"):
+            continue
+        path = book / "katex" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    download = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(katex_assets, "_download", download)
+
+    error = katex_assets.install_for_book(book)
+
+    download.assert_called_once_with()
+    assert error == (None if font_present else "npm レジストリからダウンロードできませんでした")
+
+
 @pytest.mark.parametrize("extra,link", [
     ({"package/dist/fonts/../katex.min.js": b"unexpected"}, None),
     ({"/package/dist/katex.min.js": b"unexpected"}, None),
