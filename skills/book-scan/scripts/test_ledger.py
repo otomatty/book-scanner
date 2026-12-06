@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ledger
+import page_input
 import rebuild
 from test_cli import assert_summary
 from test_issues import block, line, make_page
@@ -281,13 +282,38 @@ def test_retake_and_save() -> None:
         shot = data["shots"]["0012"]
         assert shot["retakes"][0]["at"]
         assert shot["retakes"][0]["readings"] == {"L": {"capture": reading}, "R": {}}
-        assert all(not side["readings"] for side in shot["sides"].values())
-        assert data["derived"]["order"] == ["0012L", "0012R"]
+        assert shot["sides"] == {}
+        assert data["derived"]["order"] == []
         assert ledger.load(book) == data
 
         ledger.ensure_shot(book, "0051", [""])
         assert ledger.set_after(book, "0051", "0012")["shots"]["0051"]["after"] == "0012"
         assert ledger.remove_shot(book, "0012")["shots"]["0051"]["after"] is None
+
+
+def test_retake_replaces_page_sides() -> None:
+    spread = {"L": _reading("24"), "R": _reading("25")}
+    single = {"": _reading("24")}
+    for before, after in ((spread, single), (single, spread)):
+        with tempfile.TemporaryDirectory() as directory:
+            book = Path(directory)
+            ledger.ensure_shot(book, "0012", list(before))
+            ledger.record_readings(book, [
+                ("0012", side, "capture", reading) for side, reading in before.items()
+            ])
+            ledger.record_retake(book, "0012")
+            ledger.ensure_shot(book, "0012", list(after))
+            data = ledger.record_readings(book, [
+                ("0012", side, "capture", reading) for side, reading in after.items()
+            ])
+
+            shot = data["shots"]["0012"]
+            retake, = shot["retakes"]
+            assert retake["readings"] == {side: {"capture": reading} for side, reading in before.items()}
+            assert set(shot["sides"]) == set(after)
+            assert [(page["page"], page["number"]) for page in data["derived"]["pages"]] == [
+                (f"0012{side}", reading["value"]) for side, reading in after.items()
+            ]
 
 
 def test_sessions_and_bookmark_with_legacy_ledger() -> None:
@@ -568,9 +594,63 @@ def test_refresh_from_results() -> None:
         (book / "layout" / "0013.json").write_text("{", encoding="utf-8")
         (book / "layout" / "0012R.json").unlink()
         updated, _ = ledger.refresh_from_results(book)
-        assert set(updated["shots"]["0012"]["sides"]["L"]["readings"]) == {"capture", "ocr"}
+        assert updated["shots"]["0012"]["sides"]["L"]["readings"] == {"capture": capture}
         assert updated["shots"]["0012"]["sides"]["R"]["readings"] == {}
-        assert updated["shots"]["0013"]["sides"][""]["readings"]["ocr"] == top
+        assert updated["shots"]["0013"]["sides"][""]["readings"] == {}
+
+
+def test_refresh_discards_readings_for_unverified_layout() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        shot = "0012"
+        image = book / "pages" / f"{shot}.png"
+        layout_path = book / "layout" / f"{shot}.json"
+        capture = _reading("24", 0.8)
+        ledger.record_reading(book, shot, "", "capture", capture)
+        lines = [line("top", "30", [2, 1, 20, 10], 0.99)]
+        blocks = [block("page_number", text="31")]
+
+        for unverified in ("changed_image", "missing_source", "unreadable_image"):
+            make_page(book, shot, lines, blocks)
+            valid, _ = ledger.refresh_from_results(book)
+            page, = valid["derived"]["pages"]
+            assert (page["number"], page["source"]) == (30, "ocr")
+            assert set(valid["shots"][shot]["sides"][""]["readings"]) == {"capture", "ocr", "haiku"}
+
+            if unverified == "changed_image":
+                image.write_bytes(image.read_bytes() + b"changed")
+            if unverified == "missing_source":
+                layout = json.loads(layout_path.read_text(encoding="utf-8"))
+                del layout["source"]
+                layout_path.write_text(json.dumps(layout), encoding="utf-8")
+            if unverified == "unreadable_image":
+                with patch.object(page_input, "page_sha256", side_effect=PermissionError):
+                    refreshed, _ = ledger.refresh_from_results(book)
+            else:
+                refreshed, _ = ledger.refresh_from_results(book)
+
+            assert refreshed["shots"][shot]["sides"][""]["readings"] == {"capture": capture}
+            page, = refreshed["derived"]["pages"]
+            assert (page["number"], page["source"]) == (24, "capture")
+
+
+def test_refresh_replaces_page_sides_only_for_shots_with_images() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        for shot in ("0012", "0013"):
+            ledger.record_readings(book, [
+                (shot, "L", "capture", _reading("24")),
+                (shot, "R", "capture", _reading("25")),
+            ])
+        unprocessed = ledger.load(book)["shots"]["0013"]
+        make_page(book, "0012", [line("top", "24", [2, 1, 20, 10])])
+
+        refreshed, _ = ledger.refresh_from_results(book)
+
+        shots = refreshed["shots"]
+        assert set(shots["0012"]["sides"]) == {""}
+        assert shots["0012"]["sides"][""]["readings"]["ocr"]["value"] == 24
+        assert shots["0013"] == unprocessed
 
 
 def test_refresh_does_not_restore_results_after_concurrent_retake() -> None:
@@ -590,7 +670,11 @@ def test_refresh_does_not_restore_results_after_concurrent_retake() -> None:
             if args[1] == "0012":
                 current_time = retaken_at
                 ledger.record_retake(book, "0012")
-                ledger.record_reading(book, "0012", "", "capture", _reading("26"))
+                ledger.ensure_shot(book, "0012", ["L", "R"])
+                ledger.record_readings(book, [
+                    ("0012", "L", "capture", _reading("26")),
+                    ("0012", "R", "capture", _reading("27")),
+                ])
             return result
 
         with (
@@ -598,7 +682,10 @@ def test_refresh_does_not_restore_results_after_concurrent_retake() -> None:
             patch.object(rebuild, "_read_saved_response", side_effect=retake_after_read),
         ):
             refreshed, _ = ledger.refresh_from_results(book)
-        assert refreshed["shots"]["0012"]["sides"][""]["readings"] == {"capture": _reading("26")}
+        assert refreshed["shots"]["0012"]["sides"] == {
+            "L": {"readings": {"capture": _reading("26")}},
+            "R": {"readings": {"capture": _reading("27")}},
+        }
         assert set(refreshed["shots"]["0013"]["sides"][""]["readings"]) == {"ocr", "haiku"}
 
 
@@ -686,6 +773,7 @@ if __name__ == "__main__":
     test_roman_front_matter()
     test_failed_reading_is_not_evidence_of_an_unnumbered_page()
     test_retake_and_save()
+    test_retake_replaces_page_sides()
     test_sessions_and_bookmark_with_legacy_ledger()
     test_record_visit_and_remove_shot()
     test_invalid_visit()
@@ -698,6 +786,8 @@ if __name__ == "__main__":
     test_stale_lock_and_saved_derived()
     test_book_order()
     test_refresh_from_results()
+    test_refresh_discards_readings_for_unverified_layout()
+    test_refresh_replaces_page_sides_only_for_shots_with_images()
     test_refresh_does_not_restore_results_after_concurrent_retake()
     test_refresh_recovers_broken_ledger()
     test_cli()

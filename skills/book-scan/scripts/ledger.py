@@ -704,26 +704,29 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
     unreadable = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
     for page in pages:
         shot, side = page[:4], page[4:]
-        readings = updates[shot][side] = {"haiku": None}
+        readings = updates[shot][side] = {"ocr": None, "haiku": None}
         try:
             layout = json.loads((book_dir / "layout" / f"{page}.json").read_text(encoding="utf-8-sig"))
             lines = layout["lines"]
             if not isinstance(lines, list):
                 continue
-        except FileNotFoundError:
-            readings["ocr"] = None
-            continue
-        except unreadable:
-            continue
-        try:
+            image = pages_dir / f"{page}.png"
+            image_size = image.stat().st_size
+            image_sha256 = page_input.page_sha256(image)
+            source = layout.get("source")
+            if (not isinstance(source, dict)
+                    or type(source.get("bytes")) is not int
+                    or source["bytes"] != image_size
+                    or source.get("sha256") != image_sha256):
+                continue
             readings["ocr"] = _ocr_reading(layout)
         except unreadable:
-            pass
+            continue
         try:
             meta = json.loads((html_dir / f"{page}.haiku.meta.json").read_text(encoding="utf-8-sig"))
             width, height = meta["page_width"], meta["page_height"]
             hashes = {
-                "page_sha256": page_input.page_sha256(pages_dir / f"{page}.png"),
+                "page_sha256": image_sha256,
                 "layout_sha256": page_input.layout_sha256(lines),
             }
             data, _, _ = rebuild._read_saved_response(html_dir, page, width, height, hashes)
@@ -744,9 +747,11 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
                 continue
             by_side = updates.get(shot, {})
             _ensure(shots, shot, by_side, now)
+            if by_side:
+                entry["sides"] = {side: entry["sides"][side] for side in by_side}
             for side, page in entry["sides"].items():
                 readings = page["readings"]
-                # ページ画像が見つからなかった場合も処理時の読み取りを消す。
+                # ページ画像がない撮影も、古い処理時の読み取りは消す。
                 for source, reading in by_side.get(side, {"ocr": None, "haiku": None}).items():
                     if reading is None:
                         readings.pop(source, None)
@@ -789,8 +794,7 @@ def record_retake(book_dir: Path, shot: str) -> dict:
         entry = _ensure(ledger["shots"], shot, (), now)
         readings = {side: page["readings"] for side, page in entry["sides"].items()}
         entry["retakes"].append({"at": _now(timespec="microseconds"), "readings": readings})
-        for page in entry["sides"].values():
-            page["readings"] = {}
+        entry["sides"] = {}
 
     return _change(book_dir, change)
 
