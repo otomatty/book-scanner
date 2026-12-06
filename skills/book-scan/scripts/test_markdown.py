@@ -74,7 +74,8 @@ def test_book_contents() -> None:
             "table1": "セル A",
             "table2": "セル B",
             "figure": "図内の文字",
-            "caption": r"図 [A]\B",
+            "caption": r"図 [A]\B &copy;",
+            "entities": "&lt; &copy;",
             "numbered_paragraph": "1) 項目",
             "decimal_paragraph": "3.14",
             "footnote": "脚注 *",
@@ -89,7 +90,7 @@ def test_book_contents() -> None:
             block("list_item", ("bullet",)),
             block("list_item", ("numbered",)),
             block("list_item", ("paren",)),
-            block("code", ("code",), text="  a = ```\r\n  b"),
+            block("code", ("code",), text="  a = ```\r\n  b & c"),
             block("code", ("code1", "code2"), text=" \t"),
             block("equation", ("equation",), latex=r"\frac{1}{2}"),
             block("equation", ("math_fallback",)),
@@ -99,6 +100,7 @@ def test_book_contents() -> None:
             block("caption", ("caption",)),
             block("paragraph", ("numbered_paragraph",)),
             block("paragraph", ("decimal_paragraph",)),
+            block("paragraph", ("entities",)),
             block("footnote", ("footnote",)),
         ]
         lines = [line(key, text, [0, 0, 40, 8]) for key, text in texts.items()]
@@ -130,7 +132,7 @@ Latin text \\\`\* \_\[x\] \<\$\|\~\>
 
 ````
   a = ```
-  b
+  b & c
 ````
 
 ```
@@ -150,13 +152,15 @@ x \< 1
 
 セル A<br>セル B
 
-![図 \[A\]\\B](figures/0001L-fig1-abcdef012345.jpg)
+![図 \[A\]\\B \&copy;](figures/0001L-fig1-abcdef012345.jpg)
 
-図 \[A\]\\B
+図 \[A\]\\B \&copy;
 
 1\) 項目
 
 3.14
+
+\&lt; \&copy;
 
 > 脚注 \*
 
@@ -167,6 +171,7 @@ x \< 1
         summary = run_markdown(book)
         assert summary["pages"] == ["0001L"]
         assert summary["fallback"] == summary["warnings"] == summary["failed"] == []
+        assert summary["invalid_input"] == []
         assert summary["output"] == "md/book.md"
         assert summary["figures"] == 1
         assert summary["md_bytes"] == len(expected.encode("utf-8"))
@@ -246,6 +251,9 @@ def test_bad_inputs_preserve_existing_output() -> None:
         make_page(book, "0003", [], mode="fallback")
         make_page(book, "0004", [])
         make_page(book, "0005", [])
+        make_page(book, "0006L", [])
+        make_page(book, "0007", [])
+        make_page(book, "0008", [])
         (book / "html" / "0002.html").write_text("legacy HTML", encoding="utf-8")
         (book / "layout" / "0004.json").write_text("invalid layout", encoding="utf-8")
         image = book / "pages" / "0003.png"
@@ -260,6 +268,12 @@ def test_bad_inputs_preserve_existing_output() -> None:
             encoding="utf-8",
         )
         write_json(book / "layout" / "0005.json", {"lines": [], "source": {"sha256": "old"}})
+        write_json(book / "pages" / "pages.json", {
+            "0006": {"complete": True, "pages": [{"id": "0006L"}]},
+        })
+        (book / "pages" / "0006L.png").unlink()
+        (book / "layout" / "0007.json").unlink()
+        (book / "html" / "0008.html").write_bytes(b"\xff")
         md = book / "md" / "book.md"
         figure = md.parent / "figures" / FIGURE_NAME
         figure.parent.mkdir(parents=True)
@@ -267,19 +281,42 @@ def test_bad_inputs_preserve_existing_output() -> None:
         figure.write_bytes(b"original figure")
 
         summary = run_markdown(book, 1, "--force")
-        assert summary["pages"] == ["0001L", "0001R", "0002", "0003", "0004", "0005"]
+        assert summary["pages"] == ["0001L", "0001R", "0002", "0003", "0004", "0005", "0006L", "0007", "0008"]
         assert summary["missing"] == ["0001L"]
-        assert summary["stale"] == ["0001R", "0003", "0004", "0005"]
+        assert summary["stale"] == ["0001R", "0008"]
         assert summary["unrecorded"] == ["0002"]
+        assert summary["invalid_input"] == ["0003", "0004", "0005", "0006L", "0007"]
         assert [item["page"] for item in summary["failed"]] == summary["pages"]
-        assert summary["output"] is None and summary["md_bytes"] == summary["figures"] == 0
-        assert "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002,0003,0004,0005 --force" in (
-            summary["error"]
+        assert all(
+            item["reason"] == "ページ画像または layout を確認できません"
+            for item in summary["failed"] if item["page"] in summary["invalid_input"]
         )
-        assert "同じ --books-dir を付けてください" in summary["error"]
+        assert summary["output"] is None and summary["md_bytes"] == summary["figures"] == 0
+        assert summary["error"] == (
+            "ページの入力を確認できないため Markdown を書き出せません。"
+            "uv run skills/book-scan/scripts/correct.py --book sample --pages 0003,0006 --force "
+            "から作り直してください。その後、ocr.py と rebuild.py も実行してください。"
+            "ocr.py からやり直し、uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0004,0005,0007 "
+            "--force で作り直してください。"
+            "uv run skills/book-scan/scripts/rebuild.py --book sample --pages 0001,0002,0008 --force "
+            "で作り直してください。markdown と同じ --books-dir を付けてください。"
+        )
         assert md.read_bytes() == b"original markdown\n"
         assert list(figure.parent.iterdir()) == [figure]
         assert figure.read_bytes() == b"original figure"
+
+
+def test_figure_ocr_when_image_is_missing() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        lines = [line("figure", "# 図の文字 &lt;", [0, 0, 30, 8])]
+        make_page(book, "0001L", lines, [block("figure", ("figure",), box=[0, 0, 30, 30])])
+        add_html(book, "0001L", f'<figure data-block="0"><img src="../figures/{FIGURE_NAME}"></figure>')
+
+        summary = run_markdown(book)
+        assert summary["figures"] == 0
+        assert summary["warnings"] == ["0001L: 図の画像がないため、図の中の OCR の文字を載せました"]
+        assert (book / summary["output"]).read_text(encoding="utf-8") == "<!-- 0001L -->\n\n\\# 図の文字 \\&lt;\n"
 
 
 def test_figure_cleanup_and_missing_image() -> None:
@@ -345,6 +382,7 @@ if __name__ == "__main__":
     test_page_continuations()
     test_fallback_and_unreadable_response()
     test_bad_inputs_preserve_existing_output()
+    test_figure_ocr_when_image_is_missing()
     test_figure_cleanup_and_missing_image()
     test_ordered_pages_and_empty_book()
     print("OK")

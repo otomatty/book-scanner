@@ -27,7 +27,7 @@ import rebuild  # noqa: E402
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
 FIGURE_NAME_RE = re.compile(r"[0-9]{4}[LR]?-fig\d+(?:-[0-9a-f]{12})?\.(?:jpg|png)")
 FIGURE_SRC_PREFIX = "../figures/"
-MARKDOWN_SPECIAL_RE = re.compile(r"[\\`*_\[\]<>$|~]")
+MARKDOWN_SPECIAL_RE = re.compile(r"[\\`*_\[\]<>&$|~]")
 MARKDOWN_LINE_START_RE = re.compile(
     r"^([ \t]*(?:[0-9]{1,9}(?=[.)]))?)([#+=-]|(?<=[0-9])[.)](?=[ \t]|$))", re.MULTILINE,
 )
@@ -43,9 +43,11 @@ FAILURE_REASONS = {
     "missing": "ページ HTML がありません",
     "stale": "今の入力に対応するページ HTML を確認できません",
     "unrecorded": "ページ HTML に入力の記録がありません",
+    "invalid_input": "ページ画像または layout を確認できません",
 }
 EMPTY_DETAILS = {
-    "output": None, "figures": 0, "fallback": [], "missing": [], "stale": [], "unrecorded": [], "md_bytes": 0,
+    "output": None, "figures": 0, "fallback": [], "missing": [], "stale": [], "unrecorded": [],
+    "invalid_input": [], "md_bytes": 0,
 }
 
 
@@ -82,10 +84,27 @@ class Page:
 def ordered_pages(book: Path) -> list[str]:
     """撮影順にページを返す。後でページの台帳（TASKS.md 7-5）の順に差し替える。"""
     side_order = {"L": 0, "": 1, "R": 2}
-    pages = (
-        path.stem for path in (book / "pages").glob("*.png")
+    pages_dir = book / "pages"
+    pages = {
+        path.stem for path in pages_dir.glob("*.png")
         if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
-    )
+    }
+    # 補正の記録があれば、画像ファイルがなくなったページも検査する。
+    try:
+        metadata = json.loads((pages_dir / "pages.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        metadata = None
+    if isinstance(metadata, dict):
+        for shot, record in metadata.items():
+            if not isinstance(record, dict) or record.get("complete") is not True:
+                continue
+            entries = record.get("pages")
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                page = entry.get("id") if isinstance(entry, dict) else None
+                if isinstance(page, str) and PAGE_ID_RE.fullmatch(page) and page[:4] == shot:
+                    pages.add(page)
     return sorted(pages, key=lambda page: (int(page[:4]), side_order[page[4:]]))
 
 
@@ -172,7 +191,7 @@ def _table(rows: list[list[str]], texts: list[str]) -> str:
 def _figure_alt(blocks: list[dict], texts: list[str], index: int) -> str:
     for adjacent in (index + 1, index - 1):
         if 0 <= adjacent < len(blocks) and blocks[adjacent]["kind"] == "caption":
-            return re.sub(r"[\\\[\]]", r"\\\g<0>", _lf(texts[adjacent]).replace("\n", " "))
+            return re.sub(r"[\\\[\]&]", r"\\\g<0>", _lf(texts[adjacent]).replace("\n", " "))
     return ""
 
 
@@ -212,11 +231,13 @@ def _render_haiku(
             text = _table(block["table_rows"], block_lines[index])
         elif kind == "figure":
             name = html.figures.get(str(index))
-            text = ""
             if name and (source_figures / name).is_file():
                 figures.add(name)
                 alt = _figure_alt(blocks, texts, index)
                 text = f"![{alt}](figures/{name})"
+            elif text:
+                text = _escape(text)
+                warnings.append(f"{page}: 図の画像がないため、図の中の OCR の文字を載せました")
             else:
                 warnings.append(f"{page}: 図の画像がないため Markdown に入れませんでした")
         elif kind != "paragraph":
@@ -287,13 +308,14 @@ def _book_markdown(pages: list[Page]) -> str:
     return "".join(parts) + "\n"
 
 
-def rebuild_guidance(args: argparse.Namespace, page_ids: list[str]) -> str:
+def _repair_command(args: argparse.Namespace, script: str, page_ids: list[str]) -> str:
     numbers = ",".join(dict.fromkeys(page_id[:4] for page_id in page_ids))
-    command = f"uv run skills/book-scan/scripts/rebuild.py --book {args.book} --pages {numbers} --force"
-    guidance = f"{command} で作り直してください。"
-    if args.books_dir is not None:
-        guidance += "markdown と同じ --books-dir を付けてください。"
-    return guidance
+    return f"uv run skills/book-scan/scripts/{script}.py --book {args.book} --pages {numbers} --force"
+
+
+def rebuild_guidance(args: argparse.Namespace, page_ids: list[str], *, ocr: str = "") -> str:
+    command = _repair_command(args, "rebuild", page_ids)
+    return f"{ocr}{command} で作り直してください。"
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -312,6 +334,7 @@ def run(args: argparse.Namespace) -> int:
     source_figures = book / "figures"
     failed, warnings, fallback = [], [], []
     problems = {status: [] for status in FAILURE_REASONS}
+    invalid_images, invalid_layouts = [], []
     pages: list[Page] = []
     figures: set[str] = set()
     output = None
@@ -324,6 +347,22 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         for page in page_ids:
+            image = book / "pages" / f"{page}.png"
+            try:
+                width, height = _png_size(image)
+                image_sha256 = page_input.page_sha256(image)
+            except (OSError, ValueError):
+                fail(page, "invalid_input")
+                invalid_images.append(page)
+                continue
+            try:
+                lines = _read_layout(book / "layout" / f"{page}.json", image_sha256)
+                expected_input = page_input.html_input(image_sha256, lines)
+            except (OSError, ValueError):
+                fail(page, "invalid_input")
+                invalid_layouts.append(page)
+                continue
+
             html_path = html_dir / f"{page}.html"
             try:
                 html_text = html_path.read_text(encoding="utf-8-sig")
@@ -339,14 +378,7 @@ def run(args: argparse.Namespace) -> int:
             if html.rebuild_input is None:
                 fail(page, "unrecorded")
                 continue
-            try:
-                image = book / "pages" / f"{page}.png"
-                width, height = _png_size(image)
-                image_sha256 = page_input.page_sha256(image)
-                lines = _read_layout(book / "layout" / f"{page}.json", image_sha256)
-                if html.rebuild_input != page_input.html_input(image_sha256, lines):
-                    raise ValueError("ページ HTML の入力の記録が今の入力と一致しません")
-            except (OSError, ValueError):
+            if html.rebuild_input != expected_input:
                 fail(page, "stale")
                 continue
 
@@ -365,8 +397,18 @@ def run(args: argparse.Namespace) -> int:
         if not page_ids:
             error = f"{args.book}/pages にページ画像がありません"
         elif failed:
-            guidance = rebuild_guidance(args, [item["page"] for item in failed])
-            error = f"ページ HTML の入力を確認できないため Markdown を書き出せません。{guidance}"
+            error = "ページの入力を確認できないため Markdown を書き出せません。"
+            if invalid_images:
+                command = _repair_command(args, "correct", invalid_images)
+                error += f"{command} から作り直してください。その後、ocr.py と rebuild.py も実行してください。"
+            if invalid_layouts:
+                error += rebuild_guidance(args, invalid_layouts, ocr="ocr.py からやり直し、")
+            invalid = set(problems["invalid_input"])
+            invalid_html = [item["page"] for item in failed if item["page"] not in invalid]
+            if invalid_html:
+                error += rebuild_guidance(args, invalid_html)
+            if args.books_dir is not None:
+                error += "markdown と同じ --books-dir を付けてください。"
         else:
             markdown = _book_markdown(pages)
             path = book / OUTPUT
