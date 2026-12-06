@@ -390,6 +390,17 @@ def test_improve_candidates() -> None:
     assert not any(d.candidate for d in hold(detector, frame, 8, frames=16))
 
 
+def test_improve_disabled() -> None:
+    config = detect.Config(improve_interval_s=2.0, improve_retry_s=0.5, improve_max=4)
+    detector = detect.Detector(config, improve=False)
+    frame = page()
+    assert hold(detector, frame, 0, frames=6)[-1].capture
+    detector.bind_last("0001")
+    detector.set_needs_better("0001", True)
+    decisions = hold(detector, frame, 0.75, frames=48)
+    assert all(d.candidate is None for d in decisions)
+
+
 def test_older_page_matches() -> None:
     frames = [page(seed) for seed in range(1, 6)]
     for extra in (6, 0):
@@ -790,6 +801,7 @@ if __name__ == "__main__":
     test_frame_features_and_describe_page()
     test_shot_quality()
     test_improve_candidates()
+    test_improve_disabled()
     test_older_page_matches()
     test_known_page_matches()
     test_rebind_and_undo_candidates()

@@ -525,7 +525,7 @@ class Scanner:
                     self.visit_pending = None
                     self.save_queue.append(self.last_visit)
             self._retry_clears(t)
-            if decision.candidate is not None:
+            if decision.candidate is not None and self.mode != "batch":
                 name = decision.candidate
                 info = {"file": f"{name}.jpg", "t": t, "features": self.features}
                 self.save_queue.append(PendingShot(int(name), frame, small, info, self.frames, replace=name))
@@ -1257,7 +1257,7 @@ def _run_locked(scanner: Scanner, args: argparse.Namespace) -> int:
     def read():
         try:
             config = detect.load_config(args.config)
-            detector = detect.Detector(config)
+            detector = detect.Detector(config, improve=args.mode != "batch")
         except Exception as exc:
             scanner._fail(exc)
             scanner.done.set()

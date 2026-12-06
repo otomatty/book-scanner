@@ -285,7 +285,7 @@ def better(new: dict, old: dict, config: Config) -> bool:
 
 
 class Detector:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, improve: bool = True):
         if config.dedupe_window < 1:
             raise ValueError("dedupe_window は 1 以上で指定してください")
         if config.ledger_candidates < 0:
@@ -293,6 +293,7 @@ class Detector:
         if config.improve_max < 0:
             raise ValueError("improve_max は 0 以上で指定してください")
         self.config = config
+        self.improve = improve
         self.moved_since_capture = False
         self._previous_blur: np.ndarray | None = None
         self._previous_mean = 0.0
@@ -444,7 +445,7 @@ class Detector:
         return best, match
 
     def _improve_candidate(self, name: str | None, t: float) -> str | None:
-        if name is None:
+        if not self.improve or name is None:
             return None
         since = self._candidate_since.setdefault(name, t)
         if self._candidate_count[name] >= self.config.improve_max:

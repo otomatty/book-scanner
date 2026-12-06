@@ -678,6 +678,23 @@ def test_ledger_candidates_keep_a_previous_shot_outside_the_recent_window():
         assert list(scanner.feature_queue) == ["0001"]
 
 
+def test_batch_does_not_replace_with_candidates():
+    sharp, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), sound=False, pagenum=False, mode="batch")
+        detector = FakeDetector([
+            FakeDecision("captured", True),
+            FakeDecision("captured", match="0001", candidate="0001"),
+        ], small_shape=downscale(sharp).shape)
+        config = scan.detect.Config()
+        scanner.run(nullcontext([blurred, sharp]), detector, downscale, config)
+        assert scanner.error is None, scanner.error
+        assert (scanner.raw_dir / "0001.jpg").read_bytes() == scan.jpeg_bytes(blurred, 95)
+        assert not (scanner.raw_dir / "_replaced").exists()
+        result = scanner.summary()
+        assert result["count"] == 1 and result["candidates"] == 0 and result["improved"] == []
+
+
 def test_batch_does_not_use_ledger_candidates():
     for mode, expected in (("batch", []), ("reading", ["0001"])):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1704,6 +1721,7 @@ if __name__ == "__main__":
     test_visits_and_ledger_candidates()
     test_ledger_candidates_keep_a_previous_shot_outside_the_recent_window()
     test_batch_does_not_use_ledger_candidates()
+    test_batch_does_not_replace_with_candidates()
     test_ledger_update_reads_newer_visit()
     test_ledger_update_retries_after_load_failure()
     test_ledger_update_keeps_published_visit_after_load_failures()
