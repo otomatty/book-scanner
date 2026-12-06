@@ -528,7 +528,9 @@ class Processor:
             current = read_json(path, {}).get("shots")
             rows = {shot: value for shot, value in (current.items() if isinstance(current, dict) else ())
                     if isinstance(value, str)}
-            rows.update({shot: started for shot in shots})
+            for shot in shots:
+                if shot not in rows or rows[shot] < started:
+                    rows[shot] = started
             path.parent.mkdir(exist_ok=True)
             write_json(path, {"shots": rows})
         except OSError as exc:
@@ -661,6 +663,13 @@ class Processor:
                 if shots is None:
                     self.finalize_done = max(self.finalize_done, self.running_generation)
                     self.update_pending(finalize=self.finalize_requested > self.finalize_done)
+                    # 全体のジョブ（issues も走る）の成功は、そのとき raw にあるすべての撮影の記録になる。
+                    raw = self.books_dir / self.book / "raw"
+                    try:
+                        found = sorted(p.stem for p in raw.glob("*.jpg") if SHOT_STEM.fullmatch(p.stem))
+                    except OSError:
+                        found = []
+                    self._record_issued(found, started)
                 else:
                     self.update_pending(remove=shots)
                     self._record_issued(shots, started)

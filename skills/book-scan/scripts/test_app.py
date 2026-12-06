@@ -2658,6 +2658,30 @@ def test_review_retaken_page_needs_issues_step_to_succeed(tmp_path, fake_process
     processor.close(5)
 
 
+def test_review_resumes_after_full_job_following_failed_batch(tmp_path, fake_process, monkeypatch):
+    library, path = retake_review_book(tmp_path)
+    ledger.record_retake(path, "0001")
+    now = time.time()
+    for name in ("0001", "0002"):
+        os.utime(path / "pages" / f"{name}.png", (now + 100, now + 100))
+        os.utime(path / "html" / f"{name}.html", (now + 100, now + 100))
+    (path / "raw").mkdir(exist_ok=True)
+    (path / "raw" / "0001.jpg").write_bytes(b"x")
+    processor = app.Processor("rt", tmp_path, command=fake_process.command)
+    library.processors["rt"] = processor
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=0, failed=1)
+    with pytest.raises(app.Conflict, match="撮り直したページ"):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.finalize()
+    wait_idle(processor, done=1, failed=1)
+    assert library.review("rt")["pages"][0]["can_decide"] is True
+    assert library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})["decision"] == "ok"
+    processor.close(5)
+
+
 def test_review_decide_does_not_save_stale_decision_across_retake_swap(capture_app, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
