@@ -725,9 +725,11 @@ def refresh_from_results(book_dir: Path) -> tuple[dict, list[str]]:
                 continue
             by_side = updates.get(shot, {})
             _ensure(shots, shot, by_side, now)
+            if by_side:
+                entry["sides"] = {side: entry["sides"][side] for side in by_side}
             for side, page in entry["sides"].items():
                 readings = page["readings"]
-                # ページ画像が見つからなかった場合も処理時の読み取りを消す。
+                # ページ画像がない撮影も、古い処理時の読み取りは消す。
                 for source, reading in by_side.get(side, {"ocr": None, "haiku": None}).items():
                     if reading is None:
                         readings.pop(source, None)
@@ -770,8 +772,7 @@ def record_retake(book_dir: Path, shot: str) -> dict:
         entry = _ensure(shots, shot, (), now)
         readings = {side: page["readings"] for side, page in entry["sides"].items()}
         entry["retakes"].append({"at": _now(timespec="microseconds"), "readings": readings})
-        for page in entry["sides"].values():
-            page["readings"] = {}
+        entry["sides"] = {}
 
     return _change(book_dir, change)
 
