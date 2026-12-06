@@ -11,11 +11,9 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import math
-import os
 import re
 import sys
 import tempfile
@@ -26,13 +24,13 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Callable
 
-import anthropic
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import llm  # noqa: E402
 import rebuild  # noqa: E402
 
 LIMITS = {
@@ -249,60 +247,33 @@ def open_and_measure(page, directory: Path, html: str) -> dict:
 
 
 def request_haiku(
-    client, args: argparse.Namespace, book: Path, page_id: str, images: tuple[bytes, bytes],
+    call_llm: Callable, args: argparse.Namespace, book: Path, page_id: str, images: tuple[bytes, bytes],
     measured: dict, metrics: dict, record: dict,
 ) -> tuple[bool, Changes]:
     blocks = [{name: value for name, value in block.items() if name != "exclude_bottom"}
               for block in measured["blocks"]]
-    content = [
-        {"type": "image", "source": {
-            "type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii"),
-        }}
-        for jpeg in images
-    ]
-    content.append({"type": "text", "text": json.dumps({"blocks": blocks, **metrics}, ensure_ascii=False)})
-    started = time.perf_counter()
-    response = None
-    api_error = None
     try:
-        response = client.messages.create(
-            model=args.model,
-            max_tokens=16000,
-            output_config={"effort": args.effort, "format": {"type": "json_schema", "schema": SCHEMA}},
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": content}],
+        result = call_llm(
+            prompt=json.dumps({"blocks": blocks, **metrics}, ensure_ascii=False),
+            images=list(images), schema=SCHEMA, system=SYSTEM_PROMPT, purpose="refine",
+            backend=args.llm, model=args.model, effort=args.effort, max_output_tokens=16000,
+            timeout_s=600.0, usage_path=book / "usage.jsonl", page=page_id,
         )
-    except anthropic.APIError as exc:
-        api_error = exc
-    input_tokens, output_tokens = rebuild._usage_tokens(response)
-    stop_reason = getattr(response, "stop_reason", None)
+    except llm.LlmError as exc:
+        result = exc
     record.update(
-        input_tokens=input_tokens, output_tokens=output_tokens,
-        cost_usd=rebuild.cost_usd(input_tokens, output_tokens),
-        elapsed_s=round(time.perf_counter() - started, 3),
+        input_tokens=result.usage["input_tokens"] or 0, output_tokens=result.usage["output_tokens"] or 0,
+        cost_usd=result.cost_usd or 0.0, elapsed_s=result.elapsed_s, response=result.raw,
+        backend=result.backend,
     )
-    with (book / "usage.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps({
-            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "stage": "refine", "page": page_id, "model": args.model, "effort": args.effort,
-            **{name: record[name] for name in ("input_tokens", "output_tokens", "cost_usd", "elapsed_s")},
-            "stop_reason": stop_reason,
-        }, ensure_ascii=False) + "\n")
-    if api_error is not None:
-        raise ValueError(f"Haiku の通信に失敗しました ({type(api_error).__name__})") from None
-    raw = rebuild._response_text(response)
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    # Keep invalid replies available for diagnosis without recording credentials.
-    record["response"] = raw.replace(key, "***") if key else raw
-    if stop_reason in ("refusal", "max_tokens"):
-        raise ValueError(stop_reason)
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        raise ValueError("Haiku の応答を JSON として読めませんでした") from None
-    result = validate_response(data, {block["index"] for block in blocks})
-    record["response"] = data
-    return result
+    if isinstance(result, llm.LlmError):
+        reason = str(result)
+        if result.backend == "api" and result.raw is None:
+            reason = f"Haiku の通信に失敗しました（{reason}）"
+        raise ValueError(reason) from None
+    validated = validate_response(result.data, {block["index"] for block in blocks})
+    record["response"] = result.data
+    return validated
 
 
 def read_saved(path: Path, base_sha256: str, *, reusable_only: bool = True) -> dict | None:
@@ -382,8 +353,8 @@ def refine_page(
                 measured = open_and_measure(page, path.parent, original)
                 after = measure_metrics(measured)
                 status = "improved"
-            client = get_client()
-            if client is None:
+            call_llm = get_client()
+            if call_llm is None:
                 result.update(status="unrefined", before=before, after=after, css=css)
                 return "unrefined", result
             png = (book / "pages" / f"{path.stem}.png").read_bytes()
@@ -408,9 +379,14 @@ def refine_page(
                     "elapsed_s": 0.0,
                 }
                 rounds.append(record)
-                done, updates = request_haiku(
-                    client, args, book, path.stem, (original_jpeg, screenshot_jpeg), measured, after, record,
-                )
+                try:
+                    done, updates = request_haiku(
+                        call_llm, args, book, path.stem, (original_jpeg, screenshot_jpeg), measured, after, record,
+                    )
+                except llm.LlmUnavailable:
+                    image_path.unlink(missing_ok=True)
+                    rounds.pop()
+                    raise
                 if done or not updates:
                     record["score_after"] = record["score_before"]
                     break
@@ -428,6 +404,8 @@ def refine_page(
                 if passes(after):
                     break
         result.update(status=status)
+    except llm.LlmUnavailable:
+        result.update(status="unrefined")
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc) == MISSING_BOUNDS:
             notes.append(f"{path.stem}: 元の座標を持つ本文ブロックがありません")
@@ -439,7 +417,7 @@ def refine_page(
     if css_prefix:
         result["changes_partial"] = True
     accepted = any(record["accepted"] for record in rounds)
-    if args.max_rounds and (accepted or (not published_css and status != "failed")):
+    if args.max_rounds and (accepted or (not published_css and status not in ("failed", "unrefined"))):
         refined = insert_refine(base, css)
         rebuild._write_text(sidecar, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         if original != refined:
@@ -470,7 +448,9 @@ def run(args: argparse.Namespace) -> int:
     summary = {status: [] for status in ("ok", "improved", "unchanged", "reused", "skipped", "unrefined", "failed")}
     before, after = [], []
     input_tokens = output_tokens = 0
-    page = client = None
+    costs = []
+    llm_backend = unavailable_reason = None
+    page = None
     browser_unavailable = False
     with ExitStack() as stack:
         def get_page():
@@ -490,14 +470,24 @@ def run(args: argparse.Namespace) -> int:
                 page = browser.new_page()
             return page
 
+        def call_llm(**kwargs):
+            nonlocal unavailable_reason
+            try:
+                return llm.call_json(**kwargs)
+            except llm.LlmUnavailable as exc:
+                unavailable_reason = str(exc)
+                raise
+
         def get_client():
-            nonlocal client
-            if client is None:
-                cli.load_dotenv()
-                if not os.environ.get("ANTHROPIC_API_KEY"):
-                    return None
-                client = stack.enter_context(anthropic.Anthropic())
-            return client
+            nonlocal unavailable_reason
+            if unavailable_reason is not None:
+                return None
+            try:
+                llm.resolve_backend(args.llm)
+            except llm.LlmUnavailable as exc:
+                unavailable_reason = str(exc)
+                return None
+            return call_llm
 
         for path in paths:
             try:
@@ -518,17 +508,21 @@ def run(args: argparse.Namespace) -> int:
                 for record in result.get("rounds", []):
                     input_tokens += record["input_tokens"]
                     output_tokens += record["output_tokens"]
+                    costs.append(record["cost_usd"])
+                    llm_backend = record.get("backend") or llm_backend
 
     if summary["unrefined"]:
         notes.append(
-            f"API キーがないため {len(summary['unrefined'])} ページの見た目を補正しませんでした"
-            "（.env に ANTHROPIC_API_KEY を書くと補正します）"
+            f"Haiku を呼べないため {len(summary['unrefined'])} ページの見た目を補正しませんでした"
+            "（.env に ANTHROPIC_API_KEY を書くか、claude か codex にログインすると補正します）"
         )
+    if summary["unrefined"] and unavailable_reason is not None:
+        notes.append(unavailable_reason)
     summary["passed"] = summary.pop("ok")
     return cli.emit_summary(
         "refine", args.book, started, pages=[path.stem for path in paths], **summary,
         input_tokens=input_tokens, output_tokens=output_tokens,
-        cost_usd=rebuild.cost_usd(input_tokens, output_tokens),
+        cost_usd=round(math.fsum(costs), 6), llm_backend=llm_backend,
         metrics={"before": summarize_metrics(before), "after": summarize_metrics(after)},
         warnings=notes, error="補正に失敗したページがあります" if summary["failed"] else None,
     )
@@ -544,6 +538,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--effort", default="medium", help="Haiku の effort")
     parser.add_argument("--max-edge", type=int, default=1600, help="送信画像の長辺の上限（px）")
     parser.add_argument("--force", action="store_true", help="保存済みの結果を再利用せずに測り直す")
+    llm.add_llm_args(parser)
     args = parser.parse_args(argv)
     if not 0 <= args.max_rounds <= 2:
         parser.invalid("--max-rounds には 0〜2 の整数を指定してください")

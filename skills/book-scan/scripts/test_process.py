@@ -116,6 +116,7 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(summary["ledger"], {key: [] for key in ("missing", "duplicates", "mismatches", "messages")})
         self.assertEqual(summary["fallback_pages"], ["0002L"])
         self.assertEqual(summary["cost_usd"], 0.0186)
+        self.assertIsNone(summary["llm_backend"])
         self.assertEqual(summary["warnings"], ["rebuild: 画像を使用", "refine: 測定のみ"])
         self.assertEqual(summary["steps"], [
             {"step": step, "ok": True, "elapsed_s": 0.25, "pages": len(result.get("pages", result.get("order", []))),
@@ -258,6 +259,18 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(summary["fallback_pages"], ["0001L"])
         self.assertEqual(summary["cost_usd"], 0.0123)
         self.assertEqual([step for step, _ in self.calls], ["correct", "ocr", "rebuild"])
+
+    def test_llm_is_forwarded_only_to_rebuild_and_refine(self):
+        self.results["rebuild"][1].update(cost_usd=0.0, llm_backend=None)
+        self.results["refine"][1].update(cost_usd=0.0, llm_backend="codex-cli")
+        flags = ["--llm", "codex-cli"]
+        code, summary, _ = self.invoke(self.base_args + flags)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["cost_usd"], 0)
+        self.assertEqual(summary["llm_backend"], "codex-cli")
+        self.assertEqual([(step, args[-2:]) for step, args in self.calls if "--llm" in args], [
+            ("rebuild", flags), ("refine", flags),
+        ])
 
     def test_argument_errors(self):
         for argv, book, option in (
