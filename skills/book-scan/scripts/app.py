@@ -1013,6 +1013,18 @@ class Reading:
             return status, attention_notice(status)
 
 
+NO_SEND_REASON = "裏の処理をしない設定（--no-process）なので、ページ番号は読みません"
+NO_SEND_WARNING = "裏の処理をしない設定（--no-process）なので、撮影時のページ番号は読んでいません。抜けは処理のあと（process.py）で確かめます"
+SCANNER_UNAVAILABLE_WARNING = "撮影時のページ番号の読み取りは使えませんでした。抜けは処理のあと（process.py）で確かめます"
+
+
+class NoSendReader:
+    """--no-process のとき、ページの帯の画像をどこにも送らない読み取り役。"""
+
+    def read(self, bands):
+        raise pagenum.ReaderUnavailable(NO_SEND_REASON)
+
+
 class App:
     def __init__(self, books_dir: Path, *, book=None, config=None, record=True, camera_factory=None,
                  process_command=None, no_process=False):
@@ -1552,6 +1564,9 @@ class App:
                     detector = ArmedDetector(detector)
                 # 撮り直しの撮影は、差し替えたあとの番号でページ番号を読む。
                 options = {"pagenum": False} if kind == "retake" else {}
+                if self.no_process:
+                    # 画像を送らない設定なので、ページ番号の読み取りには何も送らない読み取り役を使う。
+                    options["pagenum_reader"] = NoSendReader()
                 # 撮り直しは台帳の照合をしない batch にする。reading だと、対象の撮影 S が台帳の候補に入り、
                 # 開き直した S が same_page と判定されて撮れない。batch は候補の撮影・置き換えも栞の記録もしない。
                 scanner = scan.Scanner(path, record=self.record, sound=False,
@@ -1841,6 +1856,9 @@ class App:
             summary = scanner.summary()
             if renamed:
                 summary = renamed_summary(summary, renamed)
+            if self.no_process:
+                summary = {**summary, "warnings": [NO_SEND_WARNING if w == SCANNER_UNAVAILABLE_WARNING else w
+                                                   for w in summary["warnings"]]}
             self.warnings.extend(summary["warnings"])
             log = {
                 "step": "scan", "ok": scanner.error is None, "failed": [],

@@ -2670,3 +2670,38 @@ def test_app_js_guards():
     assert "here.extra?.kind === status.kind" in source and "here.extra.shot === target.shot" in source
     assert "await stopCapture();" in source
     assert source.count('request("/api/capture/stop"') == 1
+
+
+def test_no_process_sends_no_page_bands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pagenum, "LlmReader", lambda *a, **k: calls.append("LlmReader") or pytest.fail("LlmReader"))
+    try:
+        import llm
+        monkeypatch.setattr(llm, "call_json", lambda *a, **k: calls.append("call_json") or pytest.fail("call_json"))
+    except ImportError:
+        pass
+    reads = []
+    real = pagenum._read_capture
+    monkeypatch.setattr(pagenum, "_read_capture", lambda book, shot, reader: reads.append(reader) or real(book, shot, reader))
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      no_process=True)
+    path = tmp_path / "one"
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start("one", "reading")
+    wait_until(lambda: (path / "raw" / "0001.jpg").is_file())
+    result = library.stop("button", timeout=30)
+    library.close_done("one", result["session"])
+    assert "0001" in ledger.load(path)["shots"]
+    # 撮り直しと撮り足し
+    seed_shot(path, "0002", 60, "24")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0002"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    library.shutdown()
+    assert calls == [] and all(isinstance(r, app.NoSendReader) for r in reads)
+    assert reads and not any(w == app.SCANNER_UNAVAILABLE_WARNING for w in library.warnings)
+    library.quit("test")
