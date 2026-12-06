@@ -33,10 +33,15 @@
 | `retaken` | 「直前を撮り直す」で取り消した撮影画像のファイル名の配列 |
 | `warning_counts` | 撮影中に画面に出た警告の種類ごとの回数。撮り漏れの枚数ではない。`dark` は暗すぎる、`edge` は本が画面の端にかかっているか本がないと判定した、`hand` は手が写っている、`blur` は直前の撮影にぶれがあったことを示す |
 | `stopped_by` | 撮影が終わったきっかけ |
+| `ledger` | 台帳の `missing`（抜けの配列）、`duplicates`（重複）、`mismatches`（食い違い）、`messages`（利用者に伝える文。要約の `warnings` にも入る）、`pending`（読み取り待ちと読み取り中の撮影の合計）、`unavailable`（撮影時の読み取りを使えない理由。使えれば `null`）、`unread`（撮影中に読み終えなかった撮影の数） |
+
+`ledger.missing` の各項目は `kind`（`missing`）、`first`・`last`（抜けた番号の先頭・末尾）、`count`（ページ数）、`numbering`（`arabic` または `roman`）、`label`（表示用の範囲）、`after_shot`・`before_shot`（抜けの前・後の撮影番号）、`after_page`・`before_page`（抜けの前・後のページ ID）、`cause`（`double_turn` は 2 枚同時にめくった可能性。それ以外は `null`）、`message`（利用者に伝える文）を持つ。
+
+`GET /api/status` にも同じ `ledger` があり、`unread` は終了時の要約にだけ出る。
 
 ### `process.py` の主なキー
 
-`correct` → `ocr` → `rebuild` → `refine` → `export` → `issues` の順に実行し、失敗した工程で止まる。
+`correct` → `ocr` → `rebuild` → `refine` → `ledger` → `export` → `issues` の順に実行し、失敗した工程で止まる。抜けがあっても最後まで処理する。
 
 | キー | 意味 |
 | --- | --- |
@@ -45,6 +50,7 @@
 | `pages` | 成功時は補正工程の対象ページ ID、失敗時は停止した工程の対象ページ ID |
 | `pdf`、`review` | PDF と確認用 JSON の、本のフォルダからの相対パス。全工程が成功したときに出る |
 | `review_pages` | 確認が必要なページ ID の配列。全工程が成功したときに出る |
+| `ledger` | 台帳の `missing`、`duplicates`、`mismatches`、`messages`。全工程が成功したときに出る |
 | `fallback_pages` | 画像のページの ID の配列。PDF の印刷記録を読めた場合は PDF に実際に入った画像のページ。印刷記録を読めなければ再現工程の結果を使う |
 | `counts` | 要確認の理由ごとのページ数 |
 | `cost_usd` | HTML の再現と見た目の補正で使った Haiku の費用の合計（米ドル） |
@@ -59,6 +65,8 @@
 | 本のフォルダ内のパス | 内容 |
 | --- | --- |
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
+| `ledger.json` | ページの台帳。撮影番号とページ番号の対応、本の順、抜け |
+| `ledger.broken-<日時>.json` | 壊れた台帳の退避 |
 | `pages/0001L.png` | 補正・分割後のページ画像。`L` は左、`R` は右 |
 | `layout/0001L.json` | OCR の行、文字、座標、信頼度など |
 | `figures/` | 再現 HTML に使う切り出し画像 |
@@ -88,8 +96,22 @@
 | `unknown_line_ids` | Haiku が OCR に存在しない行 ID を参照した |
 | `low_confidence` | 再現に OCR の文字を使う行などで、OCR の信頼度がしきい値（既定 `0.7`）を下回った |
 | `blur` | 元の撮影画像にぶれの記録がある |
-| `page_number_gap` | 読み取ったページ番号の差が、撮影したページの並びから予想される差と合わない。撮り漏れなどを確認する |
+| `page_number_gap` | ページの台帳で、前後のページ番号のあいだが抜けている（撮り漏れ、2 枚同時にめくった）。抜けの両側のページに付き、`label`、`message`、`other_page` を持つ |
+| `page_number_duplicate` | 同じページ番号を 2 回以上撮った |
+| `page_number_mismatch` | 前後のページ番号と合わない。読み誤りか撮影の順の誤り |
 | `code_text_minor`、`table_text_minor` | コードまたは表の食い違いが要確認のしきい値未満だった。`info` にだけ入る |
+
+## ページの台帳と撮り足し
+
+PDF と `review/issues.json` はページ番号をもとに台帳で決めた本の順に並ぶ。抜けたページを同じ本の ID で撮り足すと、撮影番号は続きから振られる。ページ番号が読めれば、撮り足した撮影が本の順に入る。
+
+ページ番号を読めない撮影は、例えば次のコマンドで撮影 `0012` の直後に置く。同じ `--shot` を指定し、`--after 0012` を `--clear` に替えると指定を解除できる。
+
+```sh
+uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID place --shot 0051 --after 0012
+```
+
+`ledger.py --book BOOK_ID check` は処理の結果から台帳を確かめ直す。要約には `order`（本の順のページ ID）、`missing`、`duplicates`、`mismatches`、`unread`（番号が決まらなかったページ ID の配列）が出る。
 
 ## 処理の引数
 
@@ -126,6 +148,7 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages 3,5 --for
 | OCR | `uv run "${CLAUDE_SKILL_DIR}/scripts/ocr.py" --book BOOK_ID` |
 | HTML の再現 | `uv run "${CLAUDE_SKILL_DIR}/scripts/rebuild.py" --book BOOK_ID` |
 | HTML の見た目の補正 | `uv run "${CLAUDE_SKILL_DIR}/scripts/refine.py" --book BOOK_ID` |
+| ページの台帳の確認 | `uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID check` |
 | PDF の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/export.py" --book BOOK_ID --output book.pdf` |
 | 要確認ページの一覧 | `uv run "${CLAUDE_SKILL_DIR}/scripts/issues.py" --book BOOK_ID --pdf-name book.pdf` |
 
