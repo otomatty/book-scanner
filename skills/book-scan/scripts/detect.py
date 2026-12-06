@@ -13,7 +13,9 @@ import json
 import math
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, fields
+from itertools import islice
 from pathlib import Path
 from statistics import median
 
@@ -43,6 +45,18 @@ class Config:
     min_interval_s: float = 1.0
     dedupe_window: int = 3
     blur_max: float = 0.17
+    improve_interval_s: float = 10.0
+    improve_retry_s: float = 2.0
+    improve_max: int = 30
+    improve_margin: float = 0.01
+    improve_hand_ok: float = 0.001
+    quality_hand_weight: float = 10.0
+    quality_shape_weight: float = 0.5
+    ledger_candidates: int = 6
+    ledger_span_pages: int = 20
+    keep_replaced: bool = True
+    attention_s: float = 3.0
+    attention_lost_s: float = 10.0
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -60,7 +74,10 @@ def load_config(path: Path | None = None) -> Config:
         if field.name not in data:
             continue
         value = data[field.name]
-        if type(field.default) is int:
+        if type(field.default) is bool:
+            if type(value) is not bool:
+                raise ValueError(f"{field.name} は true か false で指定してください")
+        elif type(field.default) is int:
             if type(value) is not int:
                 raise ValueError(f"{field.name} は整数で指定してください")
         else:
@@ -163,6 +180,8 @@ class Decision:
     capture: bool
     warnings: list[str]
     features: dict[str, float]
+    match: str | None = None
+    candidate: str | None = None
 
 
 @dataclass
@@ -171,20 +190,166 @@ class PageFeatures:
     descriptors: np.ndarray | None
 
 
+def _paper_features(
+    hsv: np.ndarray, gray: np.ndarray, paper: np.ndarray, config: Config
+) -> tuple[float, float]:
+    _, _, stats, _ = cv2.connectedComponentsWithStats(paper)
+    largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+    x, y, width, height, _ = map(int, stats[largest])
+    page = gray[y:y + height, x:x + width]
+    dx, dy = int(width * config.edge_margin), int(height * config.edge_margin)
+    inner = hsv[y + dy:y + height - dy, x + dx:x + width - dx]
+    if inner.size == 0:
+        return 0.0, 0.0
+    low_hue = cv2.inRange(
+        inner, (0, config.skin_s_min, config.skin_v_min + 1), (25, config.skin_s_max, 255)
+    )
+    high_hue = cv2.inRange(
+        inner, (160, config.skin_s_min, config.skin_v_min + 1), (180, config.skin_s_max, 255)
+    )
+    hand_frac = (cv2.countNonZero(low_hue) + cv2.countNonZero(high_hue)) / (
+        inner.shape[0] * inner.shape[1]
+    )
+    core = page[dy:height - dy, dx:width - dx]
+    laplacian = cv2.Laplacian(core, cv2.CV_16S)
+    sharpness = float(cv2.meanStdDev(laplacian)[1][0, 0] ** 2)
+    return hand_frac, sharpness
+
+
+def frame_features(
+    small_bgr: np.ndarray, config: Config
+) -> tuple[dict[str, float], np.ndarray, np.ndarray]:
+    """動きと照合を除く特徴量、グレー画像、紙のマスクを返す。"""
+    gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2HSV)
+    paper = cv2.inRange(
+        hsv, (0, 0, config.paper_v_min + 1), (180, config.paper_s_max - 1, 255)
+    )
+    paper_count = cv2.countNonZero(paper)
+    book_area, book_fill, book_sides = measure_book(
+        paper,
+        config.book_close_px,
+        area_min=config.book_area_min,
+        fill_min=config.book_fill_min,
+        sides_max=config.book_sides_max,
+    )
+    features = {
+        "brightness": cv2.mean(gray)[0],
+        "paper_frac": paper_count / gray.size,
+        "book_area": book_area,
+        "book_fill": book_fill,
+        "book_sides": book_sides,
+        "hand_frac": 0.0,
+        "sharpness": 0.0,
+    }
+    if paper_count:
+        hand_frac, sharpness = _paper_features(hsv, gray, paper, config)
+        features["hand_frac"] = hand_frac
+        features["sharpness"] = sharpness
+    return features, gray, paper
+
+
+def _describe_page(
+    gray: np.ndarray, paper: np.ndarray, orb: cv2.ORB, kernel: np.ndarray
+) -> PageFeatures:
+    mask = cv2.dilate(paper, kernel)
+    keypoints, descriptors = orb.detectAndCompute(gray, mask)
+    points = np.array([keypoint.pt for keypoint in keypoints], dtype=np.float32).reshape(-1, 2)
+    return PageFeatures(points, descriptors)
+
+
+def describe_page(small_bgr: np.ndarray, config: Config) -> PageFeatures:
+    """呼び出しごとに独立した ORB で紙面の特徴点を求める。"""
+    _, gray, paper = frame_features(small_bgr, config)
+    orb = cv2.ORB_create(nfeatures=config.orb_features, fastThreshold=10)
+    return _describe_page(gray, paper, orb, np.ones((15, 15), dtype=np.uint8))
+
+
+def shot_quality(blur: float, features: dict[str, float], config: Config) -> dict:
+    """ぼけと指のかかり方、紙面の形から点数を求める。小さいほどよい。"""
+    hand_frac, book_fill, book_sides = (features[key] for key in ("hand_frac", "book_fill", "book_sides"))
+    score = (
+        blur + config.quality_hand_weight * hand_frac + config.quality_shape_weight * (1 - book_fill)
+        + (1.0 if book_sides > config.book_sides_max else 0.0)
+    )
+    return {
+        "blur": round(blur, 4), "hand_frac": round(hand_frac, 4), "book_fill": round(book_fill, 4),
+        "book_sides": int(book_sides), "score": round(score, 4),
+        "good": blur <= config.blur_max and hand_frac <= config.improve_hand_ok,
+    }
+
+
+def better(new: dict, old: dict, config: Config) -> bool:
+    """点数が置き換えに必要な幅を超えて改善したかを返す。"""
+    return new["score"] < old["score"] - config.improve_margin
+
+
 class Detector:
     def __init__(self, config: Config):
         if config.dedupe_window < 1:
             raise ValueError("dedupe_window は 1 以上で指定してください")
+        if config.ledger_candidates < 0:
+            raise ValueError("ledger_candidates は 0 以上で指定してください")
+        if config.improve_max < 0:
+            raise ValueError("improve_max は 0 以上で指定してください")
         self.config = config
         self.moved_since_capture = False
         self._previous_blur: np.ndarray | None = None
         self._previous_mean = 0.0
         self._still_since: float | None = None
-        self._page_match: int | None = None
-        self._captures: list[tuple[float, PageFeatures]] = []
+        self._page_match: tuple[int, str | None] | None = None
+        self._captures: list[tuple[float, str | None, PageFeatures]] = []
+        self._named_captures: dict[str, PageFeatures] = {}
+        self._known: dict[str, PageFeatures] = {}
+        self._candidate_names: list[str] = []
+        self._candidate_since: dict[str, float] = {}
+        self._candidate_count: Counter[str] = Counter()
+        self._needs_better: dict[str, bool] = {}
         self._orb = cv2.ORB_create(nfeatures=config.orb_features, fastThreshold=10)
         self._orb_mask_kernel = np.ones((15, 15), dtype=np.uint8)
         self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+
+    def bind_last(self, name: str) -> None:
+        """直前の撮影に番号を付ける。"""
+        t, old, features = self._captures[-1]
+        if old is not None:
+            self.rebind(old, name)
+        else:
+            self._captures[-1] = t, name, features
+            self._named_captures[name] = features
+            self._candidate_since[name] = t
+
+    def rebind(self, old: str, new: str) -> None:
+        """撮影の番号が変わったときに、照合と候補の記録も付け替える。"""
+        if old == new:
+            return
+        for index, (t, name, features) in enumerate(self._captures):
+            if name == old:
+                self._captures[index] = t, new, features
+        for entries in (
+            self._named_captures, self._known, self._candidate_since,
+            self._candidate_count, self._needs_better,
+        ):
+            if old in entries:
+                entries[new] = entries.pop(old)
+        self._candidate_names = [new if name == old else name for name in self._candidate_names]
+        if self._page_match is not None and self._page_match[1] == old:
+            self._page_match = self._page_match[0], new
+
+    def add_known(self, name: str, features: PageFeatures) -> None:
+        """以前の撮影の特徴を登録し、古い登録から捨てる。"""
+        self._known.pop(name, None)
+        self._known[name] = features
+        if len(self._known) > 64:
+            del self._known[next(iter(self._known))]
+
+    def set_candidates(self, names: list[str]) -> None:
+        """台帳で選んだ照合先を近い順に受け取る。"""
+        self._candidate_names = list(names)
+
+    def set_needs_better(self, name: str, flag: bool) -> None:
+        """いまの画像の点数に応じて、その撮影の次の候補の間隔を選ぶ。"""
+        self._needs_better[name] = flag
 
     def _motion(self, gray: np.ndarray) -> float:
         blur = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -201,37 +366,8 @@ class Detector:
         self._previous_mean = mean
         return motion
 
-    def _paper_features(
-        self, hsv: np.ndarray, gray: np.ndarray, paper: np.ndarray
-    ) -> tuple[float, float]:
-        config = self.config
-        _, _, stats, _ = cv2.connectedComponentsWithStats(paper)
-        largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
-        x, y, width, height, _ = map(int, stats[largest])
-        page = gray[y:y + height, x:x + width]
-        dx, dy = int(width * config.edge_margin), int(height * config.edge_margin)
-        inner = hsv[y + dy:y + height - dy, x + dx:x + width - dx]
-        if inner.size == 0:
-            return 0.0, 0.0
-        low_hue = cv2.inRange(
-            inner, (0, config.skin_s_min, config.skin_v_min + 1), (25, config.skin_s_max, 255)
-        )
-        high_hue = cv2.inRange(
-            inner, (160, config.skin_s_min, config.skin_v_min + 1), (180, config.skin_s_max, 255)
-        )
-        hand_frac = (cv2.countNonZero(low_hue) + cv2.countNonZero(high_hue)) / (
-            inner.shape[0] * inner.shape[1]
-        )
-        core = page[dy:height - dy, dx:width - dx]
-        laplacian = cv2.Laplacian(core, cv2.CV_16S)
-        sharpness = float(cv2.meanStdDev(laplacian)[1][0, 0] ** 2)
-        return hand_frac, sharpness
-
     def _describe_page(self, gray: np.ndarray, paper: np.ndarray) -> PageFeatures:
-        mask = cv2.dilate(paper, self._orb_mask_kernel)
-        keypoints, descriptors = self._orb.detectAndCompute(gray, mask)
-        points = np.array([keypoint.pt for keypoint in keypoints], dtype=np.float32).reshape(-1, 2)
-        return PageFeatures(points, descriptors)
+        return _describe_page(gray, paper, self._orb, self._orb_mask_kernel)
 
     def _match_pages(self, current: PageFeatures, previous: PageFeatures) -> int:
         if (
@@ -250,42 +386,70 @@ class Detector:
         homography, inliers = cv2.findHomography(source, target, cv2.RANSAC, 4.0)
         return int(np.count_nonzero(inliers)) if homography is not None and inliers is not None else 0
 
+    def _extra_pages(self, first_recent: int, seen: set[str]) -> Iterator[tuple[str | None, PageFeatures]]:
+        for name in self._candidate_names:
+            if name in seen:
+                continue
+            page = self._named_captures.get(name, self._known.get(name))
+            if page is not None:
+                seen.add(name)
+                yield name, page
+        for index in range(first_recent - 1, -1, -1):
+            _, name, page = self._captures[index]
+            if name is None:
+                yield name, page
+            elif name not in seen:
+                seen.add(name)
+                yield name, page
+
+    def _find_page_match(self, current: PageFeatures, features: dict[str, float]) -> tuple[int, str | None]:
+        best, match, checked = -1, None, 0
+        first_recent = max(0, len(self._captures) - self.config.dedupe_window)
+        recent = self._captures[first_recent:]
+        for _, name, page in reversed(recent):
+            inliers = self._match_pages(current, page)
+            checked += 1
+            if inliers > best:
+                best, match = inliers, name
+        if best < self.config.same_page_min_inliers:
+            seen = {name for _, name, _ in recent if name is not None}
+            for name, page in islice(self._extra_pages(first_recent, seen), self.config.ledger_candidates):
+                inliers = self._match_pages(current, page)
+                checked += 1
+                if inliers > best:
+                    best, match = inliers, name
+                if best >= self.config.same_page_min_inliers:
+                    break
+        if checked:
+            features["page_match"] = best
+            features["match_checked"] = checked
+        return best, match
+
+    def _improve_candidate(self, name: str | None, t: float) -> str | None:
+        if name is None:
+            return None
+        since = self._candidate_since.setdefault(name, t)
+        if self._candidate_count[name] >= self.config.improve_max:
+            return None
+        interval = self.config.improve_retry_s if self._needs_better.get(name) else self.config.improve_interval_s
+        if t < since + interval:
+            return None
+        self._candidate_since[name] = t
+        self._candidate_count[name] += 1
+        return name
+
     def update(self, t: float, small_bgr: np.ndarray) -> Decision:
         config = self.config
-        gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-        hsv = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2HSV)
-        paper = cv2.inRange(
-            hsv, (0, 0, config.paper_v_min + 1), (180, config.paper_s_max - 1, 255)
-        )
-        paper_count = cv2.countNonZero(paper)
-        book_area, book_fill, book_sides = measure_book(
-            paper,
-            config.book_close_px,
-            area_min=config.book_area_min,
-            fill_min=config.book_fill_min,
-            sides_max=config.book_sides_max,
-        )
-        features = {
-            "brightness": cv2.mean(gray)[0],
-            "paper_frac": paper_count / gray.size,
-            "book_area": book_area,
-            "book_fill": book_fill,
-            "book_sides": book_sides,
-            "motion": self._motion(gray),
-            "hand_frac": 0.0,
-            "sharpness": 0.0,
-            "page_match": -1,
-        }
-        if paper_count:
-            hand_frac, sharpness = self._paper_features(hsv, gray, paper)
-            features["hand_frac"] = hand_frac
-            features["sharpness"] = sharpness
+        features, gray, paper = frame_features(small_bgr, config)
+        features["motion"] = self._motion(gray)
+        features["page_match"] = -1
+        features["match_checked"] = -1
 
         if features["brightness"] < config.dark_max:
             state, warnings = "dark", ["dark"]
-        elif book_area < config.book_area_min or book_fill < config.book_fill_min:
+        elif features["book_area"] < config.book_area_min or features["book_fill"] < config.book_fill_min:
             state, warnings = "no_book", []
-        elif book_sides > config.book_sides_max:
+        elif features["book_sides"] > config.book_sides_max:
             state, warnings = "no_book", ["edge"]
         elif features["motion"] > config.motion_max:
             state, warnings = "moving", []
@@ -308,36 +472,48 @@ class Detector:
             return Decision("settling", False, [], features)
         current = None
         if self._captures:
+            last_t, last_name, _ = self._captures[-1]
             if not self.moved_since_capture:
-                return Decision("captured", False, [], features)
-            last_t, _ = self._captures[-1]
+                return Decision(
+                    "captured", False, [], features, match=last_name,
+                    candidate=self._improve_candidate(last_name, t),
+                )
+        if self._captures or (self.config.ledger_candidates and self._known and self._candidate_names):
             if self._page_match is None:
                 current = self._describe_page(gray, paper)
-                recent = self._captures[-self.config.dedupe_window:]
-                self._page_match = max(
-                    self._match_pages(current, previous) for _, previous in reversed(recent)
-                )
                 # 同じ静止の間は判定だけに使い、録画には照合したフレームで記録する。
-                features["page_match"] = self._page_match
-            if self._page_match >= self.config.same_page_min_inliers:
-                return Decision("same_page", False, [], features)
-            if t < last_t + self.config.min_interval_s:
-                return Decision("settling", False, [], features)
+                self._page_match = self._find_page_match(current, features)
+            inliers, name = self._page_match
+            if inliers >= self.config.same_page_min_inliers:
+                return Decision(
+                    "same_page", False, [], features, match=name,
+                    candidate=self._improve_candidate(name, t),
+                )
+        if self._captures and t < last_t + self.config.min_interval_s:
+            return Decision("settling", False, [], features)
         if current is None:
             current = self._describe_page(gray, paper)
-        self._captures.append((t, current))
+        self._captures.append((t, None, current))
         self.moved_since_capture = False
         return Decision("captured", True, [], features)
 
     def undo_last(self) -> None:
         if self._captures:
-            self._captures.pop()
+            _, name, _ = self._captures.pop()
+            if name is not None:
+                self._named_captures.pop(name, None)
+                self._known.pop(name, None)
+                self._candidate_since.pop(name, None)
+                self._candidate_count.pop(name, None)
+                self._needs_better.pop(name, None)
+                self._candidate_names = [candidate for candidate in self._candidate_names if candidate != name]
             self._still_since = None
         self._page_match = None
         self.moved_since_capture = True
 
 
 def replay(rec: Path, config_path: Path | None = None) -> dict:
+    """録画から判定を再生する。ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。"""
     if config_path is not None and not config_path.is_file():
         raise FileNotFoundError(config_path)
     detector = Detector(load_config(rec / "config.json" if config_path is None else config_path))
@@ -346,16 +522,25 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     # 旧形式は時刻順。イベントを含む録画はフレームと操作の書き込み順で再生する。
     if not any("event" in row for row in records):
         records.sort(key=lambda row: row["t"])
+    recorded_blur = {row["i"]: row["blur"] for row in records if row.get("event") == "quality"}
 
     captures = []
+    active_shots: list[str] = []
+    candidates = []
+    matches = []
+    quality = []
+    replacements = []
+    current_quality: dict[str, dict] = {}
     recorded_captures = []
     retakes = 0
     states: Counter[str] = Counter()
-    features: dict[str, list[float]] = {"page_match": []}
+    features: dict[str, list[float]] = {"page_match": [], "match_checked": []}
     for row in records:
         if "event" in row:
             if row["event"] == "retake":
                 detector.undo_last()
+                if active_shots:
+                    current_quality.pop(active_shots.pop())
                 retakes += 1
             continue
         index, t, filename = row["i"], row["t"], row["file"]
@@ -367,13 +552,37 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
         if frame is None:
             raise ValueError("録画フレームを復号できませんでした")
         decision = detector.update(t, frame)
+        shot = decision.candidate
         if decision.capture:
             captures.append({"i": index, "t": t})
+            shot = f"{len(captures):04d}"
+            detector.bind_last(shot)
+            active_shots.append(shot)
+        elif shot is not None:
+            candidates.append({"i": index, "t": t, "shot": shot})
+        latest = active_shots[-1] if active_shots else None
+        if decision.state == "same_page" and decision.match is not None and decision.match != latest:
+            matches.append({"i": index, "t": t, "shot": decision.match})
+        if shot is not None:
+            if index in recorded_blur:
+                blur, source = recorded_blur[index], "recorded"
+            else:
+                # 縮小フレームで測ったぼけは元の解像度での値とは異なる。
+                blur, source = blur_score(frame), "small"
+            measured = shot_quality(blur, decision.features, detector.config)
+            quality.append({"i": index, "t": t, "shot": shot, "blur_source": source, **measured})
+            if decision.capture:
+                current_quality[shot] = measured
+            elif better(measured, current_quality[shot], detector.config):
+                replacements.append({
+                    "i": index, "shot": shot, "from": current_quality[shot]["score"], "to": measured["score"],
+                })
+                current_quality[shot] = measured
         if row["capture"]:
             recorded_captures.append(index)
         states[decision.state] += 1
         for name, value in decision.features.items():
-            if name == "page_match" and value == -1:
+            if name in ("page_match", "match_checked") and value == -1:
                 continue
             features.setdefault(name, []).append(value)
 
@@ -383,6 +592,10 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
         "frames": sum(states.values()),
         "retakes": retakes,
         "captures": captures,
+        "candidates": candidates,
+        "matches": matches,
+        "quality": quality,
+        "replacements": replacements,
         "recorded_captures": recorded_captures,
         "only_replay": sorted(replay_indices - recorded_indices),
         "only_recorded": sorted(recorded_indices - replay_indices),

@@ -299,7 +299,9 @@ def test_sessions_and_bookmark_with_legacy_ledger() -> None:
         assert ledger.load(book)["derived"]["sessions"] == [
             {"session": None, "shots": ["0001", "0002"], "pages": 2, "first_label": "ix", "last_label": "x"},
         ]
-        assert ledger.bookmark(book) == {"shot": "0002", "page": "0002", "number": 10, "label": "x", "next_label": "xi"}
+        assert ledger.bookmark(book) == {
+            "shot": "0002", "page": "0002", "number": 10, "label": "x", "next_label": "xi", "visited": False,
+        }
 
         later = "2026-12-07T10:00:00+09:00"
         for shot, session in (("0003", _AT), ("0004", _AT), ("0005", later)):
@@ -317,8 +319,77 @@ def test_sessions_and_bookmark_with_legacy_ledger() -> None:
         ]
         assert data["derived"]["order"][-1] == "0004R"
         assert ledger.bookmark(book) == data["derived"]["bookmark"] == {
-            "shot": "0005", "page": "0005R", "number": 4, "label": "4", "next_label": "5",
+            "shot": "0005", "page": "0005R", "number": 4, "label": "4", "next_label": "5", "visited": False,
         }
+
+
+def test_record_visit_and_remove_shot() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        path = book / ledger.LEDGER_FILE
+        path.write_text(json.dumps(_fixture({"0001": {"": "24"}, "0002": {"": "25"}})), encoding="utf-8")
+        try:
+            ledger.record_visit(book, "0003")
+        except ValueError as exc:
+            assert str(exc) == "0003 は台帳にありません"
+        else:
+            assert False, "台帳にない撮影を訪問として記録した"
+        assert "visit" not in ledger.load(book)
+
+        data = ledger.record_visit(book, "0001", session=_AT)
+        assert data["visit"] == {"shot": "0001", "at": data["updated_at"], "latest": "0002", "session": _AT}
+        assert ledger.bookmark(book) == {
+            "shot": "0001", "page": "0001", "number": 24, "label": "24", "next_label": "25", "visited": True,
+        }
+        ledger.record_reading(book, "0003", "", "capture", _reading("26"))
+        assert ledger.bookmark(book) == {
+            "shot": "0003", "page": "0003", "number": 26, "label": "26", "next_label": "27", "visited": False,
+        }
+        assert ledger.record_visit(book, "0001")["visit"]["session"] is None
+        assert "visit" not in ledger.remove_shot(book, "0001")
+        assert "visit" not in ledger.load(book)
+        assert not ledger.bookmark(book)["visited"]
+
+
+def test_invalid_visit() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        path = book / ledger.LEDGER_FILE
+        data = _fixture({"0001": {"": "24"}})
+        visit = {"shot": "0001", "latest": "0001", "at": _AT, "session": None}
+        for invalid in (
+            None, [], {**visit, "shot": "1"}, {**visit, "latest": 1},
+            {**visit, "at": None}, {**visit, "session": False},
+            {key: value for key, value in visit.items() if key != "session"},
+        ):
+            path.write_text(json.dumps({**data, "visit": invalid}), encoding="utf-8")
+            try:
+                ledger.load(book)
+            except ValueError as exc:
+                assert str(exc) == "ledger.json の記録形式が正しくありません"
+            else:
+                assert False, invalid
+
+
+def test_match_candidates() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        assert ledger.match_candidates(ledger.load(book), span=20, limit=6) == []
+        path = book / ledger.LEDGER_FILE
+        path.write_text(json.dumps(_fixture({
+            "0001": {"": "xxiv"}, "0002": {"L": "22", "R": None}, "0003": {"": "24"},
+            "0004": {"": "25"}, "0005": {"": "30"}, "0006": {},
+        })), encoding="utf-8")
+        assert ledger.match_candidates(ledger.load(book), span=20, limit=6) == []
+        ledger.record_visit(book, "0003")
+        data = ledger.load(book)
+        inferred = next(page for page in data["derived"]["pages"] if page["page"] == "0002R")
+        assert inferred["number"] == 23 and inferred["inferred"]
+        assert ledger.match_candidates(data, span=6, limit=6) == ["0003", "0004", "0002", "0005"]
+        assert ledger.match_candidates(data, span=1, limit=6) == ["0003", "0004", "0002"]
+        assert ledger.match_candidates(data, span=0, limit=6) == ["0003"]
+        assert ledger.match_candidates(data, span=20, limit=1, exclude=iter(["0003"])) == ["0004"]
+        assert ledger.match_candidates(data, span=20, limit=0) == []
 
 
 def test_find_page() -> None:
@@ -554,6 +625,9 @@ if __name__ == "__main__":
     test_failed_reading_is_not_evidence_of_an_unnumbered_page()
     test_retake_and_save()
     test_sessions_and_bookmark_with_legacy_ledger()
+    test_record_visit_and_remove_shot()
+    test_invalid_visit()
+    test_match_candidates()
     test_find_page()
     test_thread_writes_keep_every_reading()
     test_stale_lock_and_saved_derived()

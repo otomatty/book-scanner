@@ -9,6 +9,7 @@ import io
 import json
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -245,7 +246,8 @@ def test_dedupe_window() -> None:
     first, second = page(), page(1)
     for config, expected in (
         (detect.Config(), "same_page"),
-        (detect.Config(dedupe_window=1), "captured"),
+        (detect.Config(dedupe_window=1), "same_page"),
+        (detect.Config(dedupe_window=1, ledger_candidates=0), "captured"),
     ):
         detector = detect.Detector(config)
         assert sum(d.capture for d in hold(detector, first, 0)) == 1
@@ -290,6 +292,12 @@ def test_min_interval() -> None:
 
 def test_load_config() -> None:
     assert detect.load_config() == detect.Config()
+    assert detect.Config() == detect.Config(
+        improve_interval_s=10.0, improve_retry_s=2.0, improve_max=30, improve_margin=0.01,
+        improve_hand_ok=0.001, quality_hand_weight=10.0, quality_shape_weight=0.5,
+        ledger_candidates=6, ledger_span_pages=20, keep_replaced=True,
+        attention_s=3.0, attention_lost_s=10.0,
+    )
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "config.json"
         assert detect.load_config(path) == detect.Config()
@@ -303,7 +311,13 @@ def test_load_config() -> None:
         assert config == detect.Config(
             dark_max=30, still_s=1.0, same_page_min_inliers=95, orb_features=900, dedupe_window=1
         )
-        for invalid in ('{"dark_max": 40.0}', '{"dark_max": true}', '{"still_s": "0.6"}'):
+        for flag in (True, False):
+            path.write_text(json.dumps({"keep_replaced": flag}), encoding="utf-8")
+            assert detect.load_config(path).keep_replaced is flag
+        for invalid in (
+            '{"dark_max": 40.0}', '{"dark_max": true}', '{"still_s": "0.6"}',
+            '{"improve_retry_s": true}', '{"keep_replaced": 1}', '{"keep_replaced": "true"}',
+        ):
             path.write_text(invalid, encoding="utf-8")
             try:
                 detect.load_config(path)
@@ -311,6 +325,148 @@ def test_load_config() -> None:
                 pass
             else:
                 assert False, invalid
+
+
+def test_frame_features_and_describe_page() -> None:
+    frame = page()
+    config = detect.Config()
+    features, gray, paper = detect.frame_features(frame, config)
+    decision = detect.Detector(config).update(0, frame)
+    assert features == {name: decision.features[name] for name in features}
+    assert np.array_equal(gray, cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+    assert paper.shape == gray.shape
+    assert 0 < cv2.countNonZero(paper) < gray.size
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = [executor.submit(detect.describe_page, frame, config) for _ in range(2)]
+        first, second = (result.result() for result in results)
+    assert len(first.points) > config.same_page_min_inliers
+    assert first.descriptors is not None
+    assert np.array_equal(first.points, second.points)
+    assert np.array_equal(first.descriptors, second.descriptors)
+
+
+def test_shot_quality() -> None:
+    frame = page()
+    blurred = cv2.GaussianBlur(frame, (0, 0), 3)
+    skin = frame.copy()
+    skin[170:210, 210:265] = (80, 120, 200)
+    blur = detect.blur_score(frame)
+    blurred_score = detect.blur_score(blurred)
+    assert blurred_score > blur
+    config = detect.Config(blur_max=(blur + blurred_score) / 2)
+    clean_quality = detect.shot_quality(blur, detect.frame_features(frame, config)[0], config)
+    blur_quality = detect.shot_quality(blurred_score, detect.frame_features(blurred, config)[0], config)
+    skin_quality = detect.shot_quality(blur, detect.frame_features(skin, config)[0], config)
+    assert clean_quality["good"]
+    assert not blur_quality["good"] and not skin_quality["good"]
+    assert skin_quality["hand_frac"] > config.improve_hand_ok
+    assert detect.better(clean_quality, blur_quality, config)
+    assert detect.better(clean_quality, skin_quality, config)
+    assert not detect.better({"score": 0.49}, {"score": 0.5}, config)
+
+
+def test_improve_candidates() -> None:
+    config = detect.Config(improve_interval_s=2.0, improve_retry_s=0.5, improve_max=4)
+    detector = detect.Detector(config)
+    frame = page()
+    captured = hold(detector, frame, 0, frames=6)[-1]
+    assert captured.capture and captured.candidate is None
+    detector.bind_last("0001")
+    decisions = hold(detector, frame, 0.75, frames=32)
+    assert all(d.state == "captured" and d.match == "0001" and not d.capture for d in decisions)
+    assert [i for i, d in enumerate(decisions) if d.candidate == "0001"] == [15, 31]
+    assert all(d.features["match_checked"] == -1 for d in decisions)
+
+    detector.set_needs_better("0001", True)
+    decisions = hold(detector, frame, 4.75, frames=4)
+    assert [d.candidate for d in decisions] == [None, None, None, "0001"]
+    assert detector.update(5.25, np.roll(frame, 45, axis=1)).state == "moving"
+    decisions = hold(detector, frame, 5.375, frames=16)
+    same = [(i, d) for i, d in enumerate(decisions) if d.state == "same_page"]
+    assert same and all(d.match == "0001" for _, d in same)
+    assert [(i, d.candidate) for i, d in same if d.candidate is not None] == [(6, "0001")]
+    assert [d.features["match_checked"] for _, d in same] == [1] + [-1] * (len(same) - 1)
+    assert not any(d.candidate for d in hold(detector, frame, 8, frames=16))
+
+
+def test_older_page_matches() -> None:
+    frames = [page(seed) for seed in range(1, 6)]
+    for extra in (6, 0):
+        detector = detect.Detector(detect.Config(ledger_candidates=extra))
+        for i, frame in enumerate(frames, 1):
+            captured, = [d for d in hold(detector, frame, i * 1.25) if d.capture]
+            assert captured.candidate is None
+            detector.bind_last(f"{i:04d}")
+        returned = hold(detector, frames[0], 7.5)
+        checked, = [d for d in returned if d.features["match_checked"] != -1]
+        if extra:
+            assert checked.features["match_checked"] == 5
+            assert returned[-1].state == "same_page" and returned[-1].match == "0001"
+        else:
+            assert checked.features["match_checked"] == 3
+            assert checked.capture and checked.match is None
+
+
+def test_known_page_matches() -> None:
+    config = detect.Config(ledger_candidates=3, improve_interval_s=1)
+    detector = detect.Detector(config)
+    assert any(d.capture for d in hold(detector, page(1), 0))
+    detector.bind_last("0001")
+    frame = page(9)
+    detector.add_known("0001", detect.describe_page(page(1), config))
+    detector.add_known("0009", detect.describe_page(frame, config))
+    detector.add_known("0010", detect.describe_page(page(10), config))
+    detector.add_known("0011", detect.describe_page(page(11), config))
+    detector.set_candidates(["欠番", "0001", "0010", "0010", "0009", "0011"])
+    first = hold(detector, frame, 1.25)
+    checked, = [d for d in first if d.features["match_checked"] != -1]
+    assert checked.features["match_checked"] == 3
+    assert first[-1].state == "same_page" and first[-1].match == "0009"
+    assert all(d.candidate is None for d in first)
+    assert detector.update(3, frame).candidate == "0009"
+
+    detector = detect.Detector(config)
+    detector.add_known("0009", detect.describe_page(frame, config))
+    detector.set_candidates(["0009"])
+    detector.rebind("0009", "0012")
+    first = hold(detector, frame, 0)
+    assert not any(d.capture for d in first)
+    assert first[-1].state == "same_page" and first[-1].match == "0012"
+
+
+def test_rebind_and_undo_candidates() -> None:
+    config = detect.Config(improve_interval_s=10, improve_retry_s=1.5, improve_max=2)
+    detector = detect.Detector(config)
+    frame = page()
+    assert hold(detector, frame, 0, frames=6)[-1].capture
+    detector.bind_last("0001")
+    detector.set_needs_better("0001", True)
+    assert detector.update(2.125, frame).candidate == "0001"
+    detector.update(2.25, np.roll(frame, 45, axis=1))
+    assert hold(detector, frame, 2.375)[-1].match == "0001"
+    detector.rebind("0001", "0012")
+    decision = detector.update(3.5, frame)
+    assert decision.match == "0012" and decision.candidate is None
+    assert decision.features["match_checked"] == -1
+    assert detector.update(3.625, frame).candidate == "0012"
+    assert detector.update(5.125, frame).candidate is None
+
+    detector.undo_last()
+    assert hold(detector, frame, 6, frames=6)[-1].capture
+    detector.bind_last("0012")
+    assert detector.update(8.125, frame).candidate is None
+    detector.set_needs_better("0012", True)
+    assert detector.update(8.25, frame).candidate == "0012"
+
+
+def test_invalid_detector_limits() -> None:
+    for name in ("ledger_candidates", "improve_max"):
+        try:
+            detect.Detector(detect.Config(**{name: -1}))
+        except ValueError as exc:
+            assert name in str(exc)
+        else:
+            assert False, name
 
 
 def test_replay() -> None:
@@ -410,6 +566,43 @@ def test_replay_retake() -> None:
         assert summary["only_replay"] == summary["only_recorded"] == []
 
 
+def test_replay_candidates_quality_and_matches() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "config.json").write_text('{"still_s": 0.25, "improve_interval_s": 0.5}', encoding="utf-8")
+        for index in (1, 2):
+            ok, jpeg = cv2.imencode(".jpg", page(index))
+            assert ok
+            (rec / f"{index}.jpg").write_bytes(jpeg.tobytes())
+        rows = [
+            {"i": i, "t": (i - 1) * 0.125, "file": f"{number}.jpg", "capture": False}
+            for i, number in enumerate([1] * 12 + [2] * 8 + [1] * 8, 1)
+        ]
+        log = rec / "frames.jsonl"
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        summary = detect.replay(rec)
+        assert summary["candidates"][:2] == [
+            {"i": 7, "t": 0.75, "shot": "0001"}, {"i": 11, "t": 1.25, "shot": "0001"},
+        ]
+        assert summary["matches"][0] == {"i": 24, "t": 2.875, "shot": "0001"}
+        assert all(row["shot"] == "0001" for row in summary["matches"])
+        assert all(row["blur_source"] == "small" for row in summary["quality"])
+        assert summary["replacements"] == []
+
+        rows.extend({"event": "quality", "i": i, "blur": blur} for i, blur in ((3, 0.4), (7, 0.0)))
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        recorded = detect.replay(rec)
+        for key in ("captures", "candidates", "matches"):
+            assert recorded[key] == summary[key]
+        scores = {row["i"]: row for row in recorded["quality"]}
+        assert scores[3]["blur_source"] == scores[7]["blur_source"] == "recorded"
+        assert scores[3]["blur"] == 0.4 and scores[7]["blur"] == 0.0
+        assert scores[11]["blur_source"] == "small"
+        assert recorded["replacements"] == [
+            {"i": 7, "shot": "0001", "from": scores[3]["score"], "to": scores[7]["score"]},
+        ]
+
+
 if __name__ == "__main__":
     test_first_capture()
     test_blur_score()
@@ -427,7 +620,15 @@ if __name__ == "__main__":
     test_exposure_change()
     test_min_interval()
     test_load_config()
+    test_frame_features_and_describe_page()
+    test_shot_quality()
+    test_improve_candidates()
+    test_older_page_matches()
+    test_known_page_matches()
+    test_rebind_and_undo_candidates()
+    test_invalid_detector_limits()
     test_replay()
     test_replay_missing_config()
     test_replay_retake()
+    test_replay_candidates_quality_and_matches()
     print("OK")
