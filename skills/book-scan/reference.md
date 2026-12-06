@@ -49,7 +49,35 @@
 
 `GET /api/status` にも `ledger` がある。撮影画面には表示しない。`ledger.unread` と最上位の `session` は終了時の要約にだけ出る。
 
+### `app.py` の主なキー
+
+`app.py` は本棚の画面を開き、画面が終わったとき（本棚の「終了」、Ctrl+C、`--max-seconds`）に要約 JSON を 1 つ出す。共通キーのほかに次を持つ。
+
+| キー | 意味 |
+| --- | --- |
+| `sessions` | 画面で読書を止めた回ごとの配列（止めた順）。撮り直しと撮り足しも 1 回に数える。各項目は `book`、`session`（読書の回の ID）、`shots`（その回に保存した撮影の枚数）、`pages`（その回で読んだページ数）、`first_label`・`last_label`（読んだ範囲の先頭・末尾のページ番号。なければ `null`）、`missing`（止めた時点で本に残っている抜けのラベルの配列）、`skipped`（未読のラベルの配列）、`closed`（本を閉じたか）、`processing_left`（HTML がまだない、または古いページ数） |
+| `processing` | 裏の処理の状態。キーは本の ID。各項目は `running`、`step`、`batch`、`queued`、`done_batches`、`failed_batches`、`last_error`、`finalize_pending`（PDF と Markdown の仕上げが残っているか）。`last_error` が `null` でなければ裏の処理が止まっている。`--no-process` のときは空 |
+| `stopped_by` | 終わったきっかけ（`button`、`interrupt`、`timeout`、`error`） |
+| `warnings` | 撮影中のぶれ、裏の処理の失敗、撮り直しの反映の失敗などの文。工程名が付くことがある |
+
+読書を一度も始めなければ `sessions` は空になる。本を閉じるとき（読み終えの画面の「本を閉じる」）に、裏の処理が PDF と Markdown まで作る。
+
+#### `app.py` の引数
+
+| 引数 | 意味 |
+| --- | --- |
+| `--books-dir` | 本の親フォルダ。既定は環境変数 `BOOK_SCAN_DIR`、なければリポジトリ直下の `books` |
+| `--book` | 本棚の先頭に出す本の ID。なければ作る |
+| `--port` | 待ち受けるポート（既定 `8767`） |
+| `--no-browser` | ブラウザを開かない |
+| `--config` | めくり検知の設定ファイル |
+| `--no-record` | 縮小映像と判定を録画しない |
+| `--max-seconds` | 起動から指定した秒数で終える |
+| `--no-process` | 裏の処理（補正・OCR・図や数式の認識・仕上げ）をしない。処理の担当を作らず、本を閉じても仕上げを頼まない。本棚の「処理の残り」は今までと同じ数え方で出る。処理は撮影のあとに `process.py` で行う |
+
 ### 読書の使い方とまとめて撮る使い方
+
+`app.py` の読書中は `reading` の動きをする（撮り直し・撮り足しも同じ）。`--mode` で選べるのは `scan.py` を直接使うときだけ。
 
 - 読みながら撮るときは `--mode reading` を使う。省略時も `reading`（8-32）。撮れた音と、ぼけ・手の警告は出さない。同じ見開きが続く間に候補を撮り、条件を満たしたときだけ画像を置き換える。候補は間隔（`improve_interval_s` または `improve_retry_s`）が経つ前に止めると撮らない。置き換えは、ぼけ・指・紙の形を合わせた点数が `improve_margin` を超えてよくなり、かつ候補が見開きの全体（左右の両方のページ）で現在の画像と一致したときだけ行う。片側だけ一致するめくりかけのフレームは使わない。要約の `candidates_rejected` は、点数が `improve_margin` を超えて改善したのに見開き全体の照合に通らなかった候補だけを数え、改善幅を満たさない候補は数えない。`edge`（本が画面の端にかかる）または `dark`（暗い）が `attention_s`（既定 3 秒）続いたら、画面に出して低い音を 1 回鳴らす。撮影後に本なしが `attention_lost_s`（既定 10 秒）続いたら `lost` として同じように知らせる。
 - データ化のためにまとめて撮るときは `--mode batch` を使う。1 見開き約 5 秒でめくる使い方で、撮れた音とすべての警告を出す。直前の撮影にぼけがあれば、画面で撮り直しを促す。
@@ -87,6 +115,7 @@
 | 本のフォルダ内のパス | 内容 |
 | --- | --- |
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
+| `raw/_retake/0001.jpg` | 撮り直しで差し替える前の画像（同じ番号の画像が既にあれば `retake-` で始まるフォルダに入る） |
 | `raw/_replaced/NNNN-<k>.jpg` | 置き換え前の画像。実機で点数を確かめるために残す。消してよい |
 | `rec/<日時>/` | 撮影中の縮小フレームと判定の録画 |
 | `ledger.json` | ページの台帳。撮影番号とページ番号の対応、本の順、抜け、未読、栞 |
@@ -97,6 +126,9 @@
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
 | `pdf/book.pdf` | 全ページをまとめた PDF。`pdf/book.pages.json` にページごとの印刷方式を記録する |
 | `review/issues.json` | 要確認の理由と箇所 |
+| `review/decisions.json` | 画面の確認での判定。`pages` にページ ID ごとの `decision`（`ok`、`later`、`retake`）、`at`、`items_sig`（判定したときの確認箇所の署名）を持つ。`ok` で、箇所が変わっていないページは確認の列から外れる |
+| `reading.json` | 読書の回の記録（開始、終了、読書時間、読み終えを見たか） |
+| `book.json` | 書名、総ページ数、作成日時 |
 | `md/book.md` | 全ページをまとめた Markdown。図は `md/figures/` の画像を `![](figures/...)` の形で参照する |
 | `logs/process.jsonl` | `process.py` 1 回につき 1 行。全体の要約と各工程の要約を記録する |
 | `scan_log.jsonl` | 撮影の要約。撮影画像ごとのぶれの記録を含む |
@@ -202,6 +234,22 @@ CLI は専用の一時フォルダで起動し、渡した画像と文章で応�
 | `cost_usd` | API で払った額（米ドル）。サブスクリプションは 0。額が分からなければ `null` |
 | `estimated_cost_usd` | CLI が返した定価での見積もり（米ドル）。見積もりがなければ `null` |
 
+## `scan.py` で自動撮影だけを使う
+
+画面（`app.py`）を使わず、撮影だけの画面で撮るときの手順。ふだんは SKILL.md の手順 2（`app.py`）を使う。
+
+```sh
+uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID
+```
+
+起動前に「ページをめくると自動で撮影されます。今日はここまでというときは、撮影画面の『停止』を押してください。直前の 1 枚を撮り直すときは『直前を撮り直す』を押してください」と伝える。バックグラウンドで起動し、終了の通知を待ってから出力の JSON を読む。
+
+- `ok` が `false` でも `count` が正なら、撮れた枚数を伝え、原因に対応したあと、続きを撮るか、撮れた分だけ処理するか聞く。撮影番号は続きから振られる。
+- `ok` が `true` なら、`count` の撮影枚数と、`blurry` のファイル名から撮影番号（`0003.jpg` なら `0003`）を伝える。`ledger.unavailable` が `null` でなければ、抜けは処理のあとで確かめると `warnings` の文をそのまま伝える。
+- `blurry` に項目があれば、撮り直すか聞く。撮影中は「直前を撮り直す」で直せる。停止後に特定のページだけ差し替えるには、`app.py` の確認の場面から撮り直す。
+- `ledger.bookmark` があり `next_label` が `null` でなければ「次は p.<next_label> からです」と伝える。`ledger.missing` または `ledger.duplicates` に項目があれば、`ledger.messages` の文をそのまま伝える。`ledger.skipped` は、利用者が尋ねたときだけ `ledger.skipped_messages` の文を伝える。
+- `ledger.missing` があれば、`after_shot` の見開きの次のページを開いて同じ ID で撮り足せると伝える。`app.py` の画面からも撮り足せる。
+
 ## 各工程を個別に実行する
 
 ふだんは `process.py` を使う。原因を調べるときや、工程を指定して実行するよう利用者に頼まれたときは、該当するコマンドを使う。`BOOK_ID` と `${CLAUDE_SKILL_DIR}` の扱いは [SKILL.md](SKILL.md) と同じ。工程を順に実行する場合は、各工程の要約で `ok` が `true` であることを確認してから次へ進む。
@@ -210,7 +258,8 @@ CLI は専用の一時フォルダで起動し、渡した画像と文章で応�
 
 | 工程 | コマンド |
 | --- | --- |
-| 自動撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID` |
+| 画面（本棚、読書、確認、撮り直し、撮り足し） | `uv run "${CLAUDE_SKILL_DIR}/scripts/app.py" --book BOOK_ID` |
+| 自動撮影（読みながら撮る） | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID` |
 | 自動撮影（まとめて撮る） | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID --mode batch` |
 | 指定枚数の撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/capture.py" --book BOOK_ID --count 1` |
 | 見開きの補正と分割 | `uv run "${CLAUDE_SKILL_DIR}/scripts/correct.py" --book BOOK_ID` |

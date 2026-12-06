@@ -28,8 +28,9 @@ const dateLabel = (value, full = false) => {
   return full ? `${date.getFullYear()}/${day}` : day;
 };
 const query = params => new URLSearchParams(params).toString();
-const hash = (scene, book, session) => "#" + query({
-  scene, ...(book ? { book } : {}), ...(session ? { session } : {}),
+const hash = (scene, book, session, page, extra) => "#" + query({
+  scene, ...(book ? { book } : {}), ...(session ? { session } : {}), ...(page ? { page } : {}),
+  ...(extra || {}),
 });
 const button = (action, label, kind = "", book = "", extra = "") =>
   `<button type="button" data-action="${action}" data-book="${escape(book)}" class="${kind}" aria-label="${escape(label)}" ${extra}>${escape(label)}</button>`;
@@ -53,8 +54,18 @@ let audio;
 let busy = false;
 let pendingHash = false;
 let quitting = false;
+let review = null;
+let noteTimer;
+let capture = null;
+let captureIntent = false;
+let returnTimer;
 
-class RequestError extends Error {}
+class RequestError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function request(path, body) {
   let response;
@@ -72,7 +83,7 @@ async function request(path, body) {
   }
   connection.hidden = true;
   const result = await response.json();
-  if (!response.ok) throw new RequestError(result.error);
+  if (!response.ok) throw new RequestError(result.error, response.status);
   return result;
 }
 
@@ -174,7 +185,9 @@ function shelfCard(item) {
         ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>
-    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}${label === "処理の残り" && item.processing?.running
+    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${label === "確認が必要" && value >= 1
+      ? `<a href="${escape(hash("review", item.id))}" class="button plain count-button" aria-label="確認が必要 ${value} ページを確認する">${value}</a>`
+      : value}${label === "処理の残り" && item.processing?.running
       ? ' <small class="running">処理中</small>' : ""}${label === "処理の残り" && item.pending_shots
       ? ` <small>中断 ${item.pending_shots} 枚</small>` : ""}</dd></div>`).join("")}</dl>
     ${unclosed ? link(hash("close", item.id, unclosed.session),
@@ -208,11 +221,17 @@ function shelf({ books, default_id }) {
   </section>`, true);
 }
 
+function fillButton(book, after, before) {
+  return button("fill", "今開いて撮り足す", "plain", book,
+    `data-after="${escape(after)}" data-before="${escape(before ?? "")}"`);
+}
+
 function closeView(item) {
   const missing = item.missing.length
     ? `<ul class="missing-list">${item.missing.map(gap =>
       `<li><strong>${escape(gap.label)}</strong><p>${escape(gap.message)}</p>
-      ${gap.cause === "double_turn" && !gap.message?.includes("2 枚同時") ? "<p>2 枚同時にめくった可能性</p>" : ""}</li>`).join("")}</ul>`
+      ${gap.cause === "double_turn" && !gap.message?.includes("2 枚同時") ? "<p>2 枚同時にめくった可能性</p>" : ""}
+      ${gap.after_shot ? fillButton(item.book, gap.after_shot, gap.before_shot) : ""}</li>`).join("")}</ul>`
     : "<strong>なし</strong>";
   return frame(`<section class="close-page">
     ${heading("今日はここまで", `${dateLabel(item.started_at, true)} <span class="divider">／</span> ${escape(item.title)}`,
@@ -225,7 +244,8 @@ function closeView(item) {
     <div class="close-rows">
       <div class="close-row ${item.missing.length ? "gap-row" : ""}"><h2>抜けの疑い</h2><div>${missing}</div></div>
       <div class="close-row"><h2>未読</h2><div><strong>${escape(item.skipped.join("、") || "なし")}</strong><p>拾い読みで飛ばした範囲。読んだときに撮れる</p></div></div>
-      <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p></div></div>
+      <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p>
+        ${item.review >= 1 ? link(hash("review", item.book), "今確認する", "button plain") : ""}</div></div>
       <div class="close-row"><h2>処理の残り</h2><div><strong>${item.processing_left} ページ</strong>${processingNote(item.processing)}</div></div>
     </div>
     <footer class="close-footer"><div><b>エージェントへの要約</b><p>${escape(item.summary)}</p></div>
@@ -281,9 +301,279 @@ function selectPage(index, focus = false) {
   if (cell.processing && cell.state !== "processing") notes.push(states.processing);
   if (cell.inferred) notes.push("前後のページから推定");
   if (cell.duplicate) notes.push("同じ番号を複数撮影");
+  const check = cell.review_pages?.length
+    ? link(hash("review", data.id, null, cell.review_pages[0]), "確認する", "button plain") : "";
+  const fill = cell.state === "gap" && cell.after_shot
+    ? button("fill", "撮り足す", "plain", data.id,
+      `data-after="${escape(cell.after_shot)}" data-before="${escape(cell.before_shot ?? "")}"`) : "";
   document.querySelector(".page-detail").innerHTML =
-    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>`;
+    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>${check}${fill}`;
   if (focus) target.focus();
+}
+
+const reasonNames = {
+  blur: "ぼけ", fallback: "再現できず画像のページ", not_rebuilt: "再現がない", stale: "再現が古い",
+  haiku_response_unreadable: "Haiku の応答が読めない", low_confidence: "信頼度の低い行",
+  unplaced_lines: "領域に入らなかった行", equation_latex: "数式（Haiku の書き起こし）",
+  code_text_differs: "コードの食い違い", code_text_missing: "コードの文字がない（Haiku が空）",
+  table_text_differs: "表の食い違い", page_number_gap: "ページ番号の飛び",
+  page_number_duplicate: "ページ番号の重複", page_number_mismatch: "ページ番号の食い違い",
+  unknown_line_ids: "不明な行",
+};
+const DECISIONS = ["ok", "later", "retake"];
+const circled = number => number <= 20 ? String.fromCodePoint(0x2460 + number - 1) : String(number);
+const clip = (value, length = 60) => {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > length ? `${text.slice(0, length)}…` : text;
+};
+
+function itemDetail(item) {
+  const haiku = item.haiku_text ?? item.latex;
+  if (item.ocr_text !== undefined || haiku !== undefined) {
+    return `OCR『${clip(item.ocr_text)}』→ Haiku『${clip(haiku)}』`;
+  }
+  if (typeof item.text === "string") return `『${clip(item.text)}』`;
+  const note = item.message ?? item.reason;
+  return typeof note === "string" ? clip(note, 100) : "";
+}
+
+function reviewPaper(source, page, size) {
+  const marks = page.items.map((item, index) => item.box ? `<button type="button" class="mark" data-action="mark"
+    data-index="${index}" aria-pressed="${review.active === index}" aria-label="${circled(index + 1)} ${escape(reasonNames[item.kind] ?? item.kind)}"
+    ${size ? "" : "hidden"}>${circled(index + 1)}</button>` : "").join("");
+  const id = encodeURIComponent(data.book);
+  const name = encodeURIComponent(page.page);
+  const badge = page.processing ? ' <span class="badge">処理中</span>' : "";
+  if (source) {
+    return `<section class="paper-panel"><h2>元ページ${badge}</h2><div class="paper paper-source">${page.has_image
+      ? `<img src="/book/${id}/pages/${name}.png" alt="元ページ ${escape(page.label ?? page.page)}">` : '<p class="paper-empty">元ページの画像がありません</p>'}${marks}</div></section>`;
+  }
+  return `<section class="paper-panel"><h2>再現${badge}</h2><div class="paper paper-render">${page.has_html
+    ? `<iframe sandbox="allow-scripts" src="/book/${id}/html/${name}.html" title="再現 ${escape(page.label ?? page.page)}"></iframe>`
+    : '<p class="paper-empty">まだ再現していません（処理中）</p>'}${marks}</div></section>`;
+}
+
+function reviewSummary() {
+  const outcomes = Object.values(review.outcomes);
+  const count = key => outcomes.filter(value => value === key).length;
+  const base = review.queue.length
+    ? `確認 ${outcomes.length} ページ: OK ${count("ok")}、あとで ${count("later")}、撮り直し ${count("retake")}`
+    : "確認が必要なページはありません";
+  const text = review.resolved ? `${base}、解消 ${review.resolved}` : base;
+  return frame(`<section class="review review-summary">
+    ${heading("確認", escape(data.title))}
+    <p class="review-result" role="status">${escape(text)}</p>
+    <div class="actions">${link(hash("shelf"), "本棚へ", "button primary")}${link(hash("book", data.book), "1 冊の全体", "button plain")}</div>
+  </section>`);
+}
+
+function reviewView() {
+  const { queue, index } = review;
+  if (!queue.length || review.finished) return reviewSummary();
+  const page = queue[index];
+  const size = review.sizes[page.page];
+  const locked = page.can_decide === false ? "disabled" : "";
+  const list = page.items.map((item, number) => `<li><button type="button" data-action="issue" data-index="${number}"
+    aria-pressed="${review.active === number}"><b>${circled(number + 1)}</b>
+    <span class="issue-kind">${escape(reasonNames[item.kind] ?? item.kind)}</span>
+    ${item.box ? "" : '<em class="whole">ページ全体</em>'}
+    <span class="issue-detail">${escape(itemDetail(item))}</span></button></li>`).join("");
+  return frame(`<section class="review">
+    ${heading(`確認 <span>p.${escape(page.label ?? page.page)}</span>`,
+      `${escape(data.title)} <span class="divider">／</span> 後で確認できる`,
+      `<div class="review-progress"><span>${index + 1} / ${queue.length} ページ</span><progress value="${index + 1}" max="${queue.length}" aria-label="確認の進み具合"></progress></div>`)}
+    <div class="paper-comparison">${reviewPaper(true, page, size)}${reviewPaper(false, page, size)}</div>
+    <ol class="issue-list" aria-label="確認が必要な箇所">${list}</ol>
+    <div class="review-actions">
+      <button type="button" data-action="review-prev" aria-label="前のページ" ${index === 0 ? "disabled" : ""}>← 前</button>
+      <div class="actions">
+        <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK" ${locked}>OK <kbd>Enter</kbd></button>
+        <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す" ${locked}>撮り直す <kbd>R</kbd></button>
+        <button type="button" data-action="decide" data-decision="later" aria-label="あとで" ${locked}>あとで <kbd>S</kbd></button>
+      </div>
+      <span class="review-note" role="status">${escape(page.can_decide === false ? "撮り直した画像を処理しています。終わると判定できます" : review.note)}</span>
+      <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
+    </div>
+    <dialog id="retake-confirm" aria-labelledby="retake-title"><h2 id="retake-title">撮り直し</h2>
+      <p>見開き ${escape(page.shot)}${page.spread ? `（${escape(page.spread)}）` : ""}を撮り直します。カメラの場面に移ります</p>
+      <div class="actions">
+        <button type="button" class="primary" data-action="retake-go" aria-label="進む" autofocus>進む <kbd>Enter</kbd></button>
+        <button type="button" data-action="retake-cancel" aria-label="戻る">戻る <kbd>Esc</kbd></button>
+      </div>
+    </dialog>
+  </section>`);
+}
+
+function layoutReview() {
+  if (!review || review.finished) return;
+  const page = review.queue[review.index];
+  const source = document.querySelector(".paper-source");
+  const render = document.querySelector(".paper-render");
+  const image = source?.querySelector("img");
+  const size = page && review.sizes[page.page];
+  if (!size || !image || !image.clientWidth) return;
+  for (const mark of document.querySelectorAll(".mark")) {
+    const box = page.items[Number(mark.dataset.index)]?.box;
+    if (!Array.isArray(box) || box.length !== 4) continue;
+    const [x0, y0, x1, y1] = box;
+    const percent = (value, whole) => Math.min(100, Math.max(0, 100 * value / whole));
+    const left = percent(Math.min(x0, x1), size.w);
+    const top = percent(Math.min(y0, y1), size.h);
+    mark.style.cssText = `left:${left}%;top:${top}%;width:${Math.max(0, percent(Math.max(x0, x1), size.w) - left)}%;`
+      + `height:${Math.max(0, percent(Math.max(y0, y1), size.h) - top)}%`;
+    mark.hidden = false;
+  }
+  render.style.width = `${image.clientWidth}px`;
+  render.style.height = `${image.clientHeight}px`;
+  const frameElement = render.querySelector("iframe");
+  if (frameElement) {
+    // 再現の HTML はページ画像の画素を 11.7 画素/mm の mm に換えた大きさ。縦横比は元ページと同じ。
+    const width = size.w / 11.7 * 96 / 25.4;
+    const height = size.h / 11.7 * 96 / 25.4;
+    frameElement.style.cssText = `width:${width}px;height:${height}px;transform:scale(${image.clientWidth / width})`;
+  }
+}
+
+function renderReview() {
+  app.innerHTML = reviewView();
+  const page = review.queue[review.index];
+  const image = document.querySelector(".paper-source img");
+  if (!image || !page || review.finished) return;
+  const ready = () => {
+    if (!image.naturalWidth) return;
+    review.sizes[page.page] = { w: image.naturalWidth, h: image.naturalHeight };
+    layoutReview();
+  };
+  if (image.complete) ready();
+  else image.addEventListener("load", ready, { once: true });
+}
+
+window.addEventListener("resize", () => layoutReview());
+
+function initReview(result, wanted) {
+  const queue = result.pages.map(page => ({ ...page }));
+  const found = queue.findIndex(page => page.page === wanted);
+  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, resolved: 0, finished: false, note: "" };
+}
+
+function updateReview(result) {
+  if (!review) {
+    initReview(result, scene.page);
+    renderReview();
+    return;
+  }
+  const shown = review.queue[review.index];
+  const before = JSON.stringify([shown, review.queue.length, review.resolved]);
+  for (const fresh of result.pages) {
+    const known = review.queue.findIndex(page => page.page === fresh.page);
+    if (known >= 0) review.queue[known] = { ...fresh, decision: review.outcomes[fresh.page] ?? fresh.decision };
+    else if (!review.finished) review.queue.push({ ...fresh });
+  }
+  // 裏の処理で問題が解消したページ（返ってこず、この画面で判定もしていない）は列から外す。
+  const returned = new Set(result.pages.map(page => page.page));
+  const gone = review.queue.filter(page => !returned.has(page.page) && !(page.page in review.outcomes));
+  if (gone.length) {
+    const dropped = new Set(gone.map(page => page.page));
+    const current = review.queue[review.index];
+    const after = review.queue.slice(review.index + 1).filter(page => !dropped.has(page.page));
+    review.queue = review.queue.filter(page => !dropped.has(page.page));
+    review.resolved += gone.length;
+    if (!current || !dropped.has(current.page)) {
+      review.index = Math.max(0, review.queue.findIndex(page => page.page === current?.page));
+    } else {
+      // 表示中のページが外れたら、次の未判定のページへ移る。なければまとめを出す。
+      const undecided = page => !(page.page in review.outcomes);
+      const next = after.find(undecided) ?? review.queue.find(undecided);
+      if (next) {
+        review.index = review.queue.indexOf(next);
+        review.active = 0;
+        review.note = "";
+      } else {
+        review.finished = true;
+        review.index = Math.min(review.index, Math.max(0, review.queue.length - 1));
+      }
+    }
+  }
+  if (JSON.stringify([review.queue[review.index], review.queue.length, review.resolved]) !== before) renderReview();
+}
+
+function reviewMove(delta) {
+  if (!review || review.finished) return;
+  const index = review.index + delta;
+  if (index < 0 || index >= review.queue.length) return;
+  review.index = index;
+  review.active = 0;
+  review.note = "";
+  renderReview();
+}
+
+function reviewSelect(index) {
+  review.active = review.active === index ? null : index;
+  for (const control of document.querySelectorAll(".mark, .issue-list button")) {
+    control.setAttribute("aria-pressed", String(Number(control.dataset.index) === review.active));
+  }
+}
+
+function reviewRetake() {
+  const dialog = document.querySelector("#retake-confirm");
+  if (dialog && !dialog.open) dialog.showModal();
+}
+
+function reviewGoRetake() {
+  const page = review?.queue[review.index];
+  document.querySelector("#retake-confirm")?.close();
+  if (!page) return;
+  action(async () => {
+    await decideRequest(page, "retake");
+    page.decision = "retake";
+    review.outcomes[page.page] = "retake";
+    captureIntent = true;
+    go("capture", data.book, null, false, null,
+      { kind: "retake", shot: page.shot, return: hash("review", data.book, null, page.page) });
+  });
+}
+
+function reviewDecide(decision) {
+  if (!review || review.finished || !DECISIONS.includes(decision)) return;
+  if (review.queue[review.index]?.can_decide === false) return;
+  if (decision === "retake") {
+    reviewRetake();
+    return;
+  }
+  const page = review.queue[review.index];
+  if (!page || page.can_decide === false) return;
+  action(async () => {
+    await decideRequest(page, decision);
+    page.decision = decision;
+    review.outcomes[page.page] = decision;
+    review.note = "";
+    if (review.index + 1 >= review.queue.length) review.finished = true;
+    else review.index += 1;
+    review.active = 0;
+    renderReview();
+  });
+}
+
+// 見ている確認の内容（items_sig）を付けて判定を送る。内容が変わっていた（409）ら、保存されていないので、
+// 一覧を取り直して表示し直す。
+async function decideRequest(page, decision) {
+  try {
+    await request("/api/review/decide", { book: data.book, page: page.page, decision, items_sig: page.items_sig });
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 409) {
+      try {
+        const fresh = await request(`/api/review?${query({ book: data.book })}`);
+        updateReview(fresh);
+      } catch {
+        // 取り直せなくても、次の更新で最新になる。
+      }
+      if (review) {
+        review.note = error.message;
+        renderReview();
+      }
+    }
+    throw error;
+  }
 }
 
 function readingView(info, opening = false) {
@@ -398,23 +688,233 @@ function updateReading(info) {
   }
 }
 
-function locationScene() {
-  const params = new URLSearchParams(location.hash.slice(1));
+const SHOT_ID = /^[0-9]{4}$/;
+const RETURN_SCENE = /^#scene=(shelf|close|book|review)(&|$)/;
+const safeReturn = value => typeof value === "string" && RETURN_SCENE.test(value) ? value : "#scene=shelf";
+
+function parseScene(params) {
   const name = params.get("scene");
-  return {
-    name: ["reading", "close", "book"].includes(name) ? name : "shelf",
-    book: params.get("book"), session: params.get("session"),
+  const found = {
+    name: ["reading", "close", "book", "review", "capture"].includes(name) ? name : "shelf",
+    book: params.get("book"), session: params.get("session"), page: params.get("page"),
   };
+  if (found.name !== "capture") return found;
+  const kind = params.get("kind");
+  const shot = params.get("shot");
+  const after = params.get("after");
+  const before = params.get("before");
+  if (!found.book || !((kind === "retake" && SHOT_ID.test(shot ?? ""))
+      || (kind === "fill" && SHOT_ID.test(after ?? "") && (!before || SHOT_ID.test(before))))) {
+    return { ...found, name: "shelf" };
+  }
+  found.extra = kind === "retake"
+    ? { kind, shot, return: safeReturn(params.get("return")) }
+    : { kind, after, ...(before ? { before } : {}), return: safeReturn(params.get("return")) };
+  return found;
 }
 
-function go(name, book, session, replace = false) {
-  const destination = hash(name, book, session);
+function locationScene() {
+  return parseScene(new URLSearchParams(location.hash.slice(1)));
+}
+
+function sceneKey(next) {
+  return hash(next.name, next.book, next.session, next.page, next.extra);
+}
+
+function go(name, book, session, replace = false, page = null, extra = null) {
+  const destination = hash(name, book, session, page, extra);
+  goHash(destination, replace);
+}
+
+function goHash(destination, replace = false) {
   if (destination !== location.hash) {
     if (replace) history.replaceState(null, "", destination);
     else history.pushState(null, "", destination);
   }
   pendingHash = true;
   if (!busy) syncHash();
+}
+
+
+// 撮り直し・撮り足しの場面（8-57、8-58）
+const spreadLabel = labels => !labels.length ? null
+  : labels.length === 1 ? `p.${labels[0]}` : `p.${labels[0]}–${labels[labels.length - 1]}`;
+
+function captureLabels(c, cells, pages) {
+  const labelsOf = shot => cells.filter(cell => cell.shots.includes(shot)).map(cell => String(cell.label));
+  if (c.kind === "retake") {
+    c.spread = spreadLabel(labelsOf(c.shot));
+    const reasons = {};
+    for (const page of pages.filter(row => row.shot === c.shot)) {
+      for (const kind of Object.keys(page.reasons ?? {})) reasons[kind] = true;
+      for (const item of page.items ?? []) reasons[item.kind] = true;
+    }
+    c.reasons = Object.keys(reasons).map(kind => reasonNames[kind] ?? kind);
+    return;
+  }
+  const gap = cells.filter(cell => cell.state === "gap" && cell.after_shot === c.after
+    && (cell.before_shot ?? null) === (c.before ?? null)).map(cell => String(cell.label));
+  c.gap = spreadLabel(gap);
+  const previous = labelsOf(c.after);
+  c.previous = previous.length ? previous[previous.length - 1] : null;
+  c.beforeSpread = c.before ? spreadLabel(labelsOf(c.before)) : null;
+  c.afterSpread = spreadLabel(previous);
+}
+
+async function loadCaptureContext(c) {
+  const [book, reviewed] = await Promise.allSettled([
+    request(`/api/book?${query({ book: c.book })}`), request(`/api/review?${query({ book: c.book })}`),
+  ]);
+  if (capture !== c) return;
+  captureLabels(c, book.status === "fulfilled" ? book.value.bands.flatMap(band => band.cells) : [],
+    reviewed.status === "fulfilled" ? reviewed.value.pages : []);
+  c.ready = true;
+  renderCapture(true);
+}
+
+function captureState(c) {
+  const info = c.info;
+  const result = c.result ?? (info?.result?.kind === c.kind ? info.result : null);
+  const count = c.kind === "fill" ? (result?.shots?.length ?? 0) : (info?.count ?? 0) + (c.result?.done ? 1 : 0);
+  const [title, instruction] = noticeText(info?.attention);
+  return {
+    error: c.error || result?.error || (info?.error ?? null), done: Boolean(c.result?.done),
+    ended: Boolean(c.result), count: c.kind === "retake" ? Math.min(1, count) : count,
+    armed: Boolean(info?.armed) || Boolean(c.result), opening: !c.started || (!c.result && info?.camera !== "ready"),
+    attention: title ? [title, instruction].filter(Boolean).join("　") : "",
+  };
+}
+
+function captureView() {
+  const c = capture;
+  const state = captureState(c);
+  const id = encodeURIComponent(c.book);
+  const picture = (shot, caption, alt) => `<figure><img src="/book/${id}/raw/${encodeURIComponent(shot)}.jpg"
+    alt="${escape(alt)}"><figcaption>${escape(caption)}</figcaption></figure>`;
+  const attention = `<p class="capture-attention" role="status" ${state.attention ? "" : "hidden"}>${escape(state.attention)}</p>`;
+  let text;
+  let pictures;
+  let status;
+  let stop;
+  if (c.kind === "retake") {
+    const label = c.spread ? `（${c.spread}）` : "";
+    const reasons = c.reasons?.length
+      ? `<ul class="reason-tags" aria-label="撮り直す理由">${c.reasons.map(name => `<li>${escape(name)}</li>`).join("")}</ul>` : "";
+    status = state.error ? `撮り直しを反映できませんでした: ${state.error}`
+      : state.done ? "撮れました。補正・OCR・再現をしています…"
+      : state.count ? "撮れました。反映しています…"
+      : !c.started || state.opening ? "カメラを準備しています"
+      : state.armed ? "めくりを確認しました。止まったら撮ります" : "";
+    text = `<h1>撮り直し　見開き ${escape(c.shot)}${escape(label)}</h1>
+      <p class="capture-guide">この見開きを開いてください（いま開いているページは撮りません）</p>
+      <p class="capture-status" role="status">${escape(status)}</p>
+      ${state.done ? '<p class="capture-return" role="status">5 秒後に戻ります</p>' : ""}
+      ${attention}${reasons}`;
+    pictures = `<div class="spread-pair">${picture(c.shot, `前回の撮影　${c.shot}${label}　置くページの目印`, `前回の撮影 ${c.shot}`)}</div>`;
+    stop = state.ended ? button("capture-back", "戻る", "primary") : button("capture-back", "撮り直しをやめる");
+  } else {
+    status = state.error ? `撮り足しできませんでした: ${state.error}`
+      : state.count ? `撮れた枚数 ${state.count} 枚　続けて撮れます。終わったら「戻る」を押してください`
+      : !c.started || state.opening ? "カメラを準備しています"
+      : state.armed ? "めくりを確認しました。止まったら撮ります" : "見開きをマットの中央へ";
+    const previous = c.previous ? `p.${c.previous} の次を開く` : "抜けた見開きを開く";
+    text = `<h1>撮り足し${c.gap ? `　${escape(c.gap)}` : ""}</h1>
+      <h2 class="capture-next" role="status">${state.count ? "撮れました" : escape(previous)}</h2>
+      <p class="capture-guide">${state.count ? "補正・OCR・再現へ" : "いま開いているページは撮りません"}</p>
+      <p class="capture-status" role="status">${escape(status)}</p>${attention}`;
+    pictures = `<div class="spread-pair">
+      ${picture(c.after, `前の見開き${c.afterSpread ? `　${c.afterSpread}` : ""}`, `前の見開き ${c.after}`)}
+      ${c.before ? picture(c.before, `次の見開き${c.beforeSpread ? `　${c.beforeSpread}` : ""}`, `次の見開き ${c.before}`) : ""}
+    </div>`;
+    stop = button("capture-back", "戻る", state.count ? "primary" : "");
+  }
+  return `<section class="capture-scene"><div class="fill-panel">
+    <div class="capture-text">${text}</div>${pictures}<div class="actions">${stop}</div>
+  </div></section>`;
+}
+
+function renderCapture(force = false) {
+  const c = capture;
+  if (!c || scene?.name !== "capture") return;
+  const signature = JSON.stringify([captureState(c), c.ready, c.spread, c.reasons, c.gap, c.previous]);
+  if (!force && signature === c.signature) return;
+  c.signature = signature;
+  app.innerHTML = frame(captureView(), true);
+  const state = captureState(c);
+  if (c.kind === "retake" && state.done && !state.error && !returnTimer) {
+    returnTimer = setTimeout(() => leaveCapture(), 5000);
+  }
+}
+
+function updateCapture(info) {
+  const c = capture;
+  if (!c) return;
+  const mine = info.phase === "reading" && info.kind === c.kind && info.book === c.book;
+  if (mine) {
+    c.started = true;
+    c.info = info;
+  } else if (info.phase !== "reading" && c.started && !c.result) {
+    const result = info.result;
+    const same = result && result.kind === c.kind && result.book === c.book
+      && (c.kind === "fill" || result.shot === c.shot);
+    c.result = same ? result : { kind: c.kind, done: false, error: "撮影が止まりました" };
+  }
+  renderCapture();
+}
+
+function mountCapture(next, begin) {
+  const extra = next.extra;
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  const c = capture = {
+    kind: extra.kind, book: next.book, shot: extra.shot, after: extra.after, before: extra.before ?? null,
+    ret: safeReturn(extra.return), started: !begin, info: null, result: null, error: null, ready: false,
+    signature: "",
+  };
+  document.body.classList.remove("dark");
+  renderCapture(true);
+  loadCaptureContext(c);
+  if (!begin) return;
+  const body = c.kind === "retake" ? { book: c.book, kind: c.kind, shot: c.shot }
+    : { book: c.book, kind: c.kind, after_shot: c.after, before_shot: c.before };
+  request("/api/capture/start", body).then(() => {
+    c.started = true;
+    renderCapture();
+  }, error => {
+    c.error = error instanceof RequestError ? error.message : "カメラの場面を始められませんでした";
+    c.started = true;
+    c.result = { kind: c.kind, done: false, error: c.error };
+    renderCapture();
+  });
+}
+
+// 撮影を止める。止められなかった（保存が終わらないなど）ときは、サーバーの状態を見て、
+// 撮影が終わっていれば抜けてよい。まだ続いていればエラーを投げ、撮影の場面に残す。
+async function stopCapture() {
+  try {
+    await request("/api/capture/stop", {});
+  } catch (error) {
+    if (!(error instanceof RequestError)) throw error;
+    let info;
+    try {
+      info = await request("/api/reading");
+    } catch {
+      throw error;
+    }
+    if (info.phase === "reading" && (info.kind === "retake" || info.kind === "fill")) throw error;
+  }
+}
+
+function leaveCapture() {
+  const c = capture;
+  if (!c) return;
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  action(async () => {
+    await stopCapture();
+    capture = null;
+    goHash(c.ret);
+  });
 }
 
 function preserveView(render) {
@@ -441,6 +941,7 @@ function updatePage(result) {
   dataKey = key;
   if (scene.name === "shelf") preserveView(shelf);
   if (scene.name === "close") preserveView(closeView);
+  if (scene.name === "review") updateReview(result);
   if (scene.name === "book") {
     const cells = data.bands.flatMap(band => band.cells);
     if (selected === null || !cells[selected]) {
@@ -461,7 +962,10 @@ async function poll() {
   const view = scene;
   const { name, book, session } = view;
   try {
-    if (name === "reading") {
+    if (name === "capture") {
+      const info = await request("/api/reading");
+      if (view === scene && !busy) updateCapture(info);
+    } else if (name === "reading") {
       const info = await request("/api/reading");
       if (view !== scene || busy) return;
       if (info.phase !== "reading") {
@@ -479,19 +983,26 @@ async function poll() {
   } catch (error) {
     if (view === scene && !busy) report(error);
   } finally {
-    if (view === scene && !busy) schedule(name === "reading" ? 500 : 5000);
+    if (view === scene && !busy) schedule(name === "reading" || name === "capture" ? 500 : 5000);
   }
 }
 
-function enter(next) {
+function enter(next, begin = false) {
   scene = next;
-  currentKey = hash(next.name, next.book, next.session);
+  currentKey = sceneKey(next);
   selected = null;
+  review = null;
+  clearTimeout(noteTimer);
+  clearTimeout(returnTimer);
+  returnTimer = null;
+  if (next.name !== "capture") capture = null;
   data = null;
   dataKey = "";
   clearMessage();
   if (next.name === "reading") {
     mountReading(active);
+  } else if (next.name === "capture") {
+    mountCapture(next, begin);
   } else {
     document.body.classList.remove("dark");
     app.innerHTML = frame("", next.name === "shelf");
@@ -530,13 +1041,30 @@ function syncHash() {
       }
       next = locationScene();
     }
+    if (capture && next.name !== "capture") {
+      try {
+        await stopCapture();
+      } catch (error) {
+        // 止められなかったら、撮影の場面に残す。
+        captureIntent = false;
+        history.replaceState(null, "", currentKey);
+        throw error;
+      }
+      capture = null;
+    }
+    const begin = captureIntent;
+    captureIntent = false;
+    if (next.name === "capture" && !begin && !(capture && capture.book === next.book)) {
+      // 撮り直し・撮り足しは、画面の入口からだけ始める（再読み込みで二重に始めない）。
+      next = parseScene(new URLSearchParams(safeReturn(next.extra.return).slice(1)));
+    }
     if (next.name === "reading") {
       if (active) next = { name: "reading", book: active.book, session: active.session };
       else next = { name: "shelf" };
     }
-    const canonical = hash(next.name, next.book, next.session);
+    const canonical = sceneKey(next);
     if (location.hash !== canonical) history.replaceState(null, "", canonical);
-    if (canonical !== currentKey) enter(next);
+    if (canonical !== currentKey) enter(next, begin);
   });
 }
 
@@ -635,6 +1163,35 @@ app.addEventListener("click", event => {
     case "page":
       selectPage(Number(control.dataset.index));
       break;
+    case "fill":
+      captureIntent = true;
+      go("capture", id, null, false, null, {
+        kind: "fill", after: control.dataset.after,
+        ...(control.dataset.before ? { before: control.dataset.before } : {}), return: currentKey,
+      });
+      break;
+    case "capture-back":
+      leaveCapture();
+      break;
+    case "retake-go":
+      reviewGoRetake();
+      break;
+    case "retake-cancel":
+      control.closest("dialog").close();
+      break;
+    case "mark":
+    case "issue":
+      if (review) reviewSelect(Number(control.dataset.index));
+      break;
+    case "decide":
+      reviewDecide(control.dataset.decision);
+      break;
+    case "review-prev":
+      reviewMove(-1);
+      break;
+    case "review-next":
+      reviewMove(1);
+      break;
   }
 });
 
@@ -646,6 +1203,20 @@ app.addEventListener("keydown", event => {
   if (delta === undefined) return;
   event.preventDefault();
   selectPage(Number(page.dataset.index) + delta, true);
+});
+
+document.addEventListener("keydown", event => {
+  if (scene?.name !== "review" || !review || review.finished || !review.queue.length) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.defaultPrevented) return;
+  if (event.target.closest("input, textarea, select, dialog")) return;
+  const key = event.key.toLowerCase();
+  if (key === "enter" && event.target.closest("a, button, summary")) return;
+  const name = { arrowleft: "previous", arrowright: "next", enter: "ok", r: "retake", s: "later" }[key];
+  if (!name) return;
+  event.preventDefault();
+  if (name === "previous") reviewMove(-1);
+  else if (name === "next") reviewMove(1);
+  else reviewDecide(name);
 });
 
 app.addEventListener("change", event => {
@@ -677,7 +1248,23 @@ app.addEventListener("submit", event => {
 async function boot() {
   try {
     const status = await request("/api/status");
-    if (status.phase === "reading") {
+    if (status.phase === "reading" && (status.kind === "retake" || status.kind === "fill")) {
+      const here = locationScene();
+      const target = status.target ?? {};
+      // 種別・本に加えて、撮る対象も一致するときだけ URL の情報を使う。合わなければサーバーの状態で復元する。
+      const same = here.name === "capture" && here.book === status.book && here.extra?.kind === status.kind
+        && (status.kind === "retake" ? here.extra.shot === target.shot
+          : here.extra.after === target.after_shot && (here.extra.before ?? null) === (target.before_shot ?? null));
+      const next = same ? here : {
+        name: "capture", book: status.book,
+        extra: status.kind === "retake" ? { kind: "retake", shot: target.shot, return: "#scene=shelf" }
+          : { kind: "fill", after: target.after_shot, ...(target.before_shot ? { before: target.before_shot } : {}),
+            return: "#scene=shelf" },
+      };
+      history.replaceState(null, "", sceneKey(next));
+      enter(next, false);
+      updateCapture(status);
+    } else if (status.phase === "reading") {
       active = status;
       history.replaceState(null, "", hash("reading", status.book, status.session));
       enter({ name: "reading", book: status.book, session: status.session });

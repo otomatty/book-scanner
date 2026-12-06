@@ -291,6 +291,26 @@ def test_retake_and_save() -> None:
         assert ledger.remove_shot(book, "0012")["shots"]["0051"]["after"] is None
 
 
+def test_set_afters_writes_all_at_once_or_nothing() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        for shot in ("0001", "0002", "0003"):
+            ledger.ensure_shot(book, shot, ["L"])
+        data = ledger.set_afters(book, {"0003": "0001", "0002": "0003"})
+        assert data["shots"]["0003"]["after"] == "0001" and data["shots"]["0002"]["after"] == "0003"
+        assert ledger.load(book)["shots"]["0002"]["after"] == "0003"
+        before = ledger.load(book)
+        for bad in ({"0001": "0002", "0002": "9999"}, {"0001": "0002", "9999": None}):
+            try:
+                ledger.set_afters(book, bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("不正な指定が通りました")
+            assert ledger.load(book) == before
+        assert ledger.set_afters(book, {"0003": None, "0002": None})["shots"]["0003"]["after"] is None
+
+
 def test_retake_replaces_page_sides() -> None:
     spread = {"L": _reading("24"), "R": _reading("25")}
     single = {"": _reading("24")}

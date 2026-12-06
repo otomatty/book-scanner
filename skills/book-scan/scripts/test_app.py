@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import inspect
 import io
 import itertools
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -1006,6 +1008,624 @@ def test_shutdown_closes_processors(tmp_path):
     assert library.processing_summary() == {"one": {"running": False, "finalize_pending": False}}
 
 
+@pytest.fixture
+def review_app(tmp_path):
+    library = app.App(tmp_path)
+    library.create({"title": "確認の本", "id": "rev", "total_pages": 10})
+    path = tmp_path / "rev"
+    for index, label in enumerate(("1", "2", "3", "4"), 1):
+        add_page(path, f"{index:04d}", label, TODAY)
+        rendered(path, f"{index:04d}")
+    (path / "review").mkdir()
+    box = {"kind": "equation_latex", "box": [10, 20, 110, 70], "latex": "x", "ocr_text": "y"}
+    # issues.json は本の順でなくてもよい（返すときに台帳の順に並べる）。
+    app.write_json(path / "review" / "issues.json", {"pages": [
+        {"page": "0003", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]},
+        {"page": "0001", "reasons": {"equation_latex": 1}, "items": [box]},
+        {"page": "0002", "reasons": {"stale": 1}, "items": [{"kind": "stale", "box": None}]},
+        {"page": "0004", "reasons": {}, "items": [], "info": [{"kind": "code_text_minor", "box": None}]},
+    ]})
+    app.write_json(path / "reading.json", {"sessions": [
+        {"session": TODAY, "started_at": TODAY, "ended_at": "2026-12-06T08:45:20+00:00", "closed": False},
+    ]})
+    return library
+
+
+def review_numbers(library):
+    shelf = next(row for row in library.shelf()["books"] if row["id"] == "rev")
+    return shelf["review"], library.close_data("rev", TODAY)["review"]
+
+
+def test_review_queue_and_decisions(review_app, tmp_path):
+    library = review_app
+    path = tmp_path / "rev"
+    queue = library.review("rev")
+    assert [row["page"] for row in queue["pages"]] == ["0001", "0002", "0003"]
+    assert queue["book"] == "rev" and queue["title"] == "確認の本" and queue["done"] == 0 and queue["total"] == 3
+    first = queue["pages"][0]
+    assert first["label"] == "1" and first["shot"] == "0001" and first["decision"] is None
+    assert first["items"][0]["box"] == [10, 20, 110, 70] and first["reasons"] == {"equation_latex": 1}
+    assert first["has_html"] and first["has_image"] and not first["processing"]
+    assert review_numbers(library) == (3, 3)
+
+    assert library.review_decide({"book": "rev", "page": "0001", "decision": "ok"}) == {
+        "page": "0001", "decision": "ok"}
+    saved = app.read_json(path / "review" / "decisions.json", {})
+    assert saved["version"] == 1 and set(saved["pages"]["0001"]) == {"decision", "at", "items_sig"}
+    assert not list((path / "review").glob("*.tmp"))
+    queue = library.review("rev")
+    assert [row["page"] for row in queue["pages"]] == ["0002", "0003"]
+    assert queue["done"] == 1 and queue["total"] == 3
+    assert review_numbers(library) == (2, 2)
+
+    # later と retake は列に残り、decision に出る。
+    library.review_decide({"book": "rev", "page": "0002", "decision": "later"})
+    library.review_decide({"book": "rev", "page": "0003", "decision": "retake"})
+    queue = library.review("rev")
+    assert [(row["page"], row["decision"]) for row in queue["pages"]] == [
+        ("0002", "later"), ("0003", "retake")]
+    assert review_numbers(library) == (2, 2)
+    # ok から later に変えると、列に戻る。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "later"})
+    assert [row["page"] for row in library.review("rev")["pages"]] == ["0001", "0002", "0003"]
+
+    # ok のあとに items が変わると列に戻る。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "ok"})
+    assert "0001" not in {row["page"] for row in library.review("rev")["pages"]}
+    report = app.read_json(path / "review" / "issues.json", {})
+    report["pages"][1]["items"][0]["box"] = [10, 20, 110, 80]
+    app.write_json(path / "review" / "issues.json", report)
+    assert "0001" in {row["page"] for row in library.review("rev")["pages"]}
+    assert library.review("rev")["done"] == 0
+    # items の中身（kind と box 以外）が変わっても、判定は有効のまま。
+    library.review_decide({"book": "rev", "page": "0001", "decision": "ok"})
+    report["pages"][1]["items"][0]["latex"] = "z"
+    app.write_json(path / "review" / "issues.json", report)
+    assert "0001" not in {row["page"] for row in library.review("rev")["pages"]}
+    cell = next(cell for band in library.book("rev").page_map(TODAY)["bands"] for cell in band["cells"]
+                if cell["number"] == 1)
+    assert cell["state"] != "review" and cell["review_pages"] == []
+
+
+def test_review_decide_validation(review_app, tmp_path):
+    library = review_app
+    for data in [
+        {"book": "rev", "page": "1", "decision": "ok"},
+        {"book": "rev", "page": "../0001", "decision": "ok"},
+        {"book": "rev", "page": "0001X", "decision": "ok"},
+        {"book": "rev", "page": 1, "decision": "ok"},
+        {"book": "rev", "page": "0009", "decision": "ok"},
+        {"book": "rev", "page": "0001", "decision": "skip"},
+        {"book": "rev", "page": "0001", "decision": None},
+        {"book": "../rev", "page": "0001", "decision": "ok"},
+        {"book": "none", "page": "0001", "decision": "ok"},
+        {"page": "0001", "decision": "ok"},
+    ]:
+        with pytest.raises(ValueError):
+            library.review_decide(data)
+    assert not (tmp_path / "rev" / "review" / "decisions.json").exists()
+    # issues.json に対応する L / R の ID も受け付ける。
+    report = app.read_json(tmp_path / "rev" / "review" / "issues.json", {})
+    report["pages"].append({"page": "0005L", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]})
+    app.write_json(tmp_path / "rev" / "review" / "issues.json", report)
+    assert library.review_decide({"book": "rev", "page": "0005L", "decision": "later"})["page"] == "0005L"
+
+
+def test_review_with_broken_files(tmp_path):
+    library = app.App(tmp_path, book="empty")
+    assert library.review("empty") == {"book": "empty", "title": "empty", "pages": [], "done": 0, "total": 0}
+    (tmp_path / "empty" / "review").mkdir()
+    (tmp_path / "empty" / "review" / "decisions.json").write_text("{broken", encoding="utf-8")
+    app.write_json(tmp_path / "empty" / "review" / "issues.json", {"pages": [
+        {"page": "0001", "items": [{"kind": "blur", "box": None}]}]})
+    assert [row["page"] for row in library.review("empty")["pages"]] == ["0001"]
+    library.review_decide({"book": "empty", "page": "0001", "decision": "ok"})
+    assert library.review("empty")["pages"] == []
+
+
+def test_review_http_and_files(review_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    server = app.make_server(review_app, 8767)
+    send = server.send
+    path = tmp_path / "rev"
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    index = send("GET", "/")[1]["Content-Security-Policy"]
+    assert "frame-src 'self'" in index and "img-src 'self' data:" in index
+
+    assert [row["page"] for row in json.loads(send("GET", "/api/review?book=rev")[2])["pages"]] == [
+        "0001", "0002", "0003"]
+    assert send("GET", "/api/review?book=" + "..%2Frev")[0] == 400
+    body = json.dumps({"book": "rev", "page": "0001", "decision": "ok"})
+    assert send("POST", "/api/review/decide", body=body, headers={"Content-Type": "application/json"})[0] == 403
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    assert send("POST", "/api/review/decide", body=body, headers={"X-Scan-Token": "x", "Content-Type": "application/json"})[0] == 403
+    assert send("POST", "/api/review/decide", headers=headers, body=body)[0] == 200
+    assert send("POST", "/api/review/decide", headers=headers,
+                body=json.dumps({"book": "rev", "page": "0001", "decision": "no"}))[0] == 400
+    assert json.loads(send("GET", "/api/review?book=rev")[2])["done"] == 1
+
+    (path / "pages" / "0001.png").write_bytes(b"\x89PNG-data")
+    (path / "html" / "0001.html").write_text("<p>再現</p>", encoding="utf-8")
+    (path / "html" / "0001.fallback.jpg").write_bytes(b"\xff\xd8jpeg")
+    (path / "figures").mkdir()
+    (path / "figures" / "0001-fig1-abc123.jpg").write_bytes(b"\xff\xd8fig")
+    (path / "figures" / "0001-fig2-abc123.svg").write_text("<svg/>", encoding="utf-8")
+
+    status, headers, content = send("GET", "/book/rev/pages/0001.png")
+    assert status == 200 and content == b"\x89PNG-data" and headers["Content-Type"] == "image/png"
+    assert headers["Cache-Control"] == "no-store" and headers["X-Content-Type-Options"] == "nosniff"
+    status, headers, content = send("GET", "/book/rev/html/0001.html")
+    assert status == 200 and content == "<p>再現</p>".encode()
+    assert headers["Content-Type"] == "text/html; charset=utf-8" and headers["X-Content-Type-Options"] == "nosniff"
+    policy = headers["Content-Security-Policy"]
+    assert policy == app.BOOK_HTML_CSP and "https://cdn.jsdelivr.net" in policy and "frame-ancestors 'self'" in policy
+    assert send("GET", "/book/rev/html/0001.fallback.jpg")[1]["Content-Type"] == "image/jpeg"
+    assert send("GET", "/book/rev/figures/0001-fig1-abc123.jpg")[1]["Content-Type"] == "image/jpeg"
+    status, headers, _ = send("GET", "/book/rev/figures/0001-fig2-abc123.svg")
+    assert status == 200 and headers["Content-Type"] == "image/svg+xml" and "sandbox" in headers["Content-Security-Policy"]
+
+    for url in [
+        "/book/rev/pages/0009.png",  # ファイルがない
+        "/book/rev/pages/..%2Fraw%2F0001.jpg", "/book/rev/pages/../0001.png", "/book/rev/pages/0001.png/x",
+        "/book/rev/pages/0001.jpg", "/book/rev/pages/1.png", "/book/rev/html/0001.fallback.html",
+        "/book/rev/html/0001L.html", "/book/rev/figures/0001.jpg", "/book/rev/figures/fig.jpg",
+        "/book/rev/figures/0001-fig1-abc123.gif", "/book/rev/raw/0001.jpg", "/book/rev/review/issues.json",
+        "/book/..%2Frev/pages/0001.png", "/book/none/pages/0001.png", "/book/rev/pages/",
+        "/book/rev/pages/0001.png%00",
+    ]:
+        assert send("GET", url)[0] == 404, url
+    assert send("POST", "/book/rev/pages/0001.png", headers={"X-Scan-Token": token, "Content-Type": "application/json"},
+                body="{}")[0] == 404
+
+
+def test_book_files_do_not_follow_links_out(review_app, tmp_path):
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"secret")
+    path = tmp_path / "rev"
+    (path / "figures").mkdir()
+    try:
+        (path / "pages" / "0002.png").unlink()
+        (path / "pages" / "0002.png").symlink_to(outside)
+        (path / "figures" / "0001-fig1-x.png").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("シンボリックリンクを作れない")
+    assert review_app.book_file("rev", "pages", "0002.png") is None
+    assert review_app.book_file("rev", "figures", "0001-fig1-x.png") is None
+    assert review_app.book_file("rev", "pages", "0001.png") is not None
+    # フォルダごと外を指す場合も出ない。
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "0003.png").write_bytes(b"x")
+    (path / "pages" / "0003.png").unlink()
+    for child in (path / "pages").iterdir():
+        child.unlink()
+    (path / "pages").rmdir()
+    (path / "pages").symlink_to(other, target_is_directory=True)
+    assert review_app.book_file("rev", "pages", "0003.png") is None
+
+
+# ---- 撮り直し・撮り足し（7-2、7-5 の画面） ----
+
+def seed_shot(path, shot, level, label):
+    (path / "raw").mkdir(exist_ok=True)
+    capture.save_jpeg(frame(level), path / "raw" / f"{shot}.jpg")
+    add_page(path, shot, label, TODAY)
+
+
+def jpeg_level(path):
+    return int(round(float(capture_image(path).mean())))
+
+
+def capture_image(path):
+    import cv2
+    import numpy as np
+    return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def scripted_detector(*decisions):
+    # 最初の撮影の判定は、場面に入ったときに開いていたページ。
+    return lambda config: app.ArmedDetector(FakeDetector(itertools.chain(
+        decisions, itertools.repeat(FakeDecision("ready")))))
+
+
+@pytest.fixture
+def capture_app(tmp_path, fake_process, monkeypatch):
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      process_command=fake_process.command)
+    path = tmp_path / "one"
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(pagenum, "LlmReader", LocalPageReader)
+    yield library, path
+    library.quit("test")
+    library.shutdown()
+
+
+class StubDetector:
+    def __init__(self, decisions):
+        self.decisions = iter(decisions)
+        self.undos = 0
+
+    def update(self, t, small):
+        return next(self.decisions)
+
+    def undo_last(self):
+        self.undos += 1
+
+
+def test_armed_detector_waits_for_motion():
+    inner = StubDetector([
+        FakeDecision("stable", capture=True), FakeDecision("stable", capture=True), FakeDecision("moving"),
+        FakeDecision("stable", capture=True), FakeDecision("hand"),
+    ])
+    armed = app.ArmedDetector(inner)
+    first = armed.update(0, None)
+    assert first.capture is False and first.state == "stable" and not armed.armed
+    assert armed.update(0, None).capture is False
+    moving = armed.update(0, None)
+    assert armed.armed and moving.state == "moving" and moving.capture is False
+    assert armed.update(0, None).capture is True
+    armed.undo_last()
+    assert inner.undos == 1 and armed.decisions is inner.decisions
+    with pytest.raises(AttributeError):
+        armed.missing_attribute
+    # hand でも動きとして数える。元の判定は書き換えない。
+    hand = app.ArmedDetector(StubDetector([FakeDecision("hand", capture=True)]))
+    assert hand.update(0, None).capture is True and hand.armed
+
+
+def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    seed_shot(path, "0002", 60, "24")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "decisions.json", {
+        "version": 1, "pages": {"0001": {"decision": "retake"}, "0001R": {"decision": "ok"},
+                                 "0002": {"decision": "ok"}}})
+    reads = []
+    monkeypatch.setattr(pagenum, "_read_capture",
+                        lambda book, shot, reader: reads.append((book, shot, reader)) or ([], {}, None))
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("moving"),
+        FakeDecision("stable", capture=True)))
+    started = library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    assert started["kind"] == "retake" and started["target"] == {"shot": "0001"}
+    assert library.reading_status()["kind"] == "retake"
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    result = library.last_capture
+    assert result["done"] and result["shot"] == "0001" and result["book"] == "one"
+    assert result["pages"] == ["0001"] and "error" not in result
+    # 開いていたページは撮らず、動きのあとの 1 枚だけが残る。
+    assert sorted(p.name for p in (path / "raw").glob("*.jpg")) == ["0001.jpg", "0002.jpg"]
+    assert jpeg_level(path / "raw" / "0001.jpg") == 120
+    assert jpeg_level(path / "raw" / "_retake" / "0001.jpg") == 50
+    assert jpeg_level(path / "raw" / "0002.jpg") == 60
+    shots = ledger.load(path)["shots"]
+    assert set(shots) == {"0001", "0002"} and len(shots["0001"]["retakes"]) == 1 and shots["0001"]["sides"] == {}
+    lines = [json.loads(line) for line in (path / "scan_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["file"] for row in lines[-1]["shots"]] == ["0001.jpg"] and lines[-1]["retaken"] == ["0001.jpg"]
+    assert lines[-1]["stopped_by"] == "retake" and lines[-1]["count"] == 1
+    decisions = app.read_json(path / "review" / "decisions.json", {})["pages"]
+    assert set(decisions) == {"0002"}
+    # 最終状態まで待つ: 裏の処理が 0001 を終え、保留が消え、ページ番号の読み取りが終わる。
+    processor = library.processor("one")
+    wait_idle(processor, done=2, failed=0)
+    wait_pending(path, gone=True)
+    assert any("0001" in call[call.index("--pages") + 1].split(",") for call in fake_process.calls()
+               if "--pages" in call)
+    for thread in list(library.pagenum_threads):
+        thread.join(5)
+    assert len(reads) == 1 and reads[0][:2] == (path, "0001")
+    assert library.reading_status()["result"]["done"] and library.reading_status()["phase"] == "shelf"
+    # 撮り直しは「今日の」読書の回の中に置き、読み終えの前の本にしない。
+    history = library.history(path)
+    assert len(history) == 1 and history[0]["ended_at"] and "reading_s" in history[0]
+    assert library.sessions[-1]["shots"] == 1
+    # 平らな画像はぼけと判定される。警告の撮影番号も差し替えたあとの番号になる。
+    assert "0001 の撮影画像にぶれがあります" in library.warnings
+    assert not [text for text in library.warnings if "0002 の撮影画像" in text or "撮り直し" in text]
+    # 同じ番号をもう一度撮り直すと、前の画像は別のフォルダに残る。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None)
+    archived = sorted((path / "raw" / "_retake").rglob("0001.jpg"))
+    assert len(archived) == 2
+    wait_idle(processor, done=4, failed=0)
+    wait_pending(path, gone=True)
+
+
+def test_retake_without_shot_changes_nothing(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    before = ledger.load(path)["shots"]
+    monkeypatch.setattr(detect, "Detector", scripted_detector(FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active.scanner.frames >= 5)
+    status = library.reading_status()
+    assert status["armed"] is False and status["count"] == 0
+    result = library.capture_stop()
+    assert result["done"] is False and result["shot"] == "0001"
+    assert library.active is None and jpeg_level(path / "raw" / "0001.jpg") == 50
+    assert not (path / "raw" / "_retake").exists()
+    assert ledger.load(path)["shots"]["0001"]["retakes"] == before["0001"]["retakes"] == []
+    # 止まったあとにもう一度止めても、同じ結果が返る。
+    assert library.capture_stop()["done"] is False
+
+
+def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+
+    def broken(book, shot):
+        raise OSError("disk")
+
+    monkeypatch.setattr(ledger, "record_retake", broken)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    result = library.last_capture
+    assert result["done"] is False and "撮り直しを反映できませんでした" in result["error"]
+    assert library.warnings and "/" not in library.warnings[0]
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50
+    assert jpeg_level(path / "raw" / "0002.jpg") == 120
+    assert not list((path / "raw" / "_retake").glob("*.jpg"))
+    # 台帳も差し替え前に戻る: 0001 は古いまま、0002 は単独の撮影として残り、処理される。
+    shots = ledger.load(path)["shots"]
+    assert set(shots) == {"0001", "0002"} and shots["0001"]["retakes"] == [] and shots["0001"]["sides"]
+    wait_idle(library.processor("one"), done=1, failed=0)
+    wait_pending(path, gone=True)
+    assert "0002" in [page for call in fake_process.calls() if "--pages" in call
+                      for page in call[call.index("--pages") + 1].split(",")]
+
+
+def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    seed_shot(path, "0002", 60, "26")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True),
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    started = library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": "0002"})
+    assert started["target"] == {"after_shot": "0001", "before_shot": "0002"}
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 2)
+    assert library.reading_status()["armed"] is True
+    result = library.capture_stop()
+    assert result["kind"] == "fill" and result["shots"] == ["0003", "0004"] and result["done"]
+    assert library.active is None and library.last_capture == result
+    shots = ledger.load(path)["shots"]
+    assert shots["0003"]["after"] == "0001" and shots["0004"]["after"] == "0003"
+    wait_idle(library.processor("one"), failed=0)
+    wait_pending(path, gone=True)
+    assert shots["0003"]["session"] == shots["0004"]["session"]
+    wait_until(lambda: {"0003", "0004"} <= {page for call in fake_process.calls() if "--pages" in call
+                                             for page in call[call.index("--pages") + 1].split(",")})
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and (path / "raw" / "0004.jpg").is_file()
+    lines = [json.loads(line) for line in (path / "scan_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["file"] for row in lines[-1]["shots"]] == ["0003.jpg", "0004.jpg"]
+
+
+class LedgerAwareDetector(FakeDetector):
+    """台帳の候補（set_candidates）に入っているページを見ると same_page にする検知器（reading の経路に近い形）。"""
+
+    def __init__(self, page):
+        super().__init__(itertools.repeat(None))
+        self.page = page
+        self.candidates = []
+        self.frame = 0
+        self.captured = False
+
+    def set_candidates(self, names):
+        super().set_candidates(names)
+        self.candidates = list(names)
+
+    def update(self, t, small):
+        self.frame += 1
+        if self.frame <= 2:
+            return FakeDecision("moving")
+        if self.page in self.candidates:
+            return FakeDecision("same_page", match=self.page)
+        if self.captured:
+            return FakeDecision("captured")
+        self.captured = True
+        return FakeDecision("stable", capture=True)
+
+
+def test_retake_target_in_ledger_candidates_still_captures(capture_app, fake_process, monkeypatch):
+    # 撮り直しの対象 S が台帳の照合の候補に入っていても、S と一致したページを撮って確認画面に戻れる。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    seen = []
+
+    def make(config):
+        detector = app.ArmedDetector(LedgerAwareDetector("0001"))
+        seen.append(detector)
+        return detector
+
+    monkeypatch.setattr(detect, "Detector", make)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    assert library.active.scanner.mode == "batch"
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    result = library.last_capture
+    assert result["done"] and result["pages"] == ["0001"] and "error" not in result
+    assert seen[0].inner.candidates == []
+    assert jpeg_level(path / "raw" / "0001.jpg") == 120
+    wait_idle(library.processor("one"), failed=0)
+
+
+def finalize_calls(library, monkeypatch):
+    calls = []
+    real = app.Processor.finalize
+
+    def counted(self):
+        calls.append(self.book)
+        return real(self)
+
+    monkeypatch.setattr(app.Processor, "finalize", counted)
+    return calls
+
+
+def test_retake_and_fill_request_finalize_on_closed_book(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    calls = finalize_calls(library, monkeypatch)
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    # 何も撮れなかったときは要求しない。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active.scanner.frames >= 5)
+    assert library.capture_stop()["done"] is False
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.active.scanner.frames >= 5)
+    assert library.capture_stop()["shots"] == []
+    assert calls == []
+    # 撮り直しが反映できたら要求し、保留にも立つ（処理は止めてある）。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] and calls == ["one"]
+    wait_pending(path, finalize=True)
+    # 撮り足しは、2 枚撮れても止めたとき 1 回だけ。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True),
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 2)
+    assert calls == ["one"]
+    assert len(library.capture_stop()["shots"]) == 2
+    assert calls == ["one", "one"]
+    wait_pending(path, finalize=True)
+    fake_process.gate.touch()
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_requeues_improved_shots(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    processor = library.processor("one")
+    wait_idle(processor, done=1, failed=0)
+    before = called_pages(fake_process).count("0002")
+    # スキャナーが 0002 を置き換えたことにする。撮り足しの最中の確認で入れ直される。
+    scanner = library.active.scanner
+    with scanner.changed:
+        scanner.improved.append({"file": "0002.jpg"})
+    wait_until(lambda: called_pages(fake_process).count("0002") == before + 1)
+    # 止めるときにも拾う（途中で見落とした分）。
+    with scanner.changed:
+        scanner.improved.append({"file": "0002.jpg"})
+    library.capture_stop()
+    wait_idle(processor, failed=0)
+    assert called_pages(fake_process).count("0002") >= before + 1
+
+
+def test_capture_start_validation(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    for data in [
+        {"book": "one", "kind": "reading", "shot": "0001"}, {"book": "one", "shot": "0001"},
+        {"book": "one", "kind": "retake", "shot": "0009"}, {"book": "one", "kind": "retake", "shot": "1"},
+        {"book": "one", "kind": "retake", "shot": "../01"}, {"book": "one", "kind": "retake", "shot": 1},
+        {"book": "one", "kind": "retake"}, {"book": "../one", "kind": "retake", "shot": "0001"},
+        {"book": "none", "kind": "retake", "shot": "0001"},
+        {"book": "one", "kind": "fill", "after_shot": "0009", "before_shot": None},
+        {"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": "x"},
+        {"book": "one", "kind": "fill", "before_shot": "0001"},
+    ]:
+        with pytest.raises(ValueError):
+            library.start_capture(data)
+    assert library.active is None and not (path / "scan.lock").exists()
+    with pytest.raises(ValueError):
+        library.start("one", "retake")
+    with pytest.raises(ValueError, match="最中ではありません"):
+        library.capture_stop()
+    # 読書中の本があるときは始められない。
+    monkeypatch.setattr(detect, "Detector", scripted_detector())
+    library.start("one", "reading")
+    try:
+        with pytest.raises(ValueError, match="読書中"):
+            library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+        status = library.reading_status()
+        assert status["kind"] == "reading" and status["armed"] is None and status["target"] is None
+    finally:
+        library.stop()
+
+
+def test_capture_http(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    body = json.dumps({"book": "one", "kind": "retake", "shot": "0001"})
+    assert send("POST", "/api/capture/start", body=body, headers={"Content-Type": "application/json"})[0] == 403
+    assert send("POST", "/api/capture/stop", body="{}", headers={"Content-Type": "application/json"})[0] == 403
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    assert send("POST", "/api/capture/start", headers=headers, body=json.dumps(
+        {"book": "one", "kind": "retake", "shot": "0042"}))[0] == 400
+    assert send("POST", "/api/capture/stop", headers=headers, body="{}")[0] == 400
+    monkeypatch.setattr(detect, "Detector", scripted_detector())
+    status, _, content = send("POST", "/api/capture/start", headers=headers, body=body)
+    assert status == 200 and json.loads(content)["kind"] == "retake"
+    wait_until(lambda: json.loads(send("GET", "/api/reading")[2])["camera"] == "ready"
+               and json.loads(send("GET", "/api/reading")[2])["phase"] == "reading")
+    info = json.loads(send("GET", "/api/reading")[2])
+    assert info["kind"] == "retake" and info["target"] == {"shot": "0001"} and info["armed"] is False
+    assert "scanner" not in info
+    assert send("POST", "/api/capture/start", headers=headers, body=body)[0] == 400
+    status, _, content = send("POST", "/api/capture/stop", headers=headers, body="{}")
+    assert status == 200 and json.loads(content)["done"] is False
+
+
+def test_raw_thumbnail_route(review_app, tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(review_app, 8767).send
+    raw = tmp_path / "rev" / "raw"
+    raw.mkdir()
+    capture.save_jpeg(np.full((900, 1600, 3), 90, dtype=np.uint8), raw / "0001.jpg")
+    status, headers, content = send("GET", "/book/rev/raw/0001.jpg")
+    assert status == 200 and headers["Content-Type"] == "image/jpeg" and headers["X-Content-Type-Options"] == "nosniff"
+    image = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape[1] == 480 and image.shape[0] == 270
+    assert review_app.raw_thumbnail("rev", "0001.jpg") is review_app.raw_thumbnail("rev", "0001.jpg")
+    # ファイルが変わったら作り直す。
+    capture.save_jpeg(np.full((800, 800, 3), 200, dtype=np.uint8), raw / "0001.jpg")
+    os.utime(raw / "0001.jpg", ns=(5_000_000_000, 5_000_000_000))
+    changed = cv2.imdecode(np.frombuffer(send("GET", "/book/rev/raw/0001.jpg")[2], dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert changed.shape[:2] == (480, 480) and int(changed.mean()) > 150
+    (raw / "0003.jpg").write_bytes(b"not a jpeg")
+    for url in [
+        "/book/rev/raw/0002.jpg", "/book/rev/raw/0003.jpg", "/book/rev/raw/1.jpg", "/book/rev/raw/0001.png",
+        "/book/rev/raw/..%2F0001.jpg", "/book/rev/raw/../0001.jpg", "/book/rev/raw/0001.jpg/x",
+        "/book/rev/raw/_retake", "/book/..%2Frev/raw/0001.jpg", "/book/none/raw/0001.jpg",
+        "/book/rev/raw/0001.jpg%00",
+    ]:
+        assert send("GET", url)[0] == 404, url
+    outside = tmp_path / "outside.jpg"
+    capture.save_jpeg(np.full((10, 10, 3), 1, dtype=np.uint8), outside)
+    try:
+        (raw / "0004.jpg").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        return
+    assert send("GET", "/book/rev/raw/0004.jpg")[0] == 404
+
+
+def test_page_map_gap_shots_and_review_spread(map_app):
+    result = map_app.book("map").page_map(TODAY)
+    cells = {cell["number"]: cell for band in result["bands"] if band["numbering"] == "arabic" for cell in band["cells"]}
+    gap = next(gap for gap in map_app.book("map").derived["missing"])
+    assert cells[2]["state"] == "gap" and cells[2]["after_shot"] == gap["after_shot"]
+    assert cells[2]["before_shot"] == gap["before_shot"]
+    assert cells[1]["after_shot"] is None and cells[5]["before_shot"] is None
+
+
 def make_orphans(path, name):
     for folder, files in {"pages": [f"{name}L.png", f"{name}R.png", f"{name}.json"], "layout": [f"{name}L.json"],
                           "layout/ndlocr": [f"{name}L.xml"], "html": [f"{name}L.html", f"{name}L.haiku.json"],
@@ -1469,5 +2089,739 @@ def test_update_pending_oserror_warns_and_keeps_going(tmp_path, fake_process, mo
     processor.enqueue(["0001"])
     wait_idle(processor, done=1)
     assert processor.status()["failed_batches"] == 0 and len(warnings) >= 1
-    assert all(w.startswith("app_pending.json に書けませんでした") for w in warnings)
+    assert all(w.startswith(("app_pending.json に書けませんでした", "app_issues.json に書けませんでした"))
+               for w in warnings)
     processor.close(5)
+
+
+# ---- 撮り直し・撮り足し・保留の見直し（失敗・中断・鍵・終了） ----
+
+def called_pages(fake_process):
+    return [page for call in fake_process.calls() if "--pages" in call
+            for page in call[call.index("--pages") + 1].split(",")]
+
+
+def test_retake_ledger_restored_when_remove_shot_fails(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+
+    def broken(book, shot):
+        raise OSError("disk")
+
+    # record_retake のあとの台帳の失敗でも、S の履歴・読み取りは差し替え前に戻る。
+    monkeypatch.setattr(ledger, "remove_shot", broken)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] is False
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and jpeg_level(path / "raw" / "0002.jpg") == 120
+    shots = ledger.load(path)["shots"]
+    assert shots["0001"]["retakes"] == [] and shots["0001"]["sides"] and "0002" in shots
+    wait_idle(library.processor("one"), failed=0)
+    wait_pending(path, gone=True)
+    assert "0002" in called_pages(fake_process)
+
+
+def test_retake_new_shot_is_held_before_swap(capture_app, monkeypatch):
+    # 差し替えの前にアプリが終わった場合: N は単独の撮影として台帳と保留に残り、S は古いまま。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    monkeypatch.setattr(app.App, "_finish_retake", lambda self, reading: None)
+    library.processors["one"] = app.Processor("one", path.parent, command=lambda *a: ["false"], warn=lambda m: None)
+    library.processors["one"].closing = True  # 裏の処理は動かさない（保留だけ見る）
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and jpeg_level(path / "raw" / "0002.jpg") == 120
+    shots = ledger.load(path)["shots"]
+    assert set(shots) == {"0001", "0002"} and shots["0001"]["retakes"] == []
+    assert read_pending_file(path)["shots"] == ["0002"]
+    # 次に開いたアプリは、N を中断で残った撮影として見つける。
+    second = app.App(path.parent, book="one")
+    assert second.pending_shots("one") == ["0002"] and second.interrupted_shots("one") == ["0002"]
+
+
+def test_retake_success_drops_new_shot_from_pending(capture_app, fake_process, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"]
+    # 処理を止めている間: 保留は S だけ（N は S になった）。
+    wait_pending(path, shots=["0001"])
+    assert "0002" not in ledger.load(path)["shots"]
+    fake_process.gate.touch()
+    wait_idle(library.processor("one"), done=2, failed=0)
+    wait_pending(path, gone=True)
+
+
+def test_fill_set_after_failure_is_retried_at_stop(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    real = ledger.set_afters
+    calls = []
+
+    def flaky(book, afters):
+        calls.append(sorted(afters))
+        if len(calls) == 1:
+            raise OSError("disk")
+        return real(book, afters)
+
+    monkeypatch.setattr(ledger, "set_afters", flaky)
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    result = library.capture_stop()
+    assert result["done"] and result["shots"] == ["0002"]
+    assert calls == [["0002"], ["0002"]] and ledger.load(path)["shots"]["0002"]["after"] == "0001"
+    assert not [text for text in library.warnings if "並んでいない" in text]
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_set_after_keeps_failing_warns_and_continues(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+
+    def broken(book, afters):
+        raise RuntimeError("台帳が壊れています")
+
+    monkeypatch.setattr(ledger, "set_afters", broken)
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    result = library.capture_stop()
+    assert result["done"] and library.active is None
+    assert any("0002 は本の順に並んでいない可能性" in text for text in library.warnings)
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_capture_stop_races_with_auto_stop_stops_once(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    stopped = []
+    original = library._stop_locked
+
+    def counted(reason, allow_idle, timeout):
+        result = original(reason, allow_idle, timeout)
+        stopped.append(reason)
+        return result
+
+    library._stop_locked = counted
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(library.capture_stop()), daemon=True)
+               for _ in range(3)]
+    wait_until(lambda: library.active is not None and library.active.finishing)
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(15)
+        assert not worker.is_alive()
+    wait_until(lambda: library.active is None)
+    assert len(stopped) == 1 and len(results) == 3 and all(row["done"] for row in results)
+    lines = (path / "scan_log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and jpeg_level(path / "raw" / "0001.jpg") == 120
+
+
+def test_wait_pagenum_is_bounded_and_warns(tmp_path):
+    library = app.App(tmp_path, book="one")
+    release = threading.Event()
+    thread = threading.Thread(target=lambda: release.wait(10), daemon=True)
+    thread.start()
+    library.pagenum_threads.append(thread)
+    started = time.monotonic()
+    library._wait_pagenum(0.2)
+    assert time.monotonic() - started < 3
+    assert library.warnings == ["撮り直した見開きのページ番号の読み取りが終わっていません。"
+                                "処理のあとで確かめられます（process.py の後処理で台帳を確かめ直します）"]
+    release.set()
+    thread.join(5)
+    library._wait_pagenum(0.2)
+    assert len(library.warnings) == 1 and library.pagenum_threads == []
+
+
+def test_shutdown_waits_for_retake_page_number_reading(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    started, release = threading.Event(), threading.Event()
+
+    def slow(book, shot, reader):
+        started.set()
+        release.wait(10)
+        return [], {}, None
+
+    monkeypatch.setattr(pagenum, "_read_capture", slow)
+    monkeypatch.setattr(app, "PAGENUM_JOIN_TIMEOUT", 0.3)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert started.wait(5)
+    library.quit("test")
+    began = time.monotonic()
+    library.shutdown()
+    assert time.monotonic() - began < 5
+    assert any("ページ番号の読み取りが終わっていません" in text for text in library.warnings)
+    release.set()
+    for thread in list(library.pagenum_threads):
+        thread.join(5)
+
+
+def test_shutdown_warns_when_capture_stop_unfinished(tmp_path):
+    library = app.App(tmp_path, book="one")
+    library.active = SimpleNamespace(kind="retake")
+
+    def stop(reason, *, allow_idle=False, timeout=None):
+        raise RuntimeError(app._SAVE_UNFINISHED)
+
+    library.stop = stop
+    library.quit("interrupt")
+    library.shutdown()
+    assert any("撮り直し・撮り足しの途中で終了しました" in text for text in library.warnings)
+
+
+def test_purge_orphans_and_forget_decisions_share_the_decisions_lock(tmp_path):
+    path = tmp_path / "one"
+    make_raw(path, "0001")
+    make_orphans(path, "0002")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "decisions.json",
+                   {"version": 1, "pages": {"0002L": {"decision": "ok"}, "0001L": {"decision": "ok"}}})
+    library = app.App(tmp_path, book="one")
+    processor = library.processor("one")
+    assert processor.decisions_lock is library.decisions_lock
+    done = threading.Event()
+    with library.decisions_lock:
+        worker = threading.Thread(target=lambda: (processor._purge(), done.set()), daemon=True)
+        worker.start()
+        assert not done.wait(0.3)
+        assert set(app.read_json(path / "review" / "decisions.json", {})["pages"]) == {"0002L", "0001L"}
+    assert done.wait(5)
+    assert set(app.read_json(path / "review" / "decisions.json", {})["pages"]) == {"0001L"}
+    forgot = threading.Event()
+    with library.decisions_lock:
+        worker = threading.Thread(target=lambda: (library._forget_decisions(path, "0001"), forgot.set()), daemon=True)
+        worker.start()
+        assert not forgot.wait(0.3)
+    assert forgot.wait(5)
+    assert app.read_json(path / "review" / "decisions.json", {})["pages"] == {}
+
+
+def test_review_processing_uses_in_flight(review_app):
+    library = review_app
+    before = {page["page"]: page["processing"] for page in library.review("rev")["pages"]}
+    assert before["0003"] is False
+    seen = []
+
+    class Fake:
+        def in_flight(self):
+            seen.append(True)
+            return {"0003"}
+
+    library.processors["rev"] = Fake()
+    after = {page["page"]: page["processing"] for page in library.review("rev")["pages"]}
+    assert seen and after["0003"] is True and after["0001"] is before["0001"]
+
+
+def test_interrupted_shots_reads_in_flight_and_pending_under_one_lock(tmp_path, fake_process):
+    # 取得の途中で別スレッドがバッチを始めようとしても、鍵で待たされ、結果に入らない。
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    processor = library.processor("one")
+    started = threading.Event()
+    blocked = []
+
+    def start_batch():
+        started.set()
+        with processor.changed:
+            processor.batch = ["0001"]
+            processor.running = True
+            processor.update_pending(add=["0001"])
+
+    worker = threading.Thread(target=start_batch, daemon=True)
+    real = app.read_pending
+
+    def hooked(book_dir):
+        if not worker.is_alive() and not started.is_set():
+            worker.start()
+            assert started.wait(5)
+            worker.join(0.3)
+            blocked.append(worker.is_alive())
+        return real(book_dir)
+
+    app.read_pending, original = hooked, app.read_pending
+    try:
+        assert library.interrupted_shots("one") == []
+    finally:
+        app.read_pending = original
+    worker.join(5)
+    assert blocked == [True]
+    # バッチが始まったあとは、保留にあっても中断には数えない。
+    assert read_pending_file(path)["shots"] == ["0001"] and library.interrupted_shots("one") == []
+    processor.running = False
+    processor.batch = []
+    assert library.interrupted_shots("one") == ["0001"]
+
+
+def test_stale_page_number_reading_is_discarded(tmp_path, monkeypatch):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    gate, started = threading.Event(), threading.Event()
+    recorded = []
+
+    def read(book, shot, reader):
+        if not recorded and not started.is_set():
+            started.set()
+            gate.wait(10)
+            return ["L"], {"L": "old"}, None
+        return ["R"], {"R": "new"}, None
+
+    monkeypatch.setattr(pagenum, "LlmReader", lambda **kwargs: None)
+    monkeypatch.setattr(pagenum, "_read_capture", read)
+    monkeypatch.setattr(pagenum, "_record_capture",
+                        lambda book, shot, sides, readings, session=None: recorded.append(readings))
+    library.retake_generation[("one", "0001")] = 1
+    first = threading.Thread(target=library._read_page_numbers, args=(path, "0001", 1))
+    first.start()
+    assert started.wait(5)
+    library.retake_generation[("one", "0001")] = 2
+    library._read_page_numbers(path, "0001", 2)
+    gate.set()
+    first.join(5)
+    assert recorded == [{"R": "new"}]
+    # 世代が同じなら書かれる。
+    library._read_page_numbers(path, "0001", 2)
+    assert recorded == [{"R": "new"}, {"R": "new"}]
+
+
+# ---- レビュー指摘の見直し（撮り足しの置き場所、判定の版、裏の処理をしない起動など） ----
+
+def fill_two(library, path, monkeypatch, *, before="0002"):
+    """0001 と 0002 のあいだに 2 枚（0003、0004）を撮り足して止める。"""
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True),
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": before})
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 2)
+    return library.capture_stop()
+
+
+def book_shot_order(path):
+    order = [row["shot"] for row in ledger.load(path)["derived"]["pages"]]
+    return [shot for index, shot in enumerate(order) if shot not in order[:index]]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_fill_between_two_shots_keeps_book_order(capture_app, monkeypatch, explicit):
+    # 次の見開き 0002 が 0001 の後ろと明示されていても、撮り足し 0003、0004 は 0002 の前に並ぶ。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    seed_shot(path, "0002", 60, "26")
+    if explicit:
+        ledger.set_after(path, "0002", "0001")
+    result = fill_two(library, path, monkeypatch)
+    assert result["shots"] == ["0003", "0004"]
+    for shot in result["shots"]:
+        add_page(path, shot, None, TODAY)
+    shots = ledger.load(path)["shots"]
+    assert shots["0003"]["after"] == "0001" and shots["0004"]["after"] == "0003"
+    assert shots["0002"]["after"] == ("0004" if explicit else None)
+    assert book_shot_order(path) == ["0001", "0003", "0004", "0002"]
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_anchor_failure_writes_nothing_and_is_retried(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    seed_shot(path, "0002", 60, "26")
+    ledger.set_after(path, "0002", "0001")
+    real = ledger.set_afters
+    calls = []
+
+    def flaky(book, afters):
+        calls.append(dict(afters))
+        # 0003 の置き場所と 0002 の付け替えは 1 回の更新。1 回目は丸ごと失敗する。
+        if len(calls) == 1:
+            raise OSError("disk")
+        return real(book, afters)
+
+    monkeypatch.setattr(ledger, "set_afters", flaky)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": "0002"})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0003"])
+    # 失敗した更新は何も書かない: 0003 は置かれず、0002 は 0001 の後ろのまま（同じ after が並ばない）。
+    assert calls == [{"0003": "0001", "0002": "0003"}]
+    shots = ledger.load(path)["shots"]
+    assert shots["0003"]["after"] is None and shots["0002"]["after"] == "0001"
+    result = library.capture_stop()
+    assert result["done"]
+    shots = ledger.load(path)["shots"]
+    assert shots["0003"]["after"] == "0001" and shots["0002"]["after"] == "0003"
+    assert not [text for text in library.warnings if "並んでいない" in text]
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_fill_ensure_shot_failure_is_retried_at_stop(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "20")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    real = ledger.ensure_shot
+    state = {"failed": False}
+
+    def flaky(book, shot, sides, *, session=None):
+        # アプリの登録（_register_and_place）の 1 回目だけ失敗させる（ページ番号の記録などは通す）。
+        if (shot == "0002" and not state["failed"]
+                and any(info.function == "_register_and_place" for info in inspect.stack())):
+            state["failed"] = True
+            raise OSError("disk")
+        return real(book, shot, sides, session=session)
+
+    monkeypatch.setattr(ledger, "ensure_shot", flaky)
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    wait_until(lambda: library.reading_status()["result"]["shots"] == ["0002"])
+    # 初回の登録に失敗した（スキャナーの登録とは別に、アプリの登録）。止めるときの再試行で置き場所が付く。
+    assert any("0002 を台帳に置けませんでした" in text for text in library.warnings)
+    assert ledger.load(path)["shots"].get("0002", {}).get("after") is None
+    result = library.capture_stop()
+    assert result["done"] and result["shots"] == ["0002"]
+    shots = ledger.load(path)["shots"]
+    assert shots["0002"]["after"] == "0001" and shots["0002"]["session"]
+    assert not [text for text in library.warnings if "並んでいない" in text]
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_stop_expected_skips_a_newer_reading(capture_app, monkeypatch):
+    # 撮り直し A が自動で止まり終わったあとに撮り足し B が始まっていたら、B は止めず A の結果を返す。
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    first = library.active
+    wait_until(lambda: library.active is None and first.final is not None)
+    monkeypatch.setattr(detect, "Detector", scripted_detector())
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    second = library.active
+    assert second is not first
+    assert library.stop("button", timeout=5, expected=first) is None
+    assert library.active is second
+    result = library._capture_stop(first)
+    assert library.active is second and result["kind"] == "retake" and result["done"] and result["book"] == "one"
+    assert library.capture_stop()["kind"] == "fill" and library.active is None
+
+
+def test_no_process_never_builds_a_processor(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "Processor", lambda *a, **k: pytest.fail("Processor を作ってはいけません"))
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      no_process=True)
+    path = tmp_path / "one"
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(detect, "Detector", lambda config: FakeDetector(itertools.chain(
+        [FakeDecision("stable", capture=True)], itertools.repeat(FakeDecision("ready")))))
+    library.start("one", "reading")
+    wait_until(lambda: (path / "raw" / "0001.jpg").is_file())
+    result = library.stop("button", timeout=30)
+    # 保留も作らず、本を閉じても仕上げを頼まない。
+    assert not (path / "logs" / "app_pending.json").exists()
+    library.close_done("one", result["session"])
+    assert library.processors == {} and library.processing("one") is None
+    assert library.processing_summary() == {} and library.finalize_pending("one") is False
+    assert library.shelf()["books"][0]["processing"] is None
+    library.quit("test")
+    library.shutdown()
+
+
+def test_no_process_option_is_parsed():
+    assert app.parse_args(["--no-process"]).no_process is True
+    assert app.parse_args([]).no_process is False
+
+
+def test_update_pending_returns_whether_it_wrote(tmp_path, monkeypatch):
+    make_raw(tmp_path / "one", "0001")
+    processor = app.Processor("one", tmp_path, command=lambda *a: ["false"], warn=lambda m: None)
+    assert processor.update_pending(add=["0001"]) is True
+    assert read_pending_file(tmp_path / "one")["shots"] == ["0001"]
+    assert processor.update_pending(remove=["0001"]) is True
+
+    def broken(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app, "write_json", broken)
+    assert processor.update_pending(add=["0001"]) is False
+
+
+def test_retake_pending_write_failure_keeps_old_image(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.processors["one"] = app.Processor("one", path.parent, command=lambda *a: ["false"],
+                                              warn=library.warnings.append)
+    library.processors["one"].closing = True
+    monkeypatch.setattr(app.Processor, "update_pending", lambda self, **kw: False)
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    result = library.last_capture
+    assert result["done"] is False and "raw/0002.jpg" in result["error"] and "保留" in result["error"]
+    assert jpeg_level(path / "raw" / "0001.jpg") == 50 and jpeg_level(path / "raw" / "0002.jpg") == 120
+    assert not (path / "raw" / "_retake").exists()
+    assert ledger.load(path)["shots"]["0001"]["retakes"] == []
+    assert any("raw/0002.jpg" in text for text in library.warnings)
+
+
+def retake_review_book(tmp_path):
+    library = app.App(tmp_path)
+    library.create({"title": "撮り直しの本", "id": "rt", "total_pages": 10})
+    path = tmp_path / "rt"
+    for index, label in enumerate(("1", "2"), 1):
+        add_page(path, f"{index:04d}", label, TODAY)
+        rendered(path, f"{index:04d}")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "issues.json", {"pages": [
+        {"page": "0001", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]},
+        {"page": "0002", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]},
+    ]})
+    return library, path
+
+
+def mark_issued(path, shot, at):
+    """確認一覧までの処理が成功した記録（Processor が書くもの）を置く。"""
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {shot: at}})
+
+
+def test_review_blocks_retaken_page_until_new_outputs(tmp_path):
+    library, path = retake_review_book(tmp_path)
+    (path / "logs").mkdir(exist_ok=True)
+    assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": True, "0002": True}
+    ledger.record_retake(path, "0001")
+    # 撮り直しより古い成果物しかない: 0001 だけ判定できない（ほかのページは続けられる）。
+    now = time.time()
+    for name in ("0001", "0002"):
+        os.utime(path / "pages" / f"{name}.png", (now - 100, now - 100))
+        os.utime(path / "html" / f"{name}.html", (now - 100, now - 100))
+    assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": False, "0002": True}
+    with pytest.raises(app.Conflict, match="撮り直したページ"):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+    assert not (path / "review" / "decisions.json").exists()
+    assert library.review_decide({"book": "rt", "page": "0002", "decision": "ok"})["decision"] == "ok"
+    # png だけ新しくても、html が古ければ待つ。
+    os.utime(path / "pages" / "0001.png", (now + 100, now + 100))
+    assert library.review("rt")["pages"][0]["can_decide"] is False
+    os.utime(path / "html" / "0001.html", (now + 100, now + 100))
+    # 成果物が新しくても、確認一覧までの処理が撮り直しのあとに成功した記録がなければ待つ。
+    assert library.review("rt")["pages"][0]["can_decide"] is False
+    mark_issued(path, "0001", "2000-01-01T00:00:00+00:00")
+    assert library.review("rt")["pages"][0]["can_decide"] is False
+    mark_issued(path, "0001", app.timestamp())
+    assert library.review("rt")["pages"][0]["can_decide"] is True
+    assert library.review_decide({"book": "rt", "page": "0001", "decision": "later"})["decision"] == "later"
+
+
+def test_review_retaken_page_needs_issues_step_to_succeed(tmp_path, fake_process, monkeypatch):
+    library, path = retake_review_book(tmp_path)
+    ledger.record_retake(path, "0001")
+    now = time.time()
+    # 新しい png と html はできているが、確認一覧（issues）の前で処理が止まった。
+    for name in ("0001", "0002"):
+        os.utime(path / "pages" / f"{name}.png", (now + 100, now + 100))
+        os.utime(path / "html" / f"{name}.html", (now + 100, now + 100))
+    (path / "raw").mkdir(exist_ok=True)
+    (path / "raw" / "0001.jpg").write_bytes(b"x")
+    processor = app.Processor("rt", tmp_path, command=fake_process.command)
+    library.processors["rt"] = processor
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=0, failed=1)
+    assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": False, "0002": True}
+    with pytest.raises(app.Conflict, match="撮り直したページ"):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+    assert not (path / "review" / "decisions.json").exists()
+    # 処理をやり直して成功したら判定できる。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=1, failed=1)
+    assert library.review("rt")["pages"][0]["can_decide"] is True
+    assert library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})["decision"] == "ok"
+    processor.close(5)
+
+
+def test_review_resumes_after_full_job_following_failed_batch(tmp_path, fake_process, monkeypatch):
+    library, path = retake_review_book(tmp_path)
+    ledger.record_retake(path, "0001")
+    now = time.time()
+    for name in ("0001", "0002"):
+        os.utime(path / "pages" / f"{name}.png", (now + 100, now + 100))
+        os.utime(path / "html" / f"{name}.html", (now + 100, now + 100))
+    (path / "raw").mkdir(exist_ok=True)
+    (path / "raw" / "0001.jpg").write_bytes(b"x")
+    processor = app.Processor("rt", tmp_path, command=fake_process.command)
+    library.processors["rt"] = processor
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor.enqueue(["0001"])
+    wait_idle(processor, done=0, failed=1)
+    with pytest.raises(app.Conflict, match="撮り直したページ"):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.finalize()
+    wait_idle(processor, done=1, failed=1)
+    assert library.review("rt")["pages"][0]["can_decide"] is True
+    assert library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})["decision"] == "ok"
+    processor.close(5)
+
+
+def test_review_decide_does_not_save_stale_decision_across_retake_swap(capture_app, monkeypatch):
+    library, path = capture_app
+    seed_shot(path, "0001", 50, "22")
+    (path / "review").mkdir()
+    app.write_json(path / "review" / "issues.json", {"pages": [
+        {"page": "0001", "reasons": {"blur": 1}, "items": [{"kind": "blur", "box": None}]}]})
+    monkeypatch.setattr(pagenum, "_read_capture", lambda book, shot, reader: ([], {}, None))
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("moving"),
+        FakeDecision("stable", capture=True)))
+    checked, go = threading.Event(), threading.Event()
+    real = app.App._decidable
+
+    def paused(*args, **kwargs):
+        result = real(*args, **kwargs)
+        checked.set()
+        go.wait(10)
+        return result
+
+    monkeypatch.setattr(app.App, "_decidable", staticmethod(paused))
+    outcome = []
+
+    def decide():
+        try:
+            outcome.append(library.review_decide({"book": "one", "page": "0001", "decision": "ok"}))
+        except Exception as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=decide, daemon=True)
+    worker.start()
+    assert checked.wait(5)
+    # 判定の確認と保存のあいだに撮り直しの差し替えが来る。差し替えは判定の保存が終わるまで待たされる。
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0001"})
+    time.sleep(0.5)
+    assert library.last_capture is None and not ledger.load(path)["shots"]["0001"]["retakes"]
+    go.set()
+    worker.join(10)
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    assert library.last_capture["done"] and len(ledger.load(path)["shots"]["0001"]["retakes"]) == 1
+    assert isinstance(outcome[0], dict)
+    # 古い判定は差し替えのあとに消えている。
+    assert app.read_json(path / "review" / "decisions.json", {}).get("pages", {}) == {}
+    wait_idle(library.processor("one"), failed=0)
+
+
+def test_review_blocks_page_in_flight(tmp_path):
+    library, path = retake_review_book(tmp_path)
+
+    class Fake:
+        def in_flight(self):
+            return {"0001"}
+
+    library.processors["rt"] = Fake()
+    assert {row["page"]: row["can_decide"] for row in library.review("rt")["pages"]} == {"0001": False, "0002": True}
+    with pytest.raises(app.Conflict):
+        library.review_decide({"book": "rt", "page": "0001", "decision": "ok"})
+
+
+def test_review_decide_rejects_changed_items(review_app, tmp_path):
+    library = review_app
+    path = tmp_path / "rev"
+    page = next(row for row in library.review("rev")["pages"] if row["page"] == "0001")
+    assert page["items_sig"] == app.items_signature(page["items"])
+    # 画面が見ている間に、裏の処理が指摘を入れ替えた。
+    report = app.read_json(path / "review" / "issues.json", {})
+    report["pages"][1]["items"] = [{"kind": "equation_latex", "box": [1, 2, 3, 4]}]
+    app.write_json(path / "review" / "issues.json", report)
+    with pytest.raises(app.Conflict, match="確認の内容が変わりました。再読み込みします"):
+        library.review_decide({"book": "rev", "page": "0001", "decision": "ok", "items_sig": page["items_sig"]})
+    assert not (path / "review" / "decisions.json").exists()
+    fresh = next(row for row in library.review("rev")["pages"] if row["page"] == "0001")
+    assert fresh["items_sig"] != page["items_sig"]
+    library.review_decide({"book": "rev", "page": "0001", "decision": "ok", "items_sig": fresh["items_sig"]})
+    assert app.read_json(path / "review" / "decisions.json", {})["pages"]["0001"]["items_sig"] == fresh["items_sig"]
+
+
+def test_review_conflicts_are_409_over_http(review_app, monkeypatch):
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    server = app.make_server(review_app, 8767)
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', server.send("GET", "/")[2])[1].decode()
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    body = json.dumps({"book": "rev", "page": "0001", "decision": "ok", "items_sig": "old"})
+    status, _, data = server.send("POST", "/api/review/decide", headers=headers, body=body)
+    assert status == 409 and "確認の内容が変わりました" in json.loads(data)["error"]
+    pages = json.loads(server.send("GET", "/api/review?book=rev")[2])["pages"]
+    assert all("items_sig" in row and row["can_decide"] is True for row in pages)
+    # 検証の誤りは今までどおり 400。
+    bad = json.dumps({"book": "rev", "page": "x", "decision": "ok"})
+    assert server.send("POST", "/api/review/decide", headers=headers, body=bad)[0] == 400
+
+
+def test_app_js_guards():
+    # 画面の部品は JS なので、サーバーと取り決めた要所だけ文字列で確かめる。
+    source = (Path(app.__file__).parent / "app_ui" / "app.js").read_text(encoding="utf-8")
+    assert "items_sig: page.items_sig" in source and "error.status === 409" in source
+    assert "page.can_decide === false" in source
+    assert "here.extra?.kind === status.kind" in source and "here.extra.shot === target.shot" in source
+    assert "await stopCapture();" in source
+    assert source.count('request("/api/capture/stop"') == 1
+
+
+def test_no_process_sends_no_page_bands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pagenum, "LlmReader", lambda *a, **k: calls.append("LlmReader") or pytest.fail("LlmReader"))
+    try:
+        import llm
+        monkeypatch.setattr(llm, "call_json", lambda *a, **k: calls.append("call_json") or pytest.fail("call_json"))
+    except ImportError:
+        pass
+    reads = []
+    real = pagenum._read_capture
+    monkeypatch.setattr(pagenum, "_read_capture", lambda book, shot, reader: reads.append(reader) or real(book, shot, reader))
+    library = app.App(tmp_path, book="one", record=False, camera_factory=camera_factory(FakeCamera()),
+                      no_process=True)
+    path = tmp_path / "one"
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start("one", "reading")
+    wait_until(lambda: (path / "raw" / "0001.jpg").is_file())
+    result = library.stop("button", timeout=30)
+    library.close_done("one", result["session"])
+    assert "0001" in ledger.load(path)["shots"]
+    # 撮り直しと撮り足し
+    seed_shot(path, "0002", 60, "24")
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "retake", "shot": "0002"})
+    wait_until(lambda: library.active is None and library.last_capture is not None)
+    # 撮り足し（fill）も、何も送らない読み取り役で撮る。
+    monkeypatch.setattr(detect, "Detector", scripted_detector(
+        FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True)))
+    library.start_capture({"book": "one", "kind": "fill", "after_shot": "0001", "before_shot": None})
+    fill_reader = library.active.scanner.pagenum_reader
+    wait_until(lambda: len(library.reading_status()["result"]["shots"]) == 1)
+    fill = library.capture_stop()
+    assert isinstance(fill_reader, app.NoSendReader)
+    assert fill["kind"] == "fill" and len(fill["shots"]) == 1 and fill["shots"][0] in ledger.load(path)["shots"]
+    library.shutdown()
+    assert calls == [] and all(isinstance(r, app.NoSendReader) for r in reads)
+    assert reads and not any(w == app.SCANNER_UNAVAILABLE_WARNING for w in library.warnings)
+    library.quit("test")
