@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import ledger  # noqa: E402
 import page_input  # noqa: E402
 
 PAGE_ID_RE = re.compile(r"[0-9]{4}[LR]?")
@@ -67,11 +68,15 @@ def page_sort_key(page_id: str) -> tuple[int, str]:
     return int(page_id[:4]), page_id[4:]
 
 
-def select_pages(html_ids: list[str], page_ids: set[str]) -> tuple[list[str], list[str], list[str]]:
-    selected, skipped = [], []
-    for page_id in sorted(html_ids, key=page_sort_key):
-        (selected if page_id in page_ids else skipped).append(page_id)
-    missing = sorted(page_ids.difference(html_ids), key=page_sort_key)
+def select_pages(
+    html_ids: list[str], page_ids: set[str], *, book_dir: Path | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    missing_ids = page_ids.difference(html_ids)
+    all_ids = [*html_ids, *missing_ids]
+    ordered = sorted(all_ids, key=page_sort_key) if book_dir is None else ledger.book_order(book_dir, all_ids)
+    selected = [page_id for page_id in ordered if page_id in page_ids and page_id not in missing_ids]
+    skipped = [page_id for page_id in ordered if page_id not in page_ids]
+    missing = [page_id for page_id in ordered if page_id in missing_ids]
     return selected, skipped, missing
 
 
@@ -200,10 +205,10 @@ def run(args: argparse.Namespace) -> int:
         path.stem for path in (book / "pages").glob("*.png")
         if PAGE_ID_RE.fullmatch(path.stem) and path.is_file()
     }
-    page_ids, skipped, missing = select_pages(list(html_files), image_ids)
+    page_ids, skipped, missing = select_pages(list(html_files), image_ids, book_dir=book)
     notes = [f"{page_id}: ページ画像がないため書き出しませんでした" for page_id in skipped]
     notes.extend(f"{page_id}: HTML がないため PDF に入っていません" for page_id in missing)
-    targets = sorted(set(page_ids) | set(skipped) | set(missing), key=page_sort_key)
+    targets = ledger.book_order(book, set(page_ids) | set(skipped) | set(missing))
     inputs, records = {}, {}
     stale, unrecorded, clipped = [], [], []
     overflow = []

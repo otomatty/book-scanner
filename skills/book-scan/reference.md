@@ -28,15 +28,23 @@
 | キー | 意味 |
 | --- | --- |
 | `count` | 今回保存した撮影画像の枚数。見開きは 1 枚と数える |
+| `session` | 撮影画面の起動時刻 |
 | `shots` | 今回保存した撮影画像の記録。`file` は `0001.jpg` のようなファイル名で、`blurry` はその画像のぶれの有無 |
 | `blurry` | ぶれのある撮影画像のファイル名の配列 |
 | `retaken` | 「直前を撮り直す」で取り消した撮影画像のファイル名の配列 |
 | `warning_counts` | 撮影中に画面に出た警告の種類ごとの回数。撮り漏れの枚数ではない。`dark` は暗すぎる、`edge` は本が画面の端にかかっているか本がないと判定した、`hand` は手が写っている、`blur` は直前の撮影にぶれがあったことを示す |
 | `stopped_by` | 撮影が終わったきっかけ |
+| `ledger` | 台帳の `missing`（小さな抜け）、`duplicates`（重複）、`mismatches`（食い違い）、`messages`（小さな抜け・重複・食い違いの文）、`skipped`（未読）、`skipped_messages`（未読の文）、`read_ranges`（読んだ範囲）、`bookmark`（栞）、`sessions`（撮影の回ごとの撮影番号とページの範囲）、`pending`（読み取り待ちと読み取り中の撮影の合計）、`unavailable`（撮影時の読み取りを使えない理由。使えれば `null`）、`unread`（撮影中にページ番号を読み終えなかった撮影の数） |
+
+`ledger.missing` の各項目は `kind`（`missing`）、`first`・`last`（抜けた番号の先頭・末尾）、`count`（ページ数）、`numbering`（`arabic` または `roman`）、`label`（表示用の範囲）、`after_shot`・`before_shot`（抜けの前・後の撮影番号）、`after_page`・`before_page`（抜けの前・後のページ ID）、`cause`（`double_turn` は 2 枚同時にめくった可能性。それ以外は `null`）、`message`（利用者に伝える文）を持つ。
+
+`ledger.skipped` の各項目は同じ形式で、`kind` は `skipped`、`cause` は `null`。停止時の要約の `warnings` に入る台帳の文は小さな抜け・重複・食い違いだけで、未読の文は `ledger.skipped_messages` に残す。
+
+`GET /api/status` にも `ledger` がある。撮影画面には表示しない。`ledger.unread` と最上位の `session` は終了時の要約にだけ出る。
 
 ### `process.py` の主なキー
 
-`correct` → `ocr` → `rebuild` → `refine` → `export` → `issues` の順に実行し、失敗した工程で止まる。
+`correct` → `ocr` → `rebuild` → `refine` → `ledger` → `export` → `issues` の順に実行し、失敗した工程で止まる。抜けがあっても最後まで処理する。
 
 | キー | 意味 |
 | --- | --- |
@@ -45,6 +53,7 @@
 | `pages` | 成功時は補正工程の対象ページ ID、失敗時は停止した工程の対象ページ ID |
 | `pdf`、`review` | PDF と確認用 JSON の、本のフォルダからの相対パス。全工程が成功したときに出る |
 | `review_pages` | 確認が必要なページ ID の配列。全工程が成功したときに出る |
+| `ledger` | `issues.py` の要約にある台帳の `missing`（小さな抜け）、`duplicates`、`mismatches`、`messages`、`skipped`（未読）、`skipped_messages`、`read_ranges`、`bookmark`。全工程が成功したときに出る。台帳の警告として `warnings` に入るのは小さな抜け・重複・食い違いの文で、未読の文は入らない |
 | `fallback_pages` | 画像のページの ID の配列。PDF の印刷記録を読めた場合は PDF に実際に入った画像のページ。印刷記録を読めなければ再現工程の結果を使う |
 | `counts` | 要確認の理由ごとのページ数 |
 | `cost_usd` | HTML の再現と見た目の補正で使った Haiku の費用の合計（米ドル） |
@@ -59,6 +68,8 @@
 | 本のフォルダ内のパス | 内容 |
 | --- | --- |
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
+| `ledger.json` | ページの台帳。撮影番号とページ番号の対応、本の順、抜け、未読、栞 |
+| `ledger.broken-<日時>.json` | 壊れた台帳の退避 |
 | `pages/0001L.png` | 補正・分割後のページ画像。`L` は左、`R` は右 |
 | `layout/0001L.json` | OCR の行、文字、座標、信頼度など |
 | `figures/` | 再現 HTML に使う切り出し画像 |
@@ -88,8 +99,28 @@
 | `unknown_line_ids` | Haiku が OCR に存在しない行 ID を参照した |
 | `low_confidence` | 再現に OCR の文字を使う行などで、OCR の信頼度がしきい値（既定 `0.7`）を下回った |
 | `blur` | 元の撮影画像にぶれの記録がある |
-| `page_number_gap` | 読み取ったページ番号の差が、撮影したページの並びから予想される差と合わない。撮り漏れなどを確認する |
+| `page_number_gap` | 台帳の小さな抜け（2 ページ以下）だけが対象。抜けの両側のページに付き、`label`、`message`、`other_page` を持つ。未読は要確認に数えない |
+| `page_number_duplicate` | 同じページ番号を 2 回以上撮った |
+| `page_number_mismatch` | 前後のページ番号と合わない。読み誤りか撮影の順の誤り |
 | `code_text_minor`、`table_text_minor` | コードまたは表の食い違いが要確認のしきい値未満だった。`info` にだけ入る |
+
+## ページの台帳と撮り足し
+
+ページ番号が飛んだとき、足りないページが 2 ページ以下（見開き 1 枚分）なら小さな抜け `missing` として、本を閉じるとき（撮影停止）に知らせる。それより大きい飛びは拾い読みなどの未読 `skipped` として台帳に残す。未読は 1 冊を仕上げるときか、利用者が尋ねたときに知らせる。
+
+同じ本の ID で撮影を分けても、記録は 1 つの台帳に積み上がる。`bookmark` は最新の撮影の最後のページを示す。`bookmark.next_label` があれば、次に読むページの番号として使う。最後のページ番号が決まらなければ `next_label` は `null`。
+
+PDF と `review/issues.json` はページ番号をもとに台帳で決めた本の順に並ぶ。抜けたページを同じ本の ID で撮り足すと、撮影番号は続きから振られる。ページ番号が読めれば、撮り足した撮影が本の順に入る。
+
+ページ番号を読めない撮影は、例えば次のコマンドで撮影 `0012` の直後に置く。同じ `--shot` を指定し、`--after 0012` を `--clear` に替えると指定を解除できる。
+
+```sh
+uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID place --shot 0051 --after 0012
+```
+
+`ledger.py --book BOOK_ID check` は処理の結果から台帳を確かめ直す。要約には `order`（本の順のページ ID）、`missing`、`duplicates`、`mismatches`、`skipped`、`read_ranges`、`bookmark`、`sessions`、`unread`（番号が決まらなかったページ ID の配列）が出る。1 冊を仕上げるときは `check --finish` を使う。`warnings` に小さな抜け・重複・食い違いに加えて未読の文も入る。
+
+`ledger.py --book BOOK_ID find --number 24` は p.24 を撮った記録を本の順で `matches` に返す。各項目の `shot` は撮影番号、`raw` は撮影画像（例は `raw/0012.jpg`）、`page_image` は補正・分割後のページ画像の相対パス。ページ画像がなければ `page_image` は `null`。ローマ数字は `--roman`、推定した番号も含めるときは `--inferred` を付ける。
 
 ## 処理の引数
 
@@ -126,6 +157,7 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages 3,5 --for
 | OCR | `uv run "${CLAUDE_SKILL_DIR}/scripts/ocr.py" --book BOOK_ID` |
 | HTML の再現 | `uv run "${CLAUDE_SKILL_DIR}/scripts/rebuild.py" --book BOOK_ID` |
 | HTML の見た目の補正 | `uv run "${CLAUDE_SKILL_DIR}/scripts/refine.py" --book BOOK_ID` |
+| ページの台帳の確認 | `uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID check` |
 | PDF の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/export.py" --book BOOK_ID --output book.pdf` |
 | 要確認ページの一覧 | `uv run "${CLAUDE_SKILL_DIR}/scripts/issues.py" --book BOOK_ID --pdf-name book.pdf` |
 

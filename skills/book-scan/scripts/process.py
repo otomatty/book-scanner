@@ -25,6 +25,7 @@ import cli
 import correct
 import export
 import issues
+import ledger
 import ocr
 import rebuild
 import refine
@@ -95,6 +96,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         ("ocr", ocr.main, work_args),
         ("rebuild", rebuild.main, work_args + (["--no-haiku"] if args.no_haiku else [])),
         ("refine", refine.main, work_args + (["--max-rounds", "0"] if args.no_haiku else [])),
+        ("ledger", ledger.main, book_args + ["check"]),
         ("export", export.main, book_args + option_args("--output", args.pdf_name)),
         ("issues", issues.main, page_args + option_args("--pdf-name", args.pdf_name)),
     )
@@ -124,6 +126,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         step_failed = summary.get("failed", [])
         ok = code == 0 and summary.get("ok") is True and not (step == "rebuild" and step_failed)
         counts = {key: len(summary.get(key, [])) for key in ("pages", "skipped", "failed")}
+        if step == "ledger":
+            counts["pages"] = len(summary.get("order", []))
         progress.append({"step": step, "ok": ok, "elapsed_s": summary.get("elapsed_s", 0), **counts})
         status = "" if ok else f"、失敗 {counts['failed']}"
         print(f"[process] {step}: {counts['pages']} ページ（済み {counts['skipped']}{status}）",
@@ -161,6 +165,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
             review=summaries["issues"]["output"],
             review_pages=summaries["issues"]["review_pages"],
             counts=summaries["issues"]["counts"],
+            ledger=summaries["issues"].get("ledger", {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}),
         )
 
     # 共通 CLI が pages を付けるのは個別工程のため、process の対象ページを補う。

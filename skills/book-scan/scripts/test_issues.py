@@ -15,6 +15,7 @@ import tempfile
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -53,7 +54,7 @@ def make_page(
     image.write_bytes(PAGE_IMAGE)
     digest = page_input.page_sha256(image)
     write_json(book / "layout" / f"{page}.json", {
-        "lines": lines, "source": {"sha256": digest, "bytes": len(PAGE_IMAGE)},
+        "height": 100, "lines": lines, "source": {"sha256": digest, "bytes": len(PAGE_IMAGE)},
     })
     if mode is not None:
         input_id = "old" if stale else page_input.html_input(digest, lines)
@@ -108,7 +109,7 @@ def test_all_kinds() -> None:
             block("page_number", text="99"),
             block("paragraph", ("body-ok", "body-low", "unknown", "unknown")),
         ])
-        make_page(book, "0001R", [], [block("page_number", text="Ⅳ")])
+        make_page(book, "0001R", [], [block("page_number", text="11")])
         make_page(book, "0002", [], [block("page_number", text="12")])
         make_page(book, "0003", [], [block("page_number", text="15")])
         make_page(book, "0004L", [line("fallback", "画像", [2, 3, 12, 9])], mode="fallback", stale=True)
@@ -151,8 +152,11 @@ def test_all_kinds() -> None:
         assert summary["pages"] == report["pages_checked"]
         assert summary["review_pages"] == list(rows)
         assert summary["output"] == "review/issues.json"
-        assert summary["warnings"] == ["scan_log.jsonl の 2 行目を読めません"]
-        assert all(count > 0 for count in summary["counts"].values())
+        message = "p.13–14 が抜けています（撮影 0002 と 0003 のあいだ）。2 枚同時にめくった可能性があります"
+        assert summary["warnings"] == ["scan_log.jsonl の 2 行目を読めません", message]
+        assert summary["ledger"]["messages"] == [message]
+        assert all(count > 0 for kind, count in summary["counts"].items()
+                   if kind not in ("page_number_duplicate", "page_number_mismatch"))
         assert set(summary["counts"]) == set(issues.KINDS)
         assert summary["counts"]["low_confidence"] == 3
         assert summary["counts"]["blur"] == 2
@@ -189,12 +193,10 @@ def test_all_kinds() -> None:
         }
         assert unplaced["line_id"] == also_low["line_id"] == "unplaced"
         assert rows["0001L"]["reasons"]["low_confidence"] == 4
-        for here, other, actual, other_number, expected in (
-            ("0002", "0003", 12, 15, 14), ("0003", "0002", 15, 12, 13),
-        ):
+        for here, other in (("0002", "0003"), ("0003", "0002")):
             assert rows[here]["items"] == [{
                 "kind": "page_number_gap", "box": None, "other_page": other,
-                "page_number": actual, "other_page_number": other_number, "expected_page_number": expected,
+                "first": 13, "last": 14, "label": "p.13–14", "count": 2, "cause": "double_turn", "message": message,
             }]
         for page in ("0004L", "0004R"):
             assert {"kind": "blur", "box": None, "blur": 0.8, "file": "0004.jpg"} in rows[page]["items"]
@@ -492,6 +494,97 @@ def test_partial_number_gaps() -> None:
         assert report["pages"] == []
 
 
+def test_partial_number_findings_and_legacy_gap() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "partial-numbers"
+        for index, number in enumerate((20, 23, 23, 10), start=1):
+            make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
+        issues.ledger.refresh_from_results(book)
+        issues.ledger.set_after(book, "0004", "0003")
+        summary, report = collect(book, "--pages", "1")
+        assert report["pages_checked"] == ["0001"]
+        assert summary["counts"]["page_number_gap"] == 2
+        assert summary["counts"]["page_number_duplicate"] == 2
+        assert summary["counts"]["page_number_mismatch"] == 1
+        gap, duplicate, mismatch = summary["ledger"]["messages"]
+        rows = {row["page"]: row for row in report["pages"]}
+        assert rows["0001"]["items"][0]["message"] == gap
+        for page, other in (("0002", "0003"), ("0003", "0002")):
+            assert rows[page]["items"][-1] == {
+            "kind": "page_number_duplicate", "box": None, "number": 23, "label": "p.23",
+                "other_pages": [other], "message": duplicate,
+            }
+        assert rows["0004"]["items"] == [{
+            "kind": "page_number_mismatch", "box": None, "number": 10, "expected": 24, "message": mismatch,
+        }]
+        rows["0002"]["items"][0] = {
+            "kind": "page_number_gap", "box": None, "other_page": "0001", "page_number": 23,
+        }
+        write_json(book / "review" / "issues.json", report)
+        for index, number in enumerate((21, 22, 23), start=2):
+            make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
+        summary, report = collect(book, "--pages", "1")
+        assert summary["warnings"] == []
+        assert all(not summary["ledger"][key] for key in (
+            "missing", "skipped", "duplicates", "mismatches", "messages", "skipped_messages",
+        ))
+        assert report["pages_checked"] == ["0001"]
+        assert report["pages"] == []
+
+
+def test_skipped_pages_do_not_require_review() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "skipped-pages"
+        make_page(book, "0001", [], [block("page_number", text="29")])
+        make_page(book, "0002", [], [block("page_number", text="58")])
+        summary, report = collect(book)
+        assert summary["warnings"] == summary["review_pages"] == report["pages"] == []
+        assert summary["counts"]["page_number_gap"] == 0
+        skipped, = summary["ledger"]["skipped"]
+        assert skipped["label"] == "p.30–57"
+        assert summary["ledger"]["skipped_messages"] == [skipped["message"]]
+        assert [span["label"] for span in summary["ledger"]["read_ranges"]] == ["p.29", "p.58"]
+        assert summary["ledger"]["bookmark"]["label"] == "58"
+
+
+def test_review_follows_book_order() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "book-order"
+        for page, number in (("0001", "20"), ("0002", "22"), ("0051", "21")):
+            make_page(book, page, [line("number", number, [2, 90, 20, 97])], mode="fallback")
+        summary, report = collect(book)
+        assert report["pages_checked"] == ["0001", "0002", "0051"]
+        assert [row["page"] for row in report["pages"]] == summary["review_pages"] == ["0001", "0051", "0002"]
+        assert summary["ledger"]["messages"] == []
+
+
+def test_ledger_failure_keeps_review_available() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "ledger-error"
+        for index, number in enumerate((20, 23, 23, 10), start=1):
+            make_page(book, f"{index:04d}", [], [block("page_number", text=str(number))])
+        issues.ledger.refresh_from_results(book)
+        issues.ledger.set_after(book, "0004", "0003")
+        _, previous = collect(book, "--pages", "1")
+        expected = {row["page"]: row["items"] for row in previous["pages"]}
+        assert {item["kind"] for items in expected.values() for item in items} == set(issues.PAGE_NUMBER_KINDS)
+        make_page(book, "0001", [], mode="fallback")
+        with patch.object(issues.ledger, "refresh_from_results", side_effect=ValueError("更新失敗")):
+            for options in (("--pages", "1"), (), ("--pages", "1", "--min-confidence", "0.5")):
+                summary, report = collect(book, *options)
+                assert "ページの台帳を更新できませんでした（更新失敗）" in summary["warnings"]
+                assert summary["ledger"] == {
+                    "missing": [], "duplicates": [], "mismatches": [], "messages": [],
+                    "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None,
+                }
+                assert report["pages"][0]["reasons"] == {"fallback": 1, "page_number_gap": 1}
+                actual = {
+                    row["page"]: [item for item in row["items"] if item["kind"] in issues.PAGE_NUMBER_KINDS]
+                    for row in report["pages"]
+                }
+                assert actual == expected
+
+
 def test_removed_page() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "removed"
@@ -511,15 +604,16 @@ def test_removed_page() -> None:
 def test_partial_update_and_recovery() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "partial"
-        make_page(book, "0001L", [], [block("page_number", text="20")], stale=True)
+        make_page(book, "0001L", [], [block("page_number", text="21")], stale=True)
         make_page(book, "0001R", [], [])
         make_page(book, "0002", [], [block("page_number", text="25")])
         make_page(book, "0003", [line("ocr", "本文", [0, 0, 2, 2])], mode="fallback")
         summary, first = collect(book, "--pages", "3,1")
         assert first["pages_checked"] == ["0001L", "0001R", "0003"]
-        assert summary["review_pages"] == ["0001L", "0002", "0003"]
-        assert first["pages"][0]["reasons"] == {"stale": 1, "page_number_gap": 1}
-        assert first["pages"][0]["items"][1]["other_page"] == "0002"
+        assert summary["review_pages"] == ["0001L", "0001R", "0002", "0003"]
+        assert first["pages"][0]["reasons"] == {"stale": 1}
+        assert first["pages"][1]["reasons"] == {"page_number_gap": 1}
+        assert first["pages"][1]["items"][0]["other_page"] == "0002"
         assert first["pages"][-1]["reasons"] == {"fallback": 1, "low_confidence": 1}
 
         make_page(book, "0001L", [], [block("page_number", text="23")])
@@ -577,6 +671,10 @@ if __name__ == "__main__":
     test_ocr_lines_belong_to_their_first_block()
     test_invalid_block_box()
     test_partial_number_gaps()
+    test_partial_number_findings_and_legacy_gap()
+    test_skipped_pages_do_not_require_review()
+    test_review_follows_book_order()
+    test_ledger_failure_keeps_review_available()
     test_removed_page()
     test_partial_update_and_recovery()
     test_error_exit()
