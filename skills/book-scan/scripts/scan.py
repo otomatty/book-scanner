@@ -85,8 +85,10 @@ class PendingVisit:
     latest: str | None
 
 
+@dataclass
 class ClearVisit:
     """保存キューで栞を最新の撮影に戻す。"""
+    shot: str | None = None
 
 
 class Scanner:
@@ -368,7 +370,7 @@ class Scanner:
             self.save_queue.extend(remaining)
             if (self.pagenum_worker is None and self.ledger is not None
                     and self.ledger.get("visit", {}).get("shot") == name):
-                self.save_queue.append(ClearVisit())
+                self.save_queue.append(ClearVisit(name))
                 self.changed.notify_all()
             if self.last_visit is not None and self.last_visit.name == name:
                 self.last_visit = None
@@ -572,7 +574,7 @@ class Scanner:
                 self._save_visit(shot)
                 continue
             if isinstance(shot, ClearVisit):
-                self._clear_visit()
+                self._clear_visit(shot)
                 continue
             if shot.replace is not None:
                 self._save_candidate(shot, config)
@@ -627,7 +629,7 @@ class Scanner:
                             self.last_clear_request = self._elapsed()
                         self.changed.notify_all()
                     if clear_visit:
-                        self._clear_visit()
+                        self._clear_visit(ClearVisit())
                     if self.pagenum_worker is not None:
                         self.pagenum_worker.submit(Path(filename).stem)
                 if self.mode == "batch" and self.sound and winsound is not None:
@@ -690,9 +692,9 @@ class Scanner:
                     self.visits.append(visit.name)
                 self.changed.notify_all()
 
-    def _clear_visit(self) -> None:
+    def _clear_visit(self, item: ClearVisit) -> None:
         try:
-            data = page_ledger.clear_visit(self.book_dir)
+            data = page_ledger.clear_visit(self.book_dir, shot=item.shot)
         except OSError:
             with self.changed:
                 self.clear_pending = True

@@ -456,6 +456,23 @@ def test_clear_visit() -> None:
         write.assert_not_called()
 
 
+def test_clear_visit_for_shot() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        for shot in ("0001", "0002"):
+            ledger.ensure_shot(book, shot, [""])
+        visited = ledger.record_visit(book, "0001")
+
+        with patch.object(ledger, "_write", wraps=ledger._write) as write:
+            assert ledger.clear_visit(book, shot="0002") == visited
+        write.assert_not_called()
+        assert ledger.load(book)["visit"]["shot"] == "0001"
+
+        ledger.clear_visit(book, shot="0001")
+        assert "visit" not in ledger.load(book)
+        assert ledger.bookmark(book)["visited"] is False
+
+
 def test_match_candidates() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory)
@@ -796,6 +813,7 @@ if __name__ == "__main__":
     test_invalid_visit()
     test_visit_latest_can_precede_ledger_registration()
     test_clear_visit()
+    test_clear_visit_for_shot()
     test_match_candidates()
     test_match_candidates_uses_numbered_sides_of_bookmark()
     test_find_page()

@@ -845,9 +845,11 @@ def record_visit(book_dir: Path, shot: str, *, session: str | None = None, lates
     return _change(book_dir, change)
 
 
-def clear_visit(book_dir: Path) -> dict:
-    """訪問を消して栞を最新の撮影に戻す。"""
+def clear_visit(book_dir: Path, shot: str | None = None) -> dict:
+    """訪問を消す。撮影を指定した場合は、その撮影への訪問だけを消す。"""
     def change(ledger: dict, _now: str) -> bool:
+        if shot is not None and ledger.get("visit", {}).get("shot") != shot:
+            return False
         return ledger.pop("visit", None) is not None
 
     return _change(book_dir, change)

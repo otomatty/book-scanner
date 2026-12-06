@@ -794,10 +794,11 @@ def test_return_to_last_shot_retries_failed_clear_after_five_seconds():
         scanner.detector = FakeDetector([FakeDecision("same_page", match="0001"), *([same_page] * 4)])
         clear_visit = ledger.clear_visit
 
-        def fail_once(book_dir):
+        def fail_once(book_dir, *, shot=None):
+            assert shot is None
             if clear.call_count == 1:
                 raise OSError("一時的に台帳を書けない")
-            return clear_visit(book_dir)
+            return clear_visit(book_dir, shot=shot)
 
         with (
             patch.object(scanner, "_elapsed", side_effect=[0.0, 1.0, 3.0, 5.99, 6.0]),
@@ -1069,6 +1070,39 @@ def test_retake_clears_saved_visit():
             bookmark = ledger.bookmark(book)
             assert bookmark["visited"] is False
             assert scanner.status()["ledger"]["bookmark"] == bookmark
+
+
+def test_retake_does_not_clear_a_newer_visit_to_another_shot():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.phase = "running"
+        scanner.config = FakeConfig()
+        scanner.detector = FakeDetector([
+            *([FakeDecision("captured", True)] * 3), FakeDecision("same_page", match="0001"),
+        ])
+        image = frame(80)
+        small = downscale(image)
+        for _ in range(3):
+            scanner._process(image, small)
+            scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+        for shot in ("0001", "0002", "0003"):
+            ledger.ensure_shot(book, shot, ["L"])
+        scanner._update_ledger(ledger.record_visit(book, "0002"))
+
+        scanner._process(image, small)
+        assert ledger.load(book)["visit"]["shot"] == "0002"
+        assert scanner.retake() == {"retaken": True, "count": 2}
+        assert scanner.retake() == {"retaken": True, "count": 1}
+        assert scanner.retaken == ["0003.jpg", "0002.jpg"]
+        assert list(scanner.save_queue) == [scan.PendingVisit("0001", "0003"), scan.ClearVisit("0002")]
+
+        scanner.input_done = True
+        scanner._write(scanner.save_queue, lambda items: scanner._save_shots(items, scanner.config))
+        assert scanner.error is None, scanner.error
+        assert ledger.load(book)["visit"]["shot"] == "0001"
+        bookmark = scanner.ledger_view["bookmark"]
+        assert bookmark["shot"] == "0001" and bookmark["visited"] is True
 
 
 def test_retake_during_save():
@@ -1458,6 +1492,7 @@ if __name__ == "__main__":
     test_retake_saved()
     test_retake_discards_visits_to_removed_shot()
     test_retake_clears_saved_visit()
+    test_retake_does_not_clear_a_newer_visit_to_another_shot()
     test_retake_during_save()
     test_recording_retake()
     test_recording_overflow()
