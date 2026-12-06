@@ -1033,6 +1033,54 @@ def test_small_cache_is_bounded_and_skipped_in_batch():
     assert not batch.smalls
 
 
+def test_batch_same_page_never_queues_clear_but_new_shot_clears():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False, mode="batch")
+        scanner.phase = "running"
+        scanner.config = FakeConfig()
+        for shot in ("0001", "0002"):
+            ledger.ensure_shot(book, shot, ["L"])
+        scanner._update_ledger(ledger.record_visit(book, "0001"))
+        scanner.last_shot_name = "0002"
+        scanner.previous_latest = "0002"
+        scanner.detector = FakeDetector([
+            FakeDecision("same_page", match="0002"), FakeDecision("same_page", match="0001"),
+            FakeDecision("captured", True),
+        ])
+        image = frame(80)
+        for _ in range(2):
+            scanner._process(image, downscale(image))
+            assert not scanner.save_queue and scanner.last_visit is None
+        assert ledger.load(book)["visit"]["shot"] == "0001"
+        scanner._process(image, downscale(image))
+        scanner._save_shots([scanner.save_queue.popleft()], scanner.config)
+        assert "visit" not in ledger.load(book)
+
+
+def test_visit_waiting_for_registration_is_reported_in_the_summary():
+    class FakeWorker:
+        def close(self, timeout):
+            return 0
+
+        def status(self):
+            return {"pending": 0, "unavailable": None}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        scanner.pagenum_worker = FakeWorker()
+        visit = scan.PendingVisit("0001", "0002")
+        scanner.last_visit = scanner.visit_pending = visit
+        scanner._close_pagenum()
+        warning = "撮影を止めたあとに戻ったページを栞に残せませんでした（0001）"
+        assert scanner.visit_pending is None and scanner.summary()["warnings"].count(warning) == 1
+        # 要約のあとに撮影が登録されても、警告は重複せず、訪問も保存先のないキューに積まない。
+        scanner._update_ledger(ledger.ensure_shot(book, "0001", ["L"]))
+        assert not scanner.save_queue and scanner.summary()["warnings"].count(warning) == 1
+
+
 def test_visit_registered_after_final_drain_is_reported():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
@@ -2042,6 +2090,8 @@ if __name__ == "__main__":
     test_batch_never_creates_visits()
     test_resume_does_not_visit_newest_saved_shot()
     test_small_cache_is_bounded_and_skipped_in_batch()
+    test_batch_same_page_never_queues_clear_but_new_shot_clears()
+    test_visit_waiting_for_registration_is_reported_in_the_summary()
     test_visit_registered_after_final_drain_is_reported()
     test_stop_retries_pending_clears_once()
     test_batch_does_not_wait_for_features()

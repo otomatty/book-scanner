@@ -353,8 +353,20 @@ class Scanner:
             self.save_queue.clear()
             # ここから先に戻ったページは保存できないので、_retry_visit は未保存として数える。
             self.saves_closed = True
+            self._give_up_pending_visit()
         self._save_shots(visits, self.config)
+        with self.changed:
+            self._give_up_pending_visit()
         self._retry_clears_on_stop()
+
+    def _give_up_pending_visit(self) -> None:
+        """台帳への登録待ちのままの訪問は、このあとの要約に間に合わないので、いま未保存として数える。"""
+        pending = self.visit_pending
+        if pending is not None:
+            self.visit_pending = None
+            if pending.name not in self.unsaved_visits:
+                self.unsaved_visits.append(pending.name)
+            self.changed.notify_all()
 
     def _retry_clears_on_stop(self) -> None:
         """終了時に、解除できていない栞を一度だけ戻し直す。それでも失敗したら注意を残す。"""
@@ -644,7 +656,8 @@ class Scanner:
                 self.has_captured = True
                 self.last_visit = None
                 self.visit_pending = None
-            if decision.state == "same_page" and decision.match is not None:
+            # 栞の記録と解除は reading だけで行う（batch は新規撮影の保存時の解除だけ）。
+            if decision.state == "same_page" and decision.match is not None and self.mode != "batch":
                 # 再開直後でこの回の撮影がまだないときは、保存済みの最新の撮影を最後の撮影とみなす。
                 latest = self.last_shot_name or self.previous_latest
                 if decision.match == latest:
@@ -658,7 +671,7 @@ class Scanner:
                         self.visit_pending = None
                         self.clear_pending = False
                         self.last_clear_request = t
-                elif self.mode != "batch" and (self.last_visit is None or self.last_visit.name != decision.match):
+                elif self.last_visit is None or self.last_visit.name != decision.match:
                     self.last_visit = PendingVisit(decision.match, self.last_shot_name)
                     self.visit_pending = None
                     self.save_queue.append(self.last_visit)
