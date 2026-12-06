@@ -100,8 +100,8 @@ def test_render_haiku() -> None:
     assert "l999" not in html
     assert any("未配置の OCR 行が 1 件" in note for note in notes)
     assert any("存在しない line_id が 1 件" in note for note in notes)
-    assert "katex@0.16.22/dist/katex.min.css" in html
-    assert "katex@0.16.22/dist/katex.min.js" in html
+    assert "../katex/katex.min.css" in html
+    assert "../katex/katex.min.js" in html
     assert "white-space: pre-wrap; overflow-wrap: anywhere;" in html
     assert "page.scrollHeight > page.clientHeight + 1" in html
     assert "page.scrollWidth > page.clientWidth + 1" in html
@@ -696,6 +696,62 @@ def _run(book: Path, *options: str, expected_status: int = 0) -> dict:
     summary = json.loads(out.getvalue())
     assert_summary(summary, "rebuild", book.name, status)
     return summary
+
+
+def test_rebuild_katex_is_only_loaded_for_math(tmp_path, monkeypatch) -> None:
+    book = _make_book(str(tmp_path))
+    for page_id in ("0001R", "0002L"):
+        for folder, extension in (("pages", "png"), ("layout", "json")):
+            (book / folder / f"{page_id}.{extension}").write_bytes(
+                (book / folder / f"0001L.{extension}").read_bytes(),
+            )
+
+    def request(_args, _jpeg, _prompt, _book, page_id):
+        latex = "x < y" if page_id != "0002L" else ""
+        data = {"blocks": [block("equation", "l0", latex=latex)]}
+        return llm.LlmResult(
+            data=data, backend="api", model="fake", usage={"input_tokens": 0, "output_tokens": 0},
+            cost_usd=0, stop_reason="end_turn", raw=json.dumps(data),
+        )
+
+    monkeypatch.setattr(rebuild, "request_haiku", request)
+    monkeypatch.setenv("BOOK_SCAN_CACHE", str(tmp_path / "cache"))
+    assets = rebuild.katex_assets
+    with patch.object(assets, "_download", side_effect=OSError(str(tmp_path))) as download:
+        assert _run(book, "--pages", "2")["rebuilt"] == ["0002L"]
+        download.assert_not_called()
+        summary = _run(book, "--force")
+    download.assert_called_once_with()
+    assert summary["rebuilt"] == ["0001L", "0001R", "0002L"]
+    assert sum("KaTeX を取得できなかったので数式を描いていません" in note for note in summary["warnings"]) == 1
+    html_dir = book / "html"
+    equation = (html_dir / "0001L.html").read_text(encoding="utf-8")
+    assert 'data-latex="x &lt; y">x &lt; y</div>' in equation
+    assert "../katex/" not in equation
+
+    cache = assets.cache_dir()
+    (cache / "fonts").mkdir(parents=True)
+    files = {
+        "katex.min.js": b"/* KaTeX */",
+        "katex.min.css": b"@font-face{src:url(fonts/KaTeX_Main-Regular.woff2)}",
+        "fonts/KaTeX_Main-Regular.woff2": b"font",
+        "LICENSE": b"MIT",
+    }
+    for name, data in files.items():
+        (cache / name).write_bytes(data)
+
+    with patch.object(assets, "_download", side_effect=AssertionError("unexpected download")):
+        summary = _run(book, "--force", "--reuse")
+    assert summary["reused"] == ["0001L", "0001R", "0002L"]
+    assert summary["warnings"] == []
+    for page_id in summary["rebuilt"]:
+        html = (html_dir / f"{page_id}.html").read_text(encoding="utf-8")
+        assert ("../katex/katex.min.js" in html) == (page_id != "0002L")
+        assert ("../katex/katex.min.css" in html) == (page_id != "0002L")
+        assert "cdn.jsdelivr.net" not in html
+        assert "document.body.dataset.fitScale" in html
+        assert "window.__pageReady = true;" in html
+    assert {name: (book / "katex" / name).read_bytes() for name in files} == files
 
 
 def test_haiku_response() -> None:

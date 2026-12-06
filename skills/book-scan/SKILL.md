@@ -23,6 +23,7 @@ description: iOCHOW S5 で紙の本を自動撮影し、補正、OCR、HTML の�
 2. **読みながら撮影する。** `app.py` は、最初の撮影が保存されると裏で `process.py --no-export`（補正、OCR、HTML の再現、確認の一覧）を始める。手順 3 を待たない。そのため、起動する前に次を利用者に説明し、了承を得る。
 
    - 初めて処理するときは、`process.py` が NDLOCR-Lite のモデル（約 157 MB）を自動で取得する。
+   - 数式を初めて描くときは、KaTeX（約 1.5 MB の tarball）を npm レジストリから 1 回取得し、キャッシュに保存する。
    - 図・数式・レイアウトの認識と見た目の補正には、ページ画像を Claude Haiku などに送る。使える経路は次の順で選ばれる。
      - `.env` に `ANTHROPIC_API_KEY` があれば API を使う。API では費用がかかる。
      - API を使えなければ Claude Code（`claude`）のサブスクリプションを使う。

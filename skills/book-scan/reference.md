@@ -123,6 +123,7 @@
 | `pages/0001L.png` | 補正・分割後のページ画像。`L` は左、`R` は右 |
 | `layout/0001L.json` | OCR の行、文字、座標、信頼度など |
 | `figures/` | 再現 HTML に使う切り出し画像 |
+| `katex/` | 数式のある再現 HTML と PDF の書き出しに使う KaTeX のファイル |
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
 | `pdf/book.pdf` | 全ページをまとめた PDF。`pdf/book.pages.json` にページごとの印刷方式を記録する |
 | `review/issues.json` | 要確認の理由と箇所 |
@@ -132,6 +133,10 @@
 | `md/book.md` | 全ページをまとめた Markdown。図は `md/figures/` の画像を `![](figures/...)` の形で参照する |
 | `logs/process.jsonl` | `process.py` 1 回につき 1 行。全体の要約と各工程の要約を記録する |
 | `scan_log.jsonl` | 撮影の要約。撮影画像ごとのぶれの記録を含む |
+
+KaTeX 0.16.22 は数式のあるページを初めて再現するときに取得し、キャッシュの `katex/0.16.22/` に保存する。キャッシュの起点は `BOOK_SCAN_CACHE` で指定できる。既定は Windows では `%LOCALAPPDATA%\book-scan`、それ以外では `$XDG_CACHE_HOME/book-scan`（`XDG_CACHE_HOME` が未設定なら `~/.cache/book-scan`）。以後はキャッシュから本のフォルダにコピーするので、確認画面と PDF の書き出しで数式をオフラインで描ける。
+
+以前の HTML や取得に失敗したときの HTML は、`rebuild.py --force --reuse` で作り直せる。
 
 ## Markdown の形
 

@@ -29,6 +29,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import katex_assets  # noqa: E402
 import llm  # noqa: E402
 import page_input  # noqa: E402
 
@@ -125,14 +126,37 @@ Promise.all([document.fonts.ready, ...Array.from(document.images, img => img.dec
 </script>
 """
 
-KATEX_SCRIPT = f"""\
+KATEX_RENDER = """\
+Promise.resolve().then(async () => {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = "../katex/katex.min.css";
+    const script = document.createElement("script");
+    script.src = "../katex/katex.min.js";
+    function load(asset) {
+      return new Promise((resolve, reject) => {
+        asset.onload = resolve;
+        asset.onerror = reject;
+        document.head.append(asset);
+      });
+    }
+    await Promise.all([load(style), load(script)]);
+    if (window.__pageReady) return;
+    for (const el of document.querySelectorAll(".math")) {
+      const rendered = document.createElement("div");
+      window.katex.render(el.dataset.latex, rendered, {displayMode: true, throwOnError: false});
+      if (!rendered.querySelector(".katex-error")) {
+        el.replaceChildren(...rendered.childNodes);
+      }
+    }
+  })"""
+
+
+def _haiku_script(load_katex: bool) -> str:
+    render = KATEX_RENDER if load_katex else "Promise.resolve()"
+    return f"""\
 <script>
 (() => {{
-  const style = document.createElement("link");
-  style.rel = "stylesheet";
-  style.href = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css";
-  const script = document.createElement("script");
-  script.src = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js";
   const timeout = setTimeout(ready, 10000);
   function ready() {{
     if (window.__pageReady) return;
@@ -157,23 +181,7 @@ KATEX_SCRIPT = f"""\
     fitOcrText();
     window.__pageReady = true;
   }}
-  function load(asset) {{
-    return new Promise((resolve, reject) => {{
-      asset.onload = resolve;
-      asset.onerror = reject;
-      document.head.append(asset);
-    }});
-  }}
-  Promise.all([load(style), load(script)]).then(() => {{
-    if (window.__pageReady) return;
-    for (const el of document.querySelectorAll(".math")) {{
-      const rendered = document.createElement("div");
-      window.katex.render(el.dataset.latex, rendered, {{displayMode: true, throwOnError: false}});
-      if (!rendered.querySelector(".katex-error")) {{
-        el.replaceChildren(...rendered.childNodes);
-      }}
-    }}
-  }}).catch(() => {{}}).then(() => {{
+  {render}.catch(() => {{}}).then(() => {{
     // 画像とフォントの寸法が決まってから、はみ出しを測る。
     const images = Array.from(document.images, img => img.decode().catch(() => {{}}));
     return Promise.all([document.fonts.ready, ...images]);
@@ -376,7 +384,13 @@ def _join_lines(texts: list[str]) -> str:
     return "".join(parts)
 
 
-def _block_html(block: dict, texts: list[str], styles: list[str], attributes: str) -> str:
+def _has_math(block: dict) -> bool:
+    return block["kind"] == "equation" and bool(block["latex"].strip())
+
+
+def _block_html(
+    block: dict, texts: list[str], styles: list[str], attributes: str, *, katex_available: bool,
+) -> str:
     kind = block["kind"]
     text = _join_lines(texts)
     if kind == "heading":
@@ -392,11 +406,12 @@ def _block_html(block: dict, texts: list[str], styles: list[str], attributes: st
         code = escape(transcription if transcription.strip() else "\n".join(texts))
         return f"<pre{attributes}><code>{code}</code></pre>"
     if kind == "equation":
-        if not block["latex"].strip():
+        if not _has_math(block):
             equation_text = "<br>".join(escape(text) for text in texts)
             return f"<p{attributes}>{equation_text}</p>"
         latex = escape(block["latex"])
-        return f'<div class="math"{attributes} data-latex="{latex}"><span class="ocr">{joined}</span></div>'
+        fallback = f'<span class="ocr">{joined}</span>' if katex_available else latex
+        return f'<div class="math"{attributes} data-latex="{latex}">{fallback}</div>'
     if kind == "table":
         if not any(cell.strip() for row in block["table_rows"] for cell in row):
             table_text = "<br>".join(escape(text) for text in texts)
@@ -469,10 +484,10 @@ def _figure_html(
 
 def _document(
     width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
-    *, rebuild_input: str | None = None, extra_meta: tuple[tuple[str, str], ...] = (),
+    *, rebuild_input: str | None = None, extra_meta: tuple[tuple[str, str], ...] = (), load_katex: bool = False,
 ) -> str:
     w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
-    script = KATEX_SCRIPT if mode == "haiku" else FALLBACK_SCRIPT
+    script = _haiku_script(load_katex) if mode == "haiku" else FALLBACK_SCRIPT
     body = "\n".join(content)
     input_meta = "" if rebuild_input is None else (
         f'<meta name="rebuild-input" content="{escape(rebuild_input)}">\n'
@@ -624,7 +639,7 @@ def _running_rows(indices: list[int], blocks: list[dict], bounds: list[tuple[int
 def render_haiku(
     page_id: str, layout: dict, data: dict, width: int, height: int,
     figures: dict[int, tuple[str, float]], notes: list[str], *, scale: float = 1.0,
-    rebuild_input: str | None = None, response_sha256: str | None = None,
+    rebuild_input: str | None = None, response_sha256: str | None = None, katex_available: bool = True,
 ) -> str:
     lines = {line["id"]: line for line in layout["lines"]}
     placed = set()
@@ -740,7 +755,10 @@ def render_haiku(
         if index in figures:
             assert crop is not None
             return _figure_html(figures[index], block_lines, crop, styles, attributes)
-        return _block_html(blocks[index], [line["text"] for line in block_lines], styles, attributes)
+        return _block_html(
+            blocks[index], [line["text"] for line in block_lines], styles, attributes,
+            katex_available=katex_available,
+        )
 
     page_right = width - padding[1]
     row_height_em = DEFAULT_LINE_HEIGHT * SMALL_TEXT_SCALE
@@ -809,6 +827,7 @@ def render_haiku(
     extra_meta = (("haiku-response", response_sha256),) if response_sha256 is not None else ()
     return _document(
         width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input, extra_meta=extra_meta,
+        load_katex=katex_available and any(_has_math(block) for block in blocks),
     )
 
 
@@ -1075,6 +1094,7 @@ def run(args: argparse.Namespace) -> int:
         html_dir.mkdir(parents=True, exist_ok=True)
     rebuilt, reused, fallback, failed = [], [], [], []
     review = []
+    katex_available = None
     figures, input_tokens, output_tokens = 0, 0, 0
     for page_id in pages:
         html_path = html_dir / f"{page_id}.html"
@@ -1156,12 +1176,17 @@ def run(args: argparse.Namespace) -> int:
                 _write_fallback(html_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
                 fallback_path.unlink(missing_ok=True)
             else:
+                if katex_available is None and any(_has_math(block) for block in data["blocks"]):
+                    error = katex_assets.install_for_book(book)
+                    katex_available = error is None
+                    if error is not None:
+                        notes.append(f"KaTeX を取得できなかったので数式を描いていません（{error}）")
                 crops, created_figures = save_figures(
                     page_id, data["blocks"], image, scale, book / "figures", notes,
                 )
                 html = render_haiku(
                     page_id, layout, data, width, height, crops, notes, scale=scale, rebuild_input=rebuild_input,
-                    response_sha256=response_sha256,
+                    response_sha256=response_sha256, katex_available=katex_available is not False,
                 )
                 _write_fallback(fallback_path, jpg_path, page_id, layout, image, page_sha256, rebuild_input)
                 _write_text(html_path, html)
