@@ -444,8 +444,47 @@ def test_shutdown_bounds_save_and_continues(tmp_path):
     library.stop = stop
     library.quit("interrupt")
     library.shutdown()
-    assert seen == {"reason": "interrupt", "allow_idle": True, "timeout": 30}
+    assert seen == {"reason": "interrupt", "allow_idle": True, "timeout": app.SHUTDOWN_STOP_TIMEOUT}
     assert library.camera.closing
+
+
+def test_shutdown_returns_while_unbounded_stop_holds_lock(tmp_path, monkeypatch):
+    camera = FakeCamera()
+    library = app.App(tmp_path, book="one", camera_factory=lambda: camera)
+    path = tmp_path / "one"
+    reading, done = _hanging_reading(library, path)
+    monkeypatch.setattr(app, "SHUTDOWN_STOP_TIMEOUT", 0.2)
+    first = threading.Thread(target=lambda: library.stop(), daemon=True)
+    first.start()
+    try:
+        deadline = time.monotonic() + 2
+        while not library.stopping and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert library.stopping and first.is_alive()
+        started = time.monotonic()
+        library.quit("interrupt")
+        library.shutdown()
+        assert time.monotonic() - started < 3
+        assert library.camera.closing
+        assert library.warnings == [app._SAVE_UNFINISHED]
+    finally:
+        done.set()
+        first.join(timeout=5)
+        _release_hanging(library, path, reading, done)
+
+
+def test_stop_with_timeout_fails_when_lock_is_held(tmp_path):
+    library = app.App(tmp_path, book="one")
+    library.mutations.acquire()
+    try:
+        started = time.monotonic()
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="撮影の保存が終わらないまま終了しました"):
+                library.stop(timeout=0.1)
+        assert time.monotonic() - started < 3
+        assert library.warnings == [app._SAVE_UNFINISHED]
+    finally:
+        library.mutations.release()
 
 
 def test_camera_error_releases_lock(tmp_path):
