@@ -56,7 +56,7 @@
 | キー | 意味 |
 | --- | --- |
 | `sessions` | 画面で読書を止めた回ごとの配列（止めた順）。撮り直しと撮り足しも 1 回に数える。各項目は `book`、`session`（読書の回の ID）、`shots`（その回に保存した撮影の枚数）、`pages`（その回で読んだページ数）、`first_label`・`last_label`（読んだ範囲の先頭・末尾のページ番号。なければ `null`）、`missing`（止めた時点で本に残っている抜けのラベルの配列）、`skipped`（未読のラベルの配列）、`closed`（本を閉じたか）、`processing_left`（HTML がまだない、または古いページ数） |
-| `processing` | 裏の処理の状態。キーは本の ID。各項目は `running`、`step`、`batch`、`queued`、`done_batches`、`failed_batches`、`last_error`。`last_error` が `null` でなければ裏の処理が止まっている |
+| `processing` | 裏の処理の状態。キーは本の ID。各項目は `running`、`step`、`batch`、`queued`、`done_batches`、`failed_batches`、`last_error`、`finalize_pending`（PDF と Markdown の仕上げが残っているか）。`last_error` が `null` でなければ裏の処理が止まっている。`--no-process` のときは空 |
 | `stopped_by` | 終わったきっかけ（`button`、`interrupt`、`timeout`、`error`） |
 | `warnings` | 撮影中のぶれ、裏の処理の失敗、撮り直しの反映の失敗などの文。工程名が付くことがある |
 
@@ -73,6 +73,7 @@
 | `--config` | めくり検知の設定ファイル |
 | `--no-record` | 縮小映像と判定を録画しない |
 | `--max-seconds` | 起動から指定した秒数で終える |
+| `--no-process` | 裏の処理（補正・OCR・図や数式の認識・仕上げ）をしない。処理の担当を作らず、本を閉じても仕上げを頼まない。本棚の「処理の残り」は今までと同じ数え方で出る。処理は撮影のあとに `process.py` で行う |
 
 ### 読書の使い方とまとめて撮る使い方
 

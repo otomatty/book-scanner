@@ -60,7 +60,12 @@ let capture = null;
 let captureIntent = false;
 let returnTimer;
 
-class RequestError extends Error {}
+class RequestError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function request(path, body) {
   let response;
@@ -78,7 +83,7 @@ async function request(path, body) {
   }
   connection.hidden = true;
   const result = await response.json();
-  if (!response.ok) throw new RequestError(result.error);
+  if (!response.ok) throw new RequestError(result.error, response.status);
   return result;
 }
 
@@ -367,6 +372,7 @@ function reviewView() {
   if (!queue.length || review.finished) return reviewSummary();
   const page = queue[index];
   const size = review.sizes[page.page];
+  const locked = page.can_decide === false ? "disabled" : "";
   const list = page.items.map((item, number) => `<li><button type="button" data-action="issue" data-index="${number}"
     aria-pressed="${review.active === number}"><b>${circled(number + 1)}</b>
     <span class="issue-kind">${escape(reasonNames[item.kind] ?? item.kind)}</span>
@@ -381,11 +387,11 @@ function reviewView() {
     <div class="review-actions">
       <button type="button" data-action="review-prev" aria-label="前のページ" ${index === 0 ? "disabled" : ""}>← 前</button>
       <div class="actions">
-        <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK">OK <kbd>Enter</kbd></button>
-        <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す">撮り直す <kbd>R</kbd></button>
-        <button type="button" data-action="decide" data-decision="later" aria-label="あとで">あとで <kbd>S</kbd></button>
+        <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK" ${locked}>OK <kbd>Enter</kbd></button>
+        <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す" ${locked}>撮り直す <kbd>R</kbd></button>
+        <button type="button" data-action="decide" data-decision="later" aria-label="あとで" ${locked}>あとで <kbd>S</kbd></button>
       </div>
-      <span class="review-note" role="status">${escape(review.note)}</span>
+      <span class="review-note" role="status">${escape(page.can_decide === false ? "撮り直した画像を処理しています。終わると判定できます" : review.note)}</span>
       <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
     </div>
     <dialog id="retake-confirm" aria-labelledby="retake-title"><h2 id="retake-title">撮り直し</h2>
@@ -518,7 +524,7 @@ function reviewGoRetake() {
   document.querySelector("#retake-confirm")?.close();
   if (!page) return;
   action(async () => {
-    await request("/api/review/decide", { book: data.book, page: page.page, decision: "retake" });
+    await decideRequest(page, "retake");
     page.decision = "retake";
     review.outcomes[page.page] = "retake";
     captureIntent = true;
@@ -529,14 +535,15 @@ function reviewGoRetake() {
 
 function reviewDecide(decision) {
   if (!review || review.finished || !DECISIONS.includes(decision)) return;
+  if (review.queue[review.index]?.can_decide === false) return;
   if (decision === "retake") {
     reviewRetake();
     return;
   }
   const page = review.queue[review.index];
-  if (!page) return;
+  if (!page || page.can_decide === false) return;
   action(async () => {
-    await request("/api/review/decide", { book: data.book, page: page.page, decision });
+    await decideRequest(page, decision);
     page.decision = decision;
     review.outcomes[page.page] = decision;
     review.note = "";
@@ -545,6 +552,28 @@ function reviewDecide(decision) {
     review.active = 0;
     renderReview();
   });
+}
+
+// 見ている確認の内容（items_sig）を付けて判定を送る。内容が変わっていた（409）ら、保存されていないので、
+// 一覧を取り直して表示し直す。
+async function decideRequest(page, decision) {
+  try {
+    await request("/api/review/decide", { book: data.book, page: page.page, decision, items_sig: page.items_sig });
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 409) {
+      try {
+        const fresh = await request(`/api/review?${query({ book: data.book })}`);
+        updateReview(fresh);
+      } catch {
+        // 取り直せなくても、次の更新で最新になる。
+      }
+      if (review) {
+        review.note = error.message;
+        renderReview();
+      }
+    }
+    throw error;
+  }
 }
 
 function readingView(info, opening = false) {
@@ -859,17 +888,30 @@ function mountCapture(next, begin) {
   });
 }
 
+// 撮影を止める。止められなかった（保存が終わらないなど）ときは、サーバーの状態を見て、
+// 撮影が終わっていれば抜けてよい。まだ続いていればエラーを投げ、撮影の場面に残す。
+async function stopCapture() {
+  try {
+    await request("/api/capture/stop", {});
+  } catch (error) {
+    if (!(error instanceof RequestError)) throw error;
+    let info;
+    try {
+      info = await request("/api/reading");
+    } catch {
+      throw error;
+    }
+    if (info.phase === "reading" && (info.kind === "retake" || info.kind === "fill")) throw error;
+  }
+}
+
 function leaveCapture() {
   const c = capture;
   if (!c) return;
   clearTimeout(returnTimer);
   returnTimer = null;
   action(async () => {
-    try {
-      await request("/api/capture/stop", {});
-    } catch (error) {
-      if (!(error instanceof RequestError)) throw error;
-    }
+    await stopCapture();
     capture = null;
     goHash(c.ret);
   });
@@ -1001,9 +1043,12 @@ function syncHash() {
     }
     if (capture && next.name !== "capture") {
       try {
-        await request("/api/capture/stop", {});
+        await stopCapture();
       } catch (error) {
-        if (!(error instanceof RequestError)) throw error;
+        // 止められなかったら、撮影の場面に残す。
+        captureIntent = false;
+        history.replaceState(null, "", currentKey);
+        throw error;
       }
       capture = null;
     }
@@ -1206,7 +1251,11 @@ async function boot() {
     if (status.phase === "reading" && (status.kind === "retake" || status.kind === "fill")) {
       const here = locationScene();
       const target = status.target ?? {};
-      const next = here.name === "capture" && here.book === status.book ? here : {
+      // 種別・本に加えて、撮る対象も一致するときだけ URL の情報を使う。合わなければサーバーの状態で復元する。
+      const same = here.name === "capture" && here.book === status.book && here.extra?.kind === status.kind
+        && (status.kind === "retake" ? here.extra.shot === target.shot
+          : here.extra.after === target.after_shot && (here.extra.before ?? null) === (target.before_shot ?? null));
+      const next = same ? here : {
         name: "capture", book: status.book,
         extra: status.kind === "retake" ? { kind: "retake", shot: target.shot, return: "#scene=shelf" }
           : { kind: "fill", after: target.after_shot, ...(target.before_shot ? { before: target.before_shot } : {}),

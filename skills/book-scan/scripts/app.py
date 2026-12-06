@@ -385,6 +385,29 @@ def read_pending(book_dir):
     return {"finalize": data.get("finalize") is True, "shots": shots}
 
 
+class NullProcessor:
+    """--no-process のとき、裏の処理の代わりに置く何もしない窓口（Processor は作らない）。"""
+
+    def enqueue(self, shots):
+        pass
+
+    def discard(self, shots):
+        pass
+
+    def finalize(self):
+        pass
+
+    def update_pending(self, add=(), remove=(), finalize=None):
+        return True
+
+    def in_flight(self):
+        return set()
+
+
+class Conflict(ValueError):
+    """画面が見ている状態と今の状態が食い違った（HTTP 409）。"""
+
+
 class Processor:
     """撮れた見開きを、撮影を待たせずに別のプロセスで処理する（1 冊につき 1 つ）。"""
 
@@ -458,7 +481,9 @@ class Processor:
         return self.books_dir / self.book / "logs" / PENDING_FILE
 
     def update_pending(self, add=(), remove=(), finalize=None):
-        """app_pending.json を更新する。add は raw/<番号>.jpg があるものだけ入れる。空になれば消す。"""
+        """app_pending.json を更新する。add は raw/<番号>.jpg があるものだけ入れる。空になれば消す。
+
+        書けたら True、書けなかったら（警告を出して）False を返す。"""
         book_dir = self.books_dir / self.book
         try:
             # 仕上げの要求・完了と同じ 1 つのロック（changed）で順序を保つ。
@@ -471,11 +496,13 @@ class Processor:
                 path = self.pending_path()
                 if not shots and not unfinished:
                     path.unlink(missing_ok=True)
-                    return
+                    return True
                 path.parent.mkdir(exist_ok=True)
                 write_json(path, {"finalize": unfinished, "shots": sorted(shots), "at": timestamp()})
+                return True
         except OSError as exc:
             self.warn(f"{PENDING_FILE} に書けませんでした（{cli.safe_message(exc)}）")
+            return False
 
     def finalize(self):
         with self.changed:
@@ -822,6 +849,7 @@ class Book:
             reasons = row.get("reasons")
             pages.append({
                 "page": page, "label": labels.get(page), "shot": page[:4], "items": row["items"],
+                "items_sig": items_signature(row["items"]),
                 "spread": (label_range(spreads[page[:4]][0], spreads[page[:4]][-1])
                            if spreads.get(page[:4]) else None),
                 "reasons": reasons if isinstance(reasons, dict) else {},
@@ -965,6 +993,8 @@ class Reading:
     detector: object = None
     finishing: bool = False
     held: str | None = None
+    hold_failure: str | None = None
+    final: dict | None = None
     unplaced: list = field(default_factory=list)
 
     def __post_init__(self):
@@ -985,9 +1015,11 @@ class Reading:
 
 class App:
     def __init__(self, books_dir: Path, *, book=None, config=None, record=True, camera_factory=None,
-                 process_command=None):
+                 process_command=None, no_process=False):
         self.root = books_dir.resolve()
         self.process_command = process_command
+        self.no_process = no_process
+        self.null_processor = NullProcessor()
         self.processors = {}
         self.processors_lock = threading.Lock()
         self.preferred = book
@@ -1045,6 +1077,8 @@ class App:
         return Book(path, self.history(path))
 
     def processor(self, id):
+        if self.no_process:
+            return self.null_processor
         with self.processors_lock:
             if id not in self.processors:
                 self.processors[id] = Processor(id, self.root, command=self.process_command,
@@ -1137,12 +1171,8 @@ class App:
             shot = Path(name).stem
             with reading.result_lock:
                 previous = result["shots"][-1] if result["shots"] else reading.target["after_shot"]
-            try:
-                ledger.ensure_shot(scanner.book_dir, shot, [], session=scanner.session)
-            except Exception as exc:
-                self.warnings.append(f"撮り足した {shot} を台帳に置けませんでした（{cli.safe_message(exc)}）")
-            else:
-                self._place_after(reading, shot, previous)
+            # 登録と置き場所の両方が済むまで、止めるときの再試行の対象に残す。
+            self._register_and_place(reading, shot, previous, last=True)
             with reading.result_lock:
                 result["shots"].append(shot)
             self.processor(reading.id).enqueue([shot])
@@ -1151,23 +1181,64 @@ class App:
         if again:
             self.processor(reading.id).enqueue([Path(name).stem for name in again])
 
-    def _place_after(self, reading, shot, previous):
-        """撮り足した撮影の置き場所を台帳に書く。失敗したら、止めるときにもう一度試す。"""
+    def _register_and_place(self, reading, shot, previous, *, last):
+        """撮り足した撮影を台帳に登録し、置き場所を書く。どちらかが失敗したら、止めるときにもう一度試す。"""
         try:
-            ledger.set_after(reading.scanner.book_dir, shot, previous)
+            ledger.ensure_shot(reading.scanner.book_dir, shot, [], session=reading.scanner.session)
+        except Exception as exc:
+            reading.unplaced.append((shot, previous))
+            self.warnings.append(f"撮り足した {shot} を台帳に置けませんでした（{cli.safe_message(exc)}）")
+            return False
+        return self._place_after(reading, shot, previous, last=last)
+
+    def _place_after(self, reading, shot, previous, *, last=True):
+        """撮り足した撮影の置き場所を台帳に書く。失敗したら、止めるときにもう一度試す。
+
+        次の見開き（before_shot）が同じ前の撮影か撮り足しの列の後ろに付いているときは、最後に撮り足した
+        撮影の後ろへ付け替える（台帳は同じ after を持つ撮影を番号順に並べるので、そのままだと後から撮った
+        撮影が次の見開きの後ろに並ぶ）。付け替えに失敗したら、置き場所も元に戻す。"""
+        book_dir = reading.scanner.book_dir
+        try:
+            ledger.set_after(book_dir, shot, previous)
         except Exception as exc:
             reading.unplaced.append((shot, previous))
             self.warnings.append(f"撮り足した {shot} の置き場所を台帳に書けませんでした（{cli.safe_message(exc)}）")
             return False
+        try:
+            if last:
+                self._anchor_before(reading, shot)
+        except Exception as exc:
+            try:
+                ledger.set_after(book_dir, shot, None)
+            except Exception:
+                self.warnings.append(f"撮り足した {shot} の置き場所を元に戻せませんでした（台帳を確かめてください）")
+            reading.unplaced.append((shot, previous))
+            self.warnings.append(f"撮り足した {shot} の次の見開きの置き場所を台帳に書けませんでした（{cli.safe_message(exc)}）")
+            return False
         return True
+
+    def _anchor_before(self, reading, shot):
+        before = (reading.target or {}).get("before_shot")
+        if not before:
+            return
+        entry = ledger.load(reading.scanner.book_dir)["shots"].get(before)
+        if entry is None:
+            return
+        with reading.result_lock:
+            chain = {reading.target["after_shot"], *reading.result.get("shots", ())}
+        if entry.get("after") in chain and entry.get("after") != shot:
+            ledger.set_after(reading.scanner.book_dir, before, shot)
 
     def _retry_unplaced(self, reading):
         left, reading.unplaced = reading.unplaced, []
+        with reading.result_lock:
+            newest = reading.result["shots"][-1] if reading.result.get("shots") else None
         for shot, previous in left:
-            if not self._place_after(reading, shot, previous):
+            if not self._register_and_place(reading, shot, previous, last=shot == newest):
                 # 2 回目も失敗したら、これ以上は試さず、本の順に並ばないことを知らせる。
                 reading.unplaced = []
                 self.warnings.append(f"撮り足した {shot} は本の順に並んでいない可能性があります（台帳を確かめてください）")
+        reading.unplaced = []
 
     def _retake_ready(self, reading):
         scanner = reading.scanner
@@ -1207,12 +1278,18 @@ class App:
         new = shots[0]
         if reading.held == new:
             return new
+        reading.hold_failure = None
         try:
             ledger.ensure_shot(scanner.book_dir, new, [], session=scanner.session)
         except Exception as exc:
+            reading.hold_failure = "新しい画像を台帳に載せられませんでした"
             self.warnings.append(f"撮り直しの新しい画像 {new} を台帳に載せられませんでした（{cli.safe_message(exc)}）")
             return None
-        self.processor(reading.id).update_pending(add=[new])
+        if not self.processor(reading.id).update_pending(add=[new]):
+            reading.hold_failure = "新しい画像を保留の記録に載せられませんでした"
+            self.warnings.append(f"撮り直しの新しい画像 {new} を保留の記録に載せられませんでした。"
+                                 f"新しい画像は raw/{new}.jpg にあり、元の撮影は動かしていません")
+            return None
         reading.held = new
         return new
 
@@ -1235,7 +1312,7 @@ class App:
         raw = path / "raw"
         processor = self.processor(reading.id)
         if self._hold_retake_shot(reading) is None:
-            reason = "新しい画像を台帳に載せられませんでした"
+            reason = reading.hold_failure or "新しい画像を台帳に載せられませんでした"
             with reading.result_lock:
                 result.update(error=f"撮り直しを反映できませんでした（{reason}）。新しい画像は raw/{new}.jpg に残っています",
                               done=False)
@@ -1299,9 +1376,12 @@ class App:
         except OSError as exc:
             self.warnings.append(f"確認の判定を消せませんでした（{cli.safe_message(exc)}）")
         processor.enqueue([old])
-        thread = threading.Thread(target=self._read_page_numbers, args=(path, old, generation), daemon=True)
-        self.pagenum_threads.append(thread)
-        thread.start()
+        if self.no_process:
+            self.warnings.append("裏の処理をしない起動のため、撮り直した見開きのページ番号は読んでいません。処理のあとで確かめます")
+        else:
+            thread = threading.Thread(target=self._read_page_numbers, args=(path, old, generation), daemon=True)
+            self.pagenum_threads.append(thread)
+            thread.start()
         with reading.result_lock:
             result.update(pages=pages or [old], done=True)
         return {f"{new}.jpg": f"{old}.jpg"}
@@ -1334,15 +1414,20 @@ class App:
 
     def capture_stop(self):
         """撮り足しを終える（撮り直しの途中でやめる場合も）。結果を返す。"""
-        reading = self.active
+        return self._capture_stop(self.active)
+
+    def _capture_stop(self, reading):
         if reading is not None and reading.kind in CAPTURE_KINDS:
             try:
-                self.stop("button", timeout=60)
+                # 止めるのは、要求を受けたときの撮影だけ。待っている間に別の撮影が始まっていても止めない。
+                self.stop("button", timeout=60, expected=reading)
             except ValueError:
                 # 撮り直しが自動で止まったところだった。
                 pass
+            if reading.final is not None:
+                return reading.final
             last = self.last_capture
-            return last if last is not None else reading.snapshot()
+            return last if last is not None else {**reading.snapshot(), "book": reading.id}
         if self.last_capture is not None:
             return self.last_capture
         raise ValueError("撮り直し・撮り足しの最中ではありません")
@@ -1553,9 +1638,34 @@ class App:
         data = self.book(id).review_data()
         # 撮り直しなどで裏の処理に入っている見開きは、まだ処理中として見せる。
         waiting = self.in_flight(id)
+        retaken = self._retaken_at(self.root / id)
         for page in data["pages"]:
             page["processing"] = page["processing"] or page["shot"] in waiting
+            page["can_decide"] = self._decidable(self.root / id, page["page"], waiting, retaken)
         return data
+
+    @staticmethod
+    def _retaken_at(path):
+        """撮り直した撮影の、最後に撮り直した時刻（秒）。"""
+        found = {}
+        for shot, entry in ledger.load(path)["shots"].items():
+            retakes = entry.get("retakes")
+            at = session_time(retakes[-1].get("at")) if retakes and isinstance(retakes[-1], dict) else None
+            if at is not None:
+                found[shot] = at
+        return found
+
+    @staticmethod
+    def _decidable(path, page, waiting, retaken):
+        """撮り直したページは、新しい成果物（pages の画像と html が撮り直しより新しい）ができるまで判定できない。"""
+        shot = page[:4]
+        if shot in waiting:
+            return False
+        at = retaken.get(shot)
+        if at is None:
+            return True
+        times = [mtime(path / "pages" / f"{page}.png"), mtime(path / "html" / f"{page}.html")]
+        return None not in times and min(times) / 1e9 >= at
 
     def review_decide(self, data):
         page, decision = data.get("page"), data.get("decision")
@@ -1564,17 +1674,25 @@ class App:
         if decision not in DECISIONS:
             raise ValueError("判定は ok、later、retake のどれかにしてください")
         path = self.path(data.get("book"))
+        # 裏の処理の状態は、判定の鍵の外で読む（鍵の順序を増やさない）。
+        decidable = self._decidable(path, page, self.in_flight(path.name), self._retaken_at(path))
         # 読書の停止（mutations）を待たせないよう、判定は別の鍵で書く。
         with self.decisions_lock:
             row = Book(path, []).issue_pages.get(page)
             if row is None:
                 raise ValueError("そのページは確認の一覧にありません")
             items = row.get("items")
+            items = items if isinstance(items, list) else []
+            sig = data.get("items_sig")
+            if sig is not None and sig != items_signature(items):
+                raise Conflict("確認の内容が変わりました。再読み込みします")
+            if not decidable:
+                raise Conflict("撮り直したページは、新しい画像の処理が終わってから判定できます")
             file = path / "review" / "decisions.json"
             pages = read_json(file, {}).get("pages")
             pages = dict(pages) if isinstance(pages, dict) else {}
             pages[page] = {"decision": decision, "at": timestamp(),
-                           "items_sig": items_signature(items if isinstance(items, list) else [])}
+                           "items_sig": items_signature(items)}
             file.parent.mkdir(exist_ok=True)
             write_json(file, {"version": 1, "pages": pages})
         return {"page": page, "decision": decision}
@@ -1663,9 +1781,12 @@ class App:
             self.processor(id).finalize()
         return {"closed": True}
 
-    def stop(self, reason="button", *, allow_idle=False, timeout=None):
+    def stop(self, reason="button", *, allow_idle=False, timeout=None, expected=None):
+        """読書を止める。expected を渡すと、ロックを取ったあとも今の撮影がそれと同じときだけ止める。"""
         if timeout is None:
             with self.mutations:
+                if expected is not None and self.active is not expected:
+                    return None
                 return self._stop_locked(reason, allow_idle, None)
         started = time.perf_counter()
         if not self.mutations.acquire(timeout=timeout):
@@ -1673,6 +1794,8 @@ class App:
                 self.warnings.append(_SAVE_UNFINISHED)
             raise RuntimeError(_SAVE_UNFINISHED)
         try:
+            if expected is not None and self.active is not expected:
+                return None
             return self._stop_locked(reason, allow_idle, max(0.0, timeout - (time.perf_counter() - started)))
         finally:
             self.mutations.release()
@@ -1712,7 +1835,7 @@ class App:
                 self.feed(reading)
             if reading.kind in CAPTURE_KINDS:
                 # あとの記録で失敗しても、差し替えの結果は返せるようにしておく。
-                self.last_capture = {**reading.snapshot(), "book": reading.id}
+                self.last_capture = reading.final = {**reading.snapshot(), "book": reading.id}
             ended_at = timestamp()
             scanner._close_pagenum()
             summary = scanner.summary()
@@ -1870,7 +1993,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             self._send(code, "application/json; charset=utf-8", scan.json_text(body).encode("utf-8"))
 
         def _error(self, exc):
-            self._json(400, {"error": cli.japanese_reason("操作に失敗しました", cli.safe_message(exc))})
+            self._json(409 if isinstance(exc, Conflict) else 400,
+                       {"error": cli.japanese_reason("操作に失敗しました", cli.safe_message(exc))})
 
         def do_GET(self):
             try:
@@ -2036,6 +2160,8 @@ def parse_args(argv=None):
     parser.add_argument("--config", type=Path, help="めくり検知の設定ファイル")
     parser.add_argument("--no-record", action="store_true", help="縮小映像と判定を録画しない")
     parser.add_argument("--max-seconds", type=float, help="起動から指定した秒数で停止する")
+    parser.add_argument("--no-process", action="store_true",
+                        help="裏の処理（補正・OCR・図や数式の認識・仕上げ）をしない")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.invalid("--port は 1 から 65535 にしてください")
@@ -2050,7 +2176,7 @@ def run(args):
     error = None
     try:
         app = App(cli.resolve_books_dir(args.books_dir), book=args.book, config=args.config,
-                  record=not args.no_record)
+                  record=not args.no_record, no_process=args.no_process)
         with make_server(app, args.port) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
             thread.start()
