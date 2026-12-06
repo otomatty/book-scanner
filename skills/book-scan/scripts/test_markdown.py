@@ -16,6 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import ledger
 import markdown
 import page_input
 from test_cli import assert_summary
@@ -384,7 +385,27 @@ def test_ordered_pages_and_empty_book() -> None:
             (pages / f"{page}.png").touch()
         (pages / "0002L.png").mkdir()
         (pages / "0004.jpg").touch()
-        assert markdown.ordered_pages(book) == ["0001L", "0001", "0001R", "0002", "0002R", "0010L"]
+        assert markdown.ordered_pages(book) == ["0001", "0001L", "0001R", "0002", "0002R", "0010L"]
+
+
+def test_markdown_uses_ledger_book_order() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        page_numbers = {"0001L": "20", "0002L": "22", "0003L": "21"}
+        for page in page_numbers:
+            make_page(book, page, [], mode="fallback")
+        ledger.record_readings(book, [
+            (page[:4], page[4:], "capture", ledger.make_reading("ok", text=number, confidence=0.9))
+            for page, number in page_numbers.items()
+        ])
+
+        summary = run_markdown(book)
+        assert summary["pages"] == ["0001L", "0003L", "0002L"]
+        output = (book / summary["output"]).read_text(encoding="utf-8")
+        assert output == "\n\n".join(f"<!-- {page} -->\n\n{NOTE}" for page in summary["pages"]) + "\n"
+
+        (book / ledger.LEDGER_FILE).write_text("{", encoding="utf-8")
+        assert run_markdown(book)["pages"] == list(page_numbers)
 
 
 if __name__ == "__main__":
@@ -396,4 +417,5 @@ if __name__ == "__main__":
     test_figure_ocr_when_image_is_missing()
     test_figure_cleanup_and_missing_image()
     test_ordered_pages_and_empty_book()
+    test_markdown_uses_ledger_book_order()
     print("OK")

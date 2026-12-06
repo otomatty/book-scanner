@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,6 +24,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import ledger  # noqa: E402
+import pagenum  # noqa: E402
 import scan  # noqa: E402
 from test_cli import assert_summary
 import cv2  # noqa: E402
@@ -78,10 +81,188 @@ def wait_for_shots(scanner, count):
         assert scanner.error is None
 
 
+class FakePagenumReader:
+    def __init__(self, *spreads):
+        self.spreads = iter(spreads)
+
+    def read(self, bands):
+        assert {(band.side, band.position) for band in bands} == {
+            ("L", "top"), ("L", "bottom"), ("R", "top"), ("R", "bottom"),
+        }
+        return {
+            side: ledger.make_reading("ok", text=str(number), confidence=0.8, position="bottom")
+            for side, number in zip(("L", "R"), next(self.spreads))
+        }
+
+
+def spread():
+    image = np.full((480, 700, 3), 170, dtype=np.uint8)
+    for left in (30, 352):
+        cv2.rectangle(image, (left, 25), (left + 315, 454), (255, 255, 255), -1)
+        for y in range(85, 400, 22):
+            cv2.line(image, (left + 30, y), (left + 285, y), (0, 0, 0), 2)
+    return image
+
+
+def run_pagenum_scan(scanner, frames, count):
+    detector = FakeDetector([FakeDecision("captured", True)] * count, small_shape=downscale(spread()).shape)
+    scanner.run(nullcontext(frames), detector, downscale, FakeConfig())
+    scanner._close_pagenum()
+    assert scanner.error is None, scanner.error
+
+
+def test_pagenum_gap():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False,
+                               pagenum_reader=FakePagenumReader((22, 23), (26, 27), (50, 51)))
+        prefix = "p.24–25 が抜けています（撮影 0001 と 0002 のあいだ）"
+
+        def frames():
+            yield spread()
+            yield spread()
+            yield spread()
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: scanner.ledger_view["messages"], timeout=5)
+            messages = scanner.status()["ledger"]["messages"]
+            assert len(messages) == 1 and messages[0].startswith(prefix)
+
+        run_pagenum_scan(scanner, frames(), 3)
+        saved = ledger.load(book)
+        assert [(shot, side, reading["readings"]["capture"]["value"])
+                for shot, entry in saved["shots"].items() for side, reading in entry["sides"].items()] == [
+            ("0001", "L", 22), ("0001", "R", 23), ("0002", "L", 26), ("0002", "R", 27),
+            ("0003", "L", 50), ("0003", "R", 51),
+        ]
+        summary = scanner.summary()
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", summary["session"])
+        assert all(entry["session"] == summary["session"] for entry in saved["shots"].values())
+        assert summary["ledger"] == {**scanner.status()["ledger"], "unread": 0}
+        missing, = summary["ledger"]["missing"]
+        assert missing["message"].startswith(prefix)
+        assert summary["warnings"][-1] == missing["message"]
+        skipped, = summary["ledger"]["skipped"]
+        assert skipped["label"] == "p.28–49"
+        assert summary["ledger"]["skipped_messages"] == [skipped["message"]]
+        assert skipped["message"] not in summary["warnings"]
+        assert summary["ledger"]["bookmark"]["next_label"] == "52"
+        assert summary["ledger"]["sessions"] == [{
+            "session": summary["session"], "shots": ["0001", "0002", "0003"], "pages": 6,
+            "first_label": "22", "last_label": "51",
+        }]
+        reopened = scan.Scanner(book, record=False, sound=False)
+        for key in ("skipped", "skipped_messages", "read_ranges", "bookmark", "sessions"):
+            assert reopened.status()["ledger"][key] == saved["derived"][key]
+
+
+def test_pagenum_does_not_delay_capture():
+    with tempfile.TemporaryDirectory() as tmp:
+        reader = FakePagenumReader((22, 23), (24, 25))
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum_reader=reader)
+        reading = threading.Event()
+        read_completed_at = []
+        saved_at = []
+
+        def slow_read(bands):
+            reading.set()
+            time.sleep(0.3)
+            read_completed_at.append(time.monotonic())
+            return FakePagenumReader.read(reader, bands)
+
+        def frames():
+            yield spread()
+            assert reading.wait(5)
+            yield spread()
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: len(scanner.shots) == 2, timeout=5)
+                saved_at.append(time.monotonic())
+            assert scanner.raw_dir.joinpath("0002.jpg").is_file()
+            assert scanner.status()["ledger"]["pending"] >= 1
+
+        with patch.object(reader, "read", side_effect=slow_read):
+            run_pagenum_scan(scanner, frames(), 2)
+        assert len(read_completed_at) == 2
+        assert saved_at[0] < read_completed_at[0]
+
+
+def test_pagenum_unavailable():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        reader = FakePagenumReader()
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum_reader=reader)
+        reason = "読み取り役の設定がありません"
+
+        def frames():
+            yield spread()
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: scanner.status()["ledger"]["unavailable"], timeout=5)
+            assert scanner.status()["ledger"]["unavailable"] == reason
+            yield spread()
+
+        with patch.object(reader, "read", side_effect=pagenum.ReaderUnavailable(reason)) as read:
+            run_pagenum_scan(scanner, frames(), 2)
+            read.assert_called_once()
+        summary = scanner.summary()
+        assert summary["count"] == 2
+        assert summary["ledger"]["unavailable"] == reason
+        assert summary["warnings"].count(
+            "撮影時のページ番号の読み取りは使えませんでした。抜けは処理のあと（process.py）で確かめます"
+        ) == 1
+
+
+def test_pagenum_unread_at_stop():
+    with tempfile.TemporaryDirectory() as tmp:
+        reader = FakePagenumReader((22, 23))
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum_reader=reader)
+        release = threading.Event()
+
+        def blocked_read(bands):
+            assert release.wait(5)
+            return FakePagenumReader.read(reader, bands)
+
+        with patch.object(reader, "read", side_effect=blocked_read):
+            try:
+                with patch.object(scan, "PAGENUM_WAIT_S", 0):
+                    run_pagenum_scan(scanner, [spread()], 1)
+                summary = scanner.summary()
+                assert summary["ledger"]["pending"] == summary["ledger"]["unread"] == 1
+                assert summary["warnings"][-1] == (
+                    "1 枚のページ番号を撮影中に読み終えませんでした。処理のあとで確かめます"
+                )
+            finally:
+                release.set()
+                assert scanner.pagenum_worker.close(5) == 0
+
+
+def test_pagenum_retake_saved():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False,
+                               pagenum_reader=FakePagenumReader((22, 23), (26, 27), (24, 25)))
+
+        def frames():
+            yield spread()
+            yield spread()
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: scanner.ledger_view["missing"], timeout=5)
+            assert scanner.retake() == {"retaken": True, "count": 1}
+            assert scanner.status()["ledger"]["messages"] == []
+            yield spread()
+
+        run_pagenum_scan(scanner, frames(), 3)
+        assert (scanner.raw_dir / "_retake" / "0002.jpg").is_file()
+        shot = ledger.load(book)["shots"]["0002"]
+        retake, = shot["retakes"]
+        assert retake["readings"]["L"]["capture"]["value"] == 26
+        assert retake["readings"]["R"]["capture"]["value"] == 27
+        assert shot["sides"]["L"]["readings"]["capture"]["value"] == 24
+        assert scanner.summary()["ledger"]["messages"] == []
+
+
 def test_capture_and_recording():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp) / "example"
-        scanner = scan.Scanner(book, sound=False)
+        scanner = scan.Scanner(book, sound=False, pagenum=False)
         decisions = [
             FakeDecision("no_book"),
             FakeDecision("captured", True, features={"sharpness": 2.0}),
@@ -128,7 +309,7 @@ def test_capture_and_recording():
 
 def test_blurry_shots():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
         sharp = np.full((900, 1200, 3), 255, dtype=np.uint8)
         for y in range(180, 720, 24):
             for x in range(240, 960, 32):
@@ -157,7 +338,7 @@ def test_blurry_shots():
 
 def test_retake_saved():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
         raw = scanner.raw_dir
         raw.mkdir()
         (raw / "0003.jpg").write_bytes(b"older scan")
@@ -189,7 +370,7 @@ def test_retake_saved():
 
 def test_retake_during_save():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
         detector = FakeDetector([FakeDecision("captured", True)] * 3)
         saving = threading.Event()
         resume = threading.Event()
@@ -224,7 +405,7 @@ def test_retake_during_save():
 def test_recording_retake():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
-        scanner = scan.Scanner(book, sound=False)
+        scanner = scan.Scanner(book, sound=False, pagenum=False)
         detector = FakeDetector([FakeDecision("captured", True)] * 2)
 
         def frames():
@@ -246,7 +427,7 @@ def test_recording_retake():
 def test_recording_overflow():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
-        scanner = scan.Scanner(book, sound=False)
+        scanner = scan.Scanner(book, sound=False, pagenum=False)
         count = scan.RECORD_QUEUE_SIZE + 4
         detector = FakeDetector([FakeDecision("no_book")] * count)
         saving = threading.Event()
@@ -281,7 +462,7 @@ def test_recording_overflow():
 def test_recording_overflow_preserves_captures():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
-        scanner = scan.Scanner(book, sound=False)
+        scanner = scan.Scanner(book, sound=False, pagenum=False)
         captured = FakeDecision("captured", True)
         ordinary = FakeDecision("settling")
         detector = FakeDetector([ordinary, captured, ordinary, captured, ordinary, captured])
@@ -347,7 +528,7 @@ def test_scan_lock():
 
 def test_shot_does_not_overwrite():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
         detector = FakeDetector([FakeDecision("captured", True)] * 2)
         collision = scanner.raw_dir / "0001.jpg"
         existing_image = scan.jpeg_bytes(frame(120), 95)
@@ -373,9 +554,16 @@ def test_shot_does_not_overwrite():
             assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
 
 
+def test_scan_page_hides_ledger():
+    html = scan.PAGE_HTML
+    poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
+    assert 'id="ledger"' not in html and 'id="ledger-unavailable"' not in html
+    assert "#ledger" not in html and "status.ledger" not in poll
+
+
 def test_http():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
         streaming = threading.Event()
         detector = FakeDetector([FakeDecision("captured", True, features={"sharpness": 2.0})])
 
@@ -432,6 +620,11 @@ def test_http():
                 assert json.loads(body) == {
                     "phase": "starting", "state": None, "warnings": [], "count": 0, "shots": [],
                     "blurry": [], "fps": 0.0, "features": {}, "elapsed_s": 0.0,
+                    "ledger": {
+                        "messages": [], "missing": [], "duplicates": [], "mismatches": [],
+                        "skipped": [], "skipped_messages": [], "read_ranges": [], "bookmark": None, "sessions": [],
+                        "pending": 0, "unavailable": None,
+                    },
                 }
 
                 reader.start()
@@ -500,6 +693,11 @@ def test_terminate_flushes_output():
 
 
 if __name__ == "__main__":
+    test_pagenum_gap()
+    test_pagenum_does_not_delay_capture()
+    test_pagenum_unavailable()
+    test_pagenum_unread_at_stop()
+    test_pagenum_retake_saved()
     test_capture_and_recording()
     test_blurry_shots()
     test_retake_saved()
@@ -509,6 +707,7 @@ if __name__ == "__main__":
     test_recording_overflow_preserves_captures()
     test_scan_lock()
     test_shot_does_not_overwrite()
+    test_scan_page_hides_ledger()
     test_http()
     test_cli_invalid_book_exits()
     test_terminate_flushes_output()

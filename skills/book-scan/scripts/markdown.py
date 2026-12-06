@@ -21,6 +21,7 @@ from statistics import median
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
+import ledger  # noqa: E402
 import page_input  # noqa: E402
 import rebuild  # noqa: E402
 
@@ -82,8 +83,7 @@ class Page:
 
 
 def ordered_pages(book: Path) -> list[str]:
-    """撮影順にページを返す。後でページの台帳（TASKS.md 7-5）の順に差し替える。"""
-    side_order = {"L": 0, "": 1, "R": 2}
+    """本の順（ページの台帳。読めなければ撮影順）"""
     pages_dir = book / "pages"
     pages = {
         path.stem for path in pages_dir.glob("*.png")
@@ -105,7 +105,7 @@ def ordered_pages(book: Path) -> list[str]:
                 page = entry.get("id") if isinstance(entry, dict) else None
                 if isinstance(page, str) and PAGE_ID_RE.fullmatch(page) and page[:4] == shot:
                     pages.add(page)
-    return sorted(pages, key=lambda page: (int(page[:4]), side_order[page[4:]]))
+    return ledger.book_order(book, pages)
 
 
 def _png_size(path: Path) -> tuple[int, int]:

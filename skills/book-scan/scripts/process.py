@@ -25,6 +25,8 @@ import cli
 import correct
 import export
 import issues
+import ledger
+import llm
 import markdown
 import ocr
 import rebuild
@@ -44,6 +46,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--force", action="store_true", help="補正、OCR、HTML 再現、再現精度の測定をやり直す")
     parser.add_argument("--no-haiku", action="store_true", help="Haiku を使わず画像のページを作る（見た目は測定のみ）")
     parser.add_argument("--pdf-name", default="book.pdf", help="pdf/ に保存するファイル名（既定は book.pdf）")
+    llm.add_llm_args(parser)
     args = parser.parse_args(argv)
     if args.pdf_name in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.pdf_name):
         parser.invalid("--pdf-name は pdf/ に保存するファイル名で指定してください")
@@ -91,11 +94,13 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         book_args += option_args("--books-dir", args.books_dir)
     page_args = book_args + (["--pages", args.pages] if args.pages is not None else [])
     work_args = page_args + (["--force"] if args.force else [])
+    llm_args = ["--llm", args.llm] if args.llm is not None else []
     steps = (
         ("correct", correct.main, work_args),
         ("ocr", ocr.main, work_args),
-        ("rebuild", rebuild.main, work_args + (["--no-haiku"] if args.no_haiku else [])),
-        ("refine", refine.main, work_args + (["--max-rounds", "0"] if args.no_haiku else [])),
+        ("rebuild", rebuild.main, work_args + llm_args + (["--no-haiku"] if args.no_haiku else [])),
+        ("refine", refine.main, work_args + llm_args + (["--max-rounds", "0"] if args.no_haiku else [])),
+        ("ledger", ledger.main, book_args + ["check"]),
         ("export", export.main, book_args + option_args("--output", args.pdf_name)),
         ("issues", issues.main, page_args + option_args("--pdf-name", args.pdf_name)),
         # Markdown は副産物なので、失敗しても PDF と確認の一覧が残るよう最後に作る。
@@ -127,6 +132,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         step_failed = summary.get("failed", [])
         ok = code == 0 and summary.get("ok") is True and not (step == "rebuild" and step_failed)
         counts = {key: len(summary.get(key, [])) for key in ("pages", "skipped", "failed")}
+        if step == "ledger":
+            counts["pages"] = len(summary.get("order", []))
         progress.append({"step": step, "ok": ok, "elapsed_s": summary.get("elapsed_s", 0), **counts})
         status = "" if ok else f"、失敗 {counts['failed']}"
         print(f"[process] {step}: {counts['pages']} ページ（済み {counts['skipped']}{status}）",
@@ -145,6 +152,8 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         "steps": progress,
         "stopped_at": stopped_at,
         "cost_usd": round(sum(summaries.get(step, {}).get("cost_usd", 0) for step in ("rebuild", "refine")), 4),
+        "llm_backend": (summaries.get("rebuild", {}).get("llm_backend")
+                        or summaries.get("refine", {}).get("llm_backend")),
         "log": log.as_posix(),
     }
     if "rebuild" in summaries:
@@ -164,6 +173,7 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
             review=summaries["issues"]["output"],
             review_pages=summaries["issues"]["review_pages"],
             counts=summaries["issues"]["counts"],
+            ledger=summaries["issues"].get("ledger", {key: [] for key in ("missing", "duplicates", "mismatches", "messages")}),
         )
     if stopped_at is None:
         details["markdown"] = summaries["markdown"]["output"]
