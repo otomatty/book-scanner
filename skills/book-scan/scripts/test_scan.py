@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from contextlib import nullcontext, redirect_stdout
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
@@ -33,9 +33,8 @@ import numpy as np  # noqa: E402
 
 
 @dataclass
-class FakeConfig:
+class FakeConfig(scan.detect.Config):
     threshold: float = 0.5
-    blur_max: float = 0.17
 
 
 @dataclass
@@ -44,6 +43,11 @@ class FakeDecision:
     capture: bool = False
     warnings: list[str] = field(default_factory=list)
     features: dict[str, float] = field(default_factory=dict)
+    match: str | None = None
+    candidate: str | None = None
+
+    def __post_init__(self):
+        self.features = {"hand_frac": 0.0, "book_fill": 1.0, "book_sides": 0.0, **self.features}
 
 
 class FakeDetector:
@@ -51,6 +55,11 @@ class FakeDetector:
         self.decisions = iter(decisions)
         self.undos = 0
         self.small_shape = small_shape
+        self.bindings = []
+        self.rebindings = []
+        self.candidate_lists = []
+        self.known = []
+        self.needs_better = []
 
     def update(self, t, small):
         assert t >= 0
@@ -59,6 +68,31 @@ class FakeDetector:
 
     def undo_last(self):
         self.undos += 1
+
+    def bind_last(self, name):
+        self.bindings.append(name)
+
+    def rebind(self, old, new):
+        self.rebindings.append((old, new))
+
+    def set_candidates(self, names):
+        self.candidate_lists.append(list(names))
+
+    def add_known(self, name, features):
+        self.known.append((name, features))
+
+    def set_needs_better(self, name, flag):
+        self.needs_better.append((name, flag))
+
+
+class FakeSound:
+    def __init__(self):
+        self.calls = []
+        self.called = threading.Event()
+
+    def Beep(self, frequency, duration):
+        self.calls.append((frequency, duration))
+        self.called.set()
 
 
 def frame(level):
@@ -79,6 +113,11 @@ def wait_for_shots(scanner, count):
     with scanner.changed:
         assert scanner.changed.wait_for(lambda: len(scanner.shots) == count or scanner.error, timeout=5)
         assert scanner.error is None
+
+
+def recorded_rows(scanner):
+    log = scanner.record_dir / "frames.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
 class FakePagenumReader:
@@ -290,26 +329,32 @@ def test_capture_and_recording():
         record = book / result["record"]
         assert record.parent == book / "rec"
         assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", record.name)
-        assert json.loads((record / "config.json").read_text(encoding="utf-8")) == {
-            "threshold": 0.5, "blur_max": 0.17,
-        }
-        entries = [json.loads(line) for line in (record / "frames.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert json.loads((record / "config.json").read_text(encoding="utf-8")) == asdict(FakeConfig())
+        rows = recorded_rows(scanner)
+        entries = [row for row in rows if "event" not in row]
         assert len(entries) == 5
         for i, (entry, decision) in enumerate(zip(entries, decisions), 1):
             name = f"{i:06d}.jpg"
-            assert entry == {"i": i, "file": name, "t": entry["t"], **vars(decision)}
+            assert entry == {
+                "i": i, "file": name, "t": entry["t"], "state": decision.state,
+                "capture": decision.capture, "warnings": decision.warnings, "features": decision.features,
+            }
             assert decode((record / name).read_bytes()).shape == (8, 10, 3)
         assert result["shots"] == [
-            {"file": "0001.jpg", "t": entries[1]["t"], "features": {"sharpness": 2.0},
-             "blur": 1.0, "blurry": True},
-            {"file": "0002.jpg", "t": entries[3]["t"], "features": {"sharpness": 3.0},
-             "blur": 1.0, "blurry": True},
+            {"file": f"{number:04d}.jpg", "t": entry["t"], "features": entry["features"],
+             "blur": 1.0, "blurry": True,
+             "quality": {"blur": 1.0, "hand_frac": 0.0, "book_fill": 1.0, "book_sides": 0,
+                         "score": 1.0, "good": False}}
+            for number, entry in enumerate(entries[1:4:2], 1)
+        ]
+        assert [(row["i"], row["shot"]) for row in rows if row.get("event") == "quality"] == [
+            (2, "0001"), (4, "0002"),
         ]
 
 
 def test_blurry_shots():
     with tempfile.TemporaryDirectory() as tmp:
-        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False, mode="batch")
         sharp = np.full((900, 1200, 3), 255, dtype=np.uint8)
         for y in range(180, 720, 24):
             for x in range(240, 960, 32):
@@ -336,6 +381,254 @@ def test_blurry_shots():
         assert scanner.error is None
 
 
+def test_modes():
+    assert scan.parse_args(["--book", "example"]).mode == "reading"
+    assert scan.parse_args(["--book", "example", "--mode", "batch"]).mode == "batch"
+    for options in ({}, {"mode": "batch"}):
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = scan.Scanner(Path(tmp), record=False, pagenum=False, **options)
+            mode = options.get("mode", "reading")
+            detector = FakeDetector([FakeDecision("captured", True)])
+            sound = FakeSound()
+            with patch.object(scan, "winsound", sound):
+                scanner.run(nullcontext([frame(80)]), detector, downscale, FakeConfig())
+                assert sound.called.wait(1 if mode == "batch" else 0.05) == (mode == "batch")
+            assert scanner.error is None
+            assert sound.calls == ([(1200, 120)] if mode == "batch" else [])
+            assert scanner.status()["mode"] == scanner.summary()["mode"] == mode
+
+
+def test_attention():
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, pagenum=False)
+        edge = FakeDecision("no_book", warnings=["edge"])
+        dark = FakeDecision("dark", warnings=["dark"])
+        absent = FakeDecision("no_book")
+        steps = [
+            (0, absent, []), (10, absent, []),
+            (11, edge, []), (12, edge, ["edge"]), (13, edge, ["edge"]),
+            (14, dark, []), (15, dark, ["dark"]),
+            (16, FakeDecision("captured", True), []),
+            (17, absent, []), (18, absent, []), (19, absent, ["lost"]),
+            (20, edge, []), (21, edge, ["edge"]), (22, absent, []), (24, absent, ["lost"]),
+        ]
+        detector = FakeDetector(decision for _, decision, _ in steps)
+        sound = FakeSound()
+        clock = 0
+
+        def frames():
+            nonlocal clock
+            for moment, _, attention in steps:
+                clock = moment
+                yield frame(80)
+                assert scanner.status()["attention"] == attention
+
+        with patch.object(scan, "winsound", sound), patch.object(scanner, "_elapsed", lambda: clock):
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig(attention_s=1, attention_lost_s=2))
+            assert sound.called.wait(1)
+            deadline = time.monotonic() + 1
+            while len(sound.calls) < 5 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert scanner.error is None, scanner.error
+        assert sound.calls == [(600, 250)] * 5
+        assert scanner.summary()["attention"] == ["lost"]
+        assert scanner.summary()["attention_counts"] == {"edge": 2, "dark": 1, "lost": 2}
+
+
+def quality_frames():
+    rng = np.random.default_rng(4)
+    gray = rng.integers(0, 256, (480, 640), dtype=np.uint8)
+    sharp = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    return sharp, cv2.GaussianBlur(sharp, (0, 0), 4)
+
+
+def test_replace_with_better_candidate():
+    sharp, blurred = quality_frames()
+    for keep in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = scan.Scanner(Path(tmp), sound=False, pagenum=False)
+            detector = FakeDetector([
+                FakeDecision("captured", True),
+                FakeDecision("captured", match="0001", candidate="0001"),
+                FakeDecision("captured", match="0001", candidate="0001"),
+            ], small_shape=downscale(sharp).shape)
+            config = scan.detect.Config(keep_replaced=keep)
+            scanner.run(nullcontext([blurred, sharp, blurred]), detector, downscale, config)
+            assert scanner.error is None, scanner.error
+            raw = scanner.raw_dir
+            assert (raw / "0001.jpg").read_bytes() == scan.jpeg_bytes(sharp, 95)
+            assert scanner.thumbs["0001.jpg"] == scanner._thumbnail(downscale(sharp))
+            if keep:
+                assert list((raw / "_replaced").iterdir()) == [raw / "_replaced/0001-1.jpg"]
+                assert (raw / "_replaced/0001-1.jpg").read_bytes() == scan.jpeg_bytes(blurred, 95)
+            else:
+                assert not (raw / "_replaced").exists()
+            result = scanner.summary()
+            assert result["count"] == 1 and result["candidates"] == 2
+            assert result["blurry"] == result["warnings"] == result["visits"] == []
+            assert result["shots"][0]["improved"] == 1 and result["shots"][0]["quality"]["good"]
+            improvement, = result["improved"]
+            assert improvement["file"] == "0001.jpg" and improvement["from"] > improvement["to"]
+            assert improvement["blur_from"] > config.blur_max >= improvement["blur_to"]
+            assert improvement["replaced"] == ("raw/_replaced/0001-1.jpg" if keep else None)
+            assert detector.bindings == ["0001"]
+            assert detector.needs_better == [("0001", True), ("0001", False)]
+            rows = recorded_rows(scanner)
+            assert [row["candidate"] for row in rows if "candidate" in row] == ["0001", "0001"]
+            quality = [row for row in rows if row.get("event") == "quality"]
+            assert [(row["i"], row["shot"], row["replaced"]) for row in quality] == [
+                (1, "0001", False), (2, "0001", True), (3, "0001", False),
+            ]
+            assert quality[1]["score"] == improvement["to"] and quality[1]["blur"] == improvement["blur_to"]
+
+
+def test_replace_previous_shot():
+    sharp, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        scanner.raw_dir.mkdir()
+        destination = scanner.raw_dir / "0012.jpg"
+        scan.capture.save_jpeg(blurred, destination)
+        detector = FakeDetector(
+            [FakeDecision("same_page", candidate="0012")], small_shape=downscale(sharp).shape,
+        )
+        assert not scanner.quality
+        scanner.run(nullcontext([sharp]), detector, downscale, scan.detect.Config())
+        assert scanner.error is None, scanner.error
+        assert destination.read_bytes() == scan.jpeg_bytes(sharp, 95)
+        assert scanner.summary()["improved"][0]["file"] == "0012.jpg"
+        assert scanner.summary()["count"] == 0
+        assert detector.needs_better == [("0012", False)]
+
+
+def test_replace_restores_original_after_retries():
+    sharp, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        detector = FakeDetector([
+            FakeDecision("captured", True), FakeDecision("captured", candidate="0001"),
+        ], small_shape=downscale(sharp).shape)
+        destination = scanner.raw_dir / "0001.jpg"
+        replace = os.replace
+        attempted = []
+
+        def locked_destination(source, target):
+            if target == destination and source.suffix == ".tmp":
+                attempted.append(target)
+                raise PermissionError("JPEG is locked")
+            replace(source, target)
+
+        with patch.object(scan.os, "replace", locked_destination), patch.object(scan.time, "sleep") as sleep:
+            scanner.run(nullcontext([blurred, sharp]), detector, downscale, scan.detect.Config())
+        assert scanner.error is None, scanner.error
+        assert attempted == [destination] * 5 and sleep.call_count == 4
+        assert destination.read_bytes() == scan.jpeg_bytes(blurred, 95)
+        assert not list((scanner.raw_dir / "_replaced").iterdir())
+        assert scanner.summary()["improved"] == []
+
+
+def test_retake_discards_candidates():
+    sharp, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        candidate = FakeDecision("captured", candidate="0001")
+        detector = FakeDetector([
+            FakeDecision("captured", True), candidate, candidate, FakeDecision("captured", True),
+        ], small_shape=downscale(sharp).shape)
+        saving = threading.Event()
+        resume = threading.Event()
+        save_jpeg = scan.capture.save_jpeg
+
+        def delayed_save(image, path, quality=95):
+            if image is sharp:
+                saving.set()
+                assert resume.wait(5)
+            return save_jpeg(image, path, quality)
+
+        def frames():
+            yield blurred
+            wait_for_shots(scanner, 1)
+            yield sharp
+            assert saving.wait(5)
+            try:
+                yield sharp
+                assert scanner.retake() == {"retaken": True, "count": 0}
+                assert "0001" not in scanner.quality
+                assert not scanner.save_queue
+                yield blurred
+            finally:
+                resume.set()
+
+        with patch.object(scan.capture, "save_jpeg", delayed_save):
+            scanner.run(nullcontext(frames()), detector, downscale, scan.detect.Config())
+        assert scanner.error is None, scanner.error
+        assert scanner.summary()["candidates"] == 2 and scanner.summary()["improved"] == []
+        assert (scanner.raw_dir / "0001.jpg").read_bytes() == scan.jpeg_bytes(blurred, 95)
+        assert not (scanner.raw_dir / "_replaced").exists()
+
+
+def test_visits_and_ledger_candidates():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        raw = book / "raw"
+        raw.mkdir()
+        sharp, _ = quality_frames()
+        for name, number in (("0001", 12), ("0002", 14)):
+            scan.capture.save_jpeg(sharp, raw / f"{name}.jpg")
+            ledger.ensure_shot(book, name, ["L"])
+            reading = ledger.make_reading("ok", text=str(number), confidence=0.9, position="bottom")
+            ledger.record_reading(book, name, "L", "capture", reading)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        decisions = [
+            FakeDecision("captured", match="0002"),
+            FakeDecision("same_page", match="0001"),
+            FakeDecision("same_page", match="0001"),
+            FakeDecision("same_page", match="0002"),
+            FakeDecision("same_page", match="0001"),
+        ]
+        detector = FakeDetector(decisions)
+        scanner.run(nullcontext([frame(100)] * len(decisions)), detector, downscale, FakeConfig())
+        assert scanner.error is None, scanner.error
+        bookmark = ledger.bookmark(book)
+        assert bookmark["shot"] == "0001" and bookmark["visited"] is True
+        assert scanner.summary()["visits"] == ["0001", "0002", "0001"]
+        assert scanner.status()["ledger"]["bookmark"] == bookmark
+        assert detector.candidate_lists[0] == ["0002", "0001"]
+        assert detector.candidate_lists[-1] == ["0001", "0002"]
+        assert [name for name, _ in detector.known] == ["0002", "0001"]
+        assert all(isinstance(features, scan.detect.PageFeatures) for _, features in detector.known)
+
+
+def test_visit_only_when_match_differs_from_last_shot():
+    for match in ("0002", "0001"):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            raw = book / "raw"
+            raw.mkdir()
+            scan.capture.save_jpeg(frame(80), raw / "0001.jpg")
+            ledger.ensure_shot(book, "0001", ["L"])
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            detector = FakeDetector([FakeDecision("captured", True), FakeDecision("same_page", match=match)])
+
+            def frames():
+                yield frame(120)
+                wait_for_shots(scanner, 1)
+                ledger.ensure_shot(book, "0002", ["L"])
+                yield frame(120 if match == "0002" else 80)
+
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+            assert scanner.error is None, scanner.error
+            data = ledger.load(book)
+            if match == "0002":
+                assert "visit" not in data
+                assert scanner.summary()["visits"] == []
+                assert data["derived"]["bookmark"]["visited"] is False
+            else:
+                assert data["visit"]["shot"] == "0001"
+                assert scanner.summary()["visits"] == ["0001"]
+                assert data["derived"]["bookmark"]["visited"] is True
+
+
 def test_retake_saved():
     with tempfile.TemporaryDirectory() as tmp:
         scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
@@ -349,6 +642,7 @@ def test_retake_saved():
                 yield frame(level)
                 wait_for_shots(scanner, 1)
                 assert scanner.retake() == {"retaken": True, "count": 0}
+                assert scanner.last_shot_name is None
                 assert not (raw / "0004.jpg").exists()
             yield frame(140)
 
@@ -387,6 +681,7 @@ def test_retake_during_save():
             assert saving.wait(5)
             yield frame(60)
             assert scanner.retake() == {"retaken": True, "count": 0}
+            assert scanner.last_shot_name == "0001"
             assert scanner.retake() == {"retaken": True, "count": 0}
             yield frame(90)
             resume.set()
@@ -416,8 +711,7 @@ def test_recording_retake():
 
         scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
         assert scanner.error is None and detector.undos == 1
-        log = book / scanner.summary()["record"] / "frames.jsonl"
-        first, event, second = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        first, event, second = [row for row in recorded_rows(scanner) if row.get("event") != "quality"]
         assert first["i"] == 1 and first["capture"]
         assert second["i"] == 2 and second["capture"]
         assert event == {"event": "retake", "before_i": second["i"], "t": event["t"]}
@@ -488,8 +782,7 @@ def test_recording_overflow_preserves_captures():
         assert scanner.error is None
         result = scanner.summary()
         assert result["frames"] == 6 and result["record_dropped"] == 2
-        log = book / result["record"] / "frames.jsonl"
-        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        entries = [row for row in recorded_rows(scanner) if "event" not in row]
         assert [entry["i"] for entry in entries] == [1, 2, 4, 6]
         assert [entry["i"] for entry in entries if entry["capture"]] == [2, 4, 6]
 
@@ -549,6 +842,8 @@ def test_shot_does_not_overwrite():
         assert attempted == ["0001.jpg", "0002.jpg", "0003.jpg"]
         result = scanner.summary()
         assert [shot["file"] for shot in result["shots"]] == ["0002.jpg", "0003.jpg"]
+        assert scanner.last_shot_name == "0003"
+        assert sorted(detector.rebindings) == [("0001", "0002"), ("0002", "0003")]
         assert any("0001.jpg" in note and "0002.jpg" in note for note in result["warnings"])
         for filename, level in [("0002.jpg", 30), ("0003.jpg", 80)]:
             assert abs(float(decode((scanner.raw_dir / filename).read_bytes()).mean()) - level) < 1
@@ -559,6 +854,8 @@ def test_scan_page_hides_ledger():
     poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
     assert 'id="ledger"' not in html and 'id="ledger-unavailable"' not in html
     assert "#ledger" not in html and "status.ledger" not in poll
+    assert "status.attention_counts[" in poll and "attentionCounts" not in html
+    assert "previousAttentionCounts = status.attention_counts ?? {}" in poll
 
 
 def test_http():
@@ -596,6 +893,9 @@ def test_http():
                 code, body = request("GET", "/", Host=f"localhost:{server.server_port}")
                 assert code == 200
                 html = body.decode("utf-8")
+                assert '<body data-mode="reading">' in html
+                assert "本を内側に動かしてください" in html and "照明が暗すぎます" in html
+                assert "続けるときは本をカメラの下に置いてください" in html
                 warning_labels = html.split("const warningLabels = {", 1)[1].split("};", 1)[0]
                 assert 'edge: "本が画面の端にかかっています"' in warning_labels
                 assert 'blur: "直前のページがぼけています。撮り直してください"' in warning_labels
@@ -618,6 +918,7 @@ def test_http():
                 code, body = request("GET", "/api/status")
                 assert code == 200
                 assert json.loads(body) == {
+                    "mode": "reading", "attention": [], "attention_counts": {}, "improvements": 0,
                     "phase": "starting", "state": None, "warnings": [], "count": 0, "shots": [],
                     "blurry": [], "fps": 0.0, "features": {}, "elapsed_s": 0.0,
                     "ledger": {
@@ -634,8 +935,10 @@ def test_http():
                 status = json.loads(body)
                 assert status["phase"] == "running" and status["state"] == "captured"
                 assert status["count"] == 1 and status["shots"] == ["0001.jpg"]
-                assert status["warnings"] == ["blur"] and status["blurry"] == ["0001.jpg"]
-                assert status["features"] == {"sharpness": 2.0}
+                assert status["warnings"] == [] and status["blurry"] == ["0001.jpg"]
+                assert status["features"] == {
+                    "sharpness": 2.0, "hand_frac": 0.0, "book_fill": 1.0, "book_sides": 0.0,
+                }
                 code, body = request("GET", "/preview.jpg?v=1")
                 assert code == 200 and decode(body).shape == (8, 10, 3)
                 code, body = request("GET", "/thumb/0001.jpg")
@@ -700,6 +1003,14 @@ if __name__ == "__main__":
     test_pagenum_retake_saved()
     test_capture_and_recording()
     test_blurry_shots()
+    test_modes()
+    test_attention()
+    test_replace_with_better_candidate()
+    test_replace_previous_shot()
+    test_replace_restores_original_after_retries()
+    test_retake_discards_candidates()
+    test_visits_and_ledger_candidates()
+    test_visit_only_when_match_differs_from_last_shot()
     test_retake_saved()
     test_retake_during_save()
     test_recording_retake()

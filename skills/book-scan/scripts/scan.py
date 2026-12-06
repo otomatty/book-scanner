@@ -61,9 +61,9 @@ def jpeg_bytes(frame: np.ndarray, quality: int) -> bytes:
     return data.tobytes()
 
 
-def beep() -> None:
+def beep(frequency: int = 1200, duration: int = 120) -> None:
     try:
-        winsound.Beep(1200, 120)
+        winsound.Beep(frequency, duration)
     except RuntimeError:
         pass
 
@@ -74,17 +74,25 @@ class PendingShot:
     frame: np.ndarray
     small: np.ndarray
     info: dict
+    frame_index: int
+    replace: str | None = None
+
+
+@dataclass
+class PendingVisit:
+    name: str
 
 
 class Scanner:
     def __init__(
         self, book_dir: Path, *, record: bool = True, sound: bool = True,
-        pagenum_reader: pagenum.Reader | None = None, pagenum: bool = True,
+        pagenum_reader: pagenum.Reader | None = None, pagenum: bool = True, mode: str = "reading",
     ):
         self.book_dir = book_dir
         self.raw_dir = book_dir / "raw"
         self.record = record
         self.sound = sound
+        self.mode = mode
         self.changed = threading.Condition()
         # 保存時の submit と撮り直しを、同じ番号の再利用も含めて直列化する。
         self.shot_lock = threading.Lock()
@@ -97,10 +105,11 @@ class Scanner:
             "skipped", "skipped_messages", "read_ranges", "sessions",
         )}
         self.ledger_view["bookmark"] = None
-        try:
-            self._update_ledger(page_ledger.load(book_dir))
-        except (OSError, ValueError):
-            pass
+        self.ledger = None
+        self.config = None
+        self.ledger_candidates = []
+        self.feature_queue = deque()
+        self.feature_requested = set()
         self.pagenum_unread = 0
         self.stop_event = threading.Event()
         self.done = threading.Event()
@@ -112,11 +121,21 @@ class Scanner:
         self.detector = None
         self.state = None
         self.warnings = []
+        self.attention = []
+        self.attention_since = {}
+        self.attention_counts = Counter()
+        self.has_captured = False
         self.features = {}
         self.preview = None
         self.recent = deque()
         self.shots = []
         self.thumbs = {}
+        self.quality = {}
+        self.improved = []
+        self.candidates = 0
+        self.visits = []
+        self.last_visit = None
+        self.last_shot_name = None
         self.retaken = []
         self.notes = []
         self.states = Counter()
@@ -129,6 +148,11 @@ class Scanner:
         self.save_queue = deque()
         self.record_queue = deque()
         self.input_done = False
+        self.saves_done = False
+        try:
+            self._update_ledger(page_ledger.load(book_dir))
+        except (OSError, ValueError):
+            pass
 
     def stop(self, reason: str) -> None:
         with self.changed:
@@ -153,9 +177,40 @@ class Scanner:
 
     def _update_ledger(self, ledger: dict) -> None:
         derived = ledger["derived"]
+        config = self.config
+        names = [] if config is None else page_ledger.match_candidates(
+            ledger, span=config.ledger_span_pages, limit=config.ledger_candidates,
+        )
         with self.changed:
+            self.ledger = ledger
             self.ledger_view = {key: derived[key] for key in self.ledger_view}
+            self.ledger_candidates = names
+            if self.detector is not None:
+                self.detector.set_candidates(names)
+            if names and not self.input_done:
+                current = {Path(shot["file"]).stem for shot in self.shots}
+                for name in names:
+                    if name not in current and name not in self.feature_requested:
+                        self.feature_requested.add(name)
+                        self.feature_queue.append(name)
             self.changed.notify_all()
+
+    def _read_shot(self, name: str) -> np.ndarray | None:
+        # Windows でも日本語を含むパスから JPEG を読めるようにする。
+        try:
+            data = np.fromfile(self.raw_dir / f"{name}.jpg", dtype=np.uint8)
+            return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        except (OSError, cv2.error):
+            return None
+
+    def _load_features(self, names) -> None:
+        for name in names:
+            image = self._read_shot(name)
+            if image is None:
+                continue
+            features = detect.describe_page(detect.downscale(image), self.config)
+            with self.changed:
+                self.detector.add_known(name, features)
 
     def _ledger_status(self) -> dict:
         worker = self.pagenum_worker
@@ -177,15 +232,19 @@ class Scanner:
             fps = (len(recent) - 1) / span if span > 0 else 0.0
             recent_shots = self.shots[-12:][::-1]
             warnings = list(self.warnings)
-            if recent_shots and recent_shots[0]["blurry"] and "blur" not in warnings:
+            if self.mode == "batch" and recent_shots and recent_shots[0]["blurry"] and "blur" not in warnings:
                 warnings.append("blur")
             return {
+                "mode": self.mode,
                 "phase": self.phase,
                 "state": self.state,
                 "warnings": warnings,
+                "attention": list(self.attention),
+                "attention_counts": dict(self.attention_counts),
                 "count": len(self.shots),
                 "shots": [shot["file"] for shot in recent_shots],
                 "blurry": [shot["file"] for shot in recent_shots if shot["blurry"]],
+                "improvements": len(self.improved),
                 "fps": round(fps, 2),
                 "features": self.features,
                 "elapsed_s": round(elapsed, 3),
@@ -205,15 +264,21 @@ class Scanner:
                 warnings.append(f"{ledger['unread']} 枚のページ番号を撮影中に読み終えませんでした。処理のあとで確かめます")
             return {
                 "book": self.book_dir.name,
+                "mode": self.mode,
                 "session": self.session,
                 "shots": list(self.shots),
                 "blurry": blurry,
                 "count": len(self.shots),
                 "retaken": list(self.retaken),
+                "improved": list(self.improved),
+                "candidates": self.candidates,
+                "visits": list(self.visits),
                 "warnings": [*warnings, *ledger["messages"]],
                 "ledger": ledger,
                 "states": dict(self.states),
                 "warning_counts": dict(self.warning_counts),
+                "attention": list(self.attention),
+                "attention_counts": dict(self.attention_counts),
                 "frames": self.frames,
                 "fps": round(self.frames / elapsed, 2) if elapsed else 0.0,
                 "duration_s": round(elapsed, 3),
@@ -234,7 +299,7 @@ class Scanner:
         with self.changed:
             if self.phase != "running" or not (self.pending or self.shots):
                 return {"retaken": False, "count": len(self.shots)}, saved
-            # Detector.undo_last() refers to the latest decision, including a pending save.
+            # Detector.undo_last() は保存待ちも含め、最後に撮ったページを取り消す。
             if self.pending:
                 index = next(reversed(self.pending))
                 shot = self.pending.pop(index)
@@ -251,7 +316,21 @@ class Scanner:
                 self.shots.pop()
                 del self.thumbs[filename]
                 saved = filename
+            name = Path(filename).stem
+            remaining = [
+                item for item in self.save_queue
+                if not isinstance(item, PendingShot) or item.replace != name
+            ]
+            self.save_queue.clear()
+            self.save_queue.extend(remaining)
+            self.quality.pop(name, None)
             self.detector.undo_last()
+            if self.pending:
+                self.last_shot_name = f"{next(reversed(self.pending)):04d}"
+            elif self.shots:
+                self.last_shot_name = Path(self.shots[-1]["file"]).stem
+            else:
+                self.last_shot_name = None
             self.next_index = index
             self.retaken.append(filename)
             if self.record:
@@ -264,8 +343,15 @@ class Scanner:
     def run(self, source, detector, downscale, config) -> None:
         """Read from a context manager yielding an iterable of BGR frames."""
         workers = []
+        recorder = None
         try:
-            self.detector = detector
+            with self.changed:
+                self.config = config
+            if self.ledger is not None:
+                self._update_ledger(self.ledger)
+            with self.changed:
+                self.detector = detector
+                self.detector.set_candidates(self.ledger_candidates)
             self.next_index = capture.next_index(self.raw_dir)
             if self.pagenum_enabled:
                 worker = pagenum.PagenumWorker(
@@ -273,13 +359,19 @@ class Scanner:
                 )
                 with self.changed:
                     self.pagenum_worker = worker
-            jobs = [(self.save_queue, lambda items: self._save_shots(items, config))]
-            if self.record:
-                jobs.append((self.record_queue, lambda items: self._save_recording(items, config)))
+            jobs = [
+                (self.save_queue, lambda items: self._save_shots(items, config)),
+                (self.feature_queue, self._load_features),
+            ]
             for queue, write in jobs:
                 worker = threading.Thread(target=self._write, args=(queue, write))
                 worker.start()
                 workers.append(worker)
+            if self.record:
+                recorder = threading.Thread(
+                    target=self._write, args=(self.record_queue, lambda items: self._save_recording(items, config)),
+                )
+                recorder.start()
             if not self.stop_event.is_set():
                 with source as frames:
                     with self.changed:
@@ -305,7 +397,28 @@ class Scanner:
                 self.changed.notify_all()
             for worker in workers:
                 worker.join()
+            # 保存が終わるまで、録画に画質イベントを書き足せるようにする。
+            with self.changed:
+                self.saves_done = True
+                self.changed.notify_all()
+            if recorder is not None and recorder.ident is not None:
+                recorder.join()
             self.done.set()
+
+    def _update_attention(self, t: float) -> None:
+        active = set(self.warnings) & {"edge", "dark"}
+        if self.has_captured and self.state == "no_book" and not self.warnings:
+            active.add("lost")
+        self.attention_since = {name: self.attention_since.get(name, t) for name in sorted(active)}
+        attention = [
+            name for name, since in self.attention_since.items()
+            if t >= since + (self.config.attention_lost_s if name == "lost" else self.config.attention_s)
+        ]
+        new = set(attention) - set(self.attention)
+        self.attention = attention
+        self.attention_counts.update(new)
+        if new and self.sound and winsound is not None:
+            threading.Thread(target=beep, args=(600, 250), daemon=True).start()
 
     def _process(self, frame: np.ndarray, small: np.ndarray) -> None:
         with self.changed:
@@ -329,12 +442,26 @@ class Scanner:
                 if index > 9999:
                     raise RuntimeError("撮影番号が 9999 を超えました")
                 self.next_index += 1
-                info = {"file": f"{index:04d}.jpg", "t": t, "features": self.features}
-                shot = PendingShot(index, frame, small, info)
+                self.last_shot_name = f"{index:04d}"
+                info = {"file": f"{self.last_shot_name}.jpg", "t": t, "features": self.features}
+                self.detector.bind_last(self.last_shot_name)
+                shot = PendingShot(index, frame, small, info, self.frames)
                 self.pending[index] = shot
                 self.save_queue.append(shot)
+                self.has_captured = True
+                self.last_visit = None
+            if decision.state == "same_page" and decision.match not in (None, self.last_shot_name):
+                if self.last_visit is None or self.last_visit.name != decision.match:
+                    self.last_visit = PendingVisit(decision.match)
+                    self.save_queue.append(self.last_visit)
+            if decision.candidate is not None:
+                name = decision.candidate
+                info = {"file": f"{name}.jpg", "t": t, "features": self.features}
+                self.save_queue.append(PendingShot(int(name), frame, small, info, self.frames, replace=name))
+                self.candidates += 1
+            self._update_attention(t)
             if self.record:
-                self._queue_record_frame(small, {
+                entry = {
                     "i": self.frames,
                     "t": t,
                     "file": f"{self.frames:06d}.jpg",
@@ -342,19 +469,22 @@ class Scanner:
                     "capture": bool(decision.capture),
                     "warnings": self.warnings,
                     "features": self.features,
-                })
+                }
+                if decision.candidate is not None:
+                    entry["candidate"] = decision.candidate
+                self._queue_record_frame(small, entry)
             self.changed.notify_all()
 
     def _queue_record_frame(self, small: np.ndarray, entry: dict) -> None:
         if len(self.record_queue) >= RECORD_QUEUE_SIZE:
-            # 撮影フレームと操作イベントは再生に必要なのでキューに残す。
+            # 撮影・候補のフレームとイベントは再生に必要なのでキューに残す。
             for index, (_, queued) in enumerate(self.record_queue):
-                if queued.get("capture") is False:
+                if queued.get("capture") is False and "candidate" not in queued:
                     del self.record_queue[index]
                     self.record_dropped += 1
                     break
             else:
-                if not entry["capture"]:
+                if not entry["capture"] and "candidate" not in entry:
                     self.record_dropped += 1
                     return
         self.record_queue.append((small, entry))
@@ -363,7 +493,9 @@ class Scanner:
         def items():
             while True:
                 with self.changed:
-                    self.changed.wait_for(lambda: queue or self.input_done)
+                    self.changed.wait_for(
+                        lambda: queue or (self.saves_done if queue is self.record_queue else self.input_done)
+                    )
                     if not queue:
                         return
                     item = queue.popleft()
@@ -376,22 +508,26 @@ class Scanner:
 
     def _save_shots(self, items, config) -> None:
         for shot in items:
+            if isinstance(shot, PendingVisit):
+                self._save_visit(shot)
+                continue
+            if shot.replace is not None:
+                self._save_candidate(shot, config)
+                continue
             with self.changed:
                 if self.pending.get(shot.index) is not shot:
                     continue
             blur = round(detect.blur_score(shot.frame), 3)
             shot.info["blur"] = blur
             shot.info["blurry"] = blur > config.blur_max
+            shot.info["quality"] = quality = detect.shot_quality(blur, shot.info["features"], config)
             self.raw_dir.mkdir(parents=True, exist_ok=True)
             fd, name = tempfile.mkstemp(suffix=".tmp", dir=self.raw_dir)
             os.close(fd)
             temporary = Path(name)
             try:
                 capture.save_jpeg(shot.frame, temporary)
-                height, width = shot.small.shape[:2]
-                thumb = cv2.resize(shot.small, (240, max(1, round(240 * height / width))),
-                                   interpolation=cv2.INTER_AREA)
-                thumbnail = jpeg_bytes(thumb, 80)
+                thumbnail = self._thumbnail(shot.small)
                 with self.shot_lock:
                     with self.changed:
                         if self.pending.get(shot.index) is not shot:
@@ -410,22 +546,167 @@ class Scanner:
                                 index += 1
                             else:
                                 break
+                        del self.pending[shot.index]
                         if filename != shot.info["file"]:
                             self.notes.append(
                                 f"撮影番号が重複したため {shot.info['file']} を {filename} に変更しました"
                             )
-                            shot.info["file"] = filename
+                            self._renumber_shots(shot, index)
                         self.next_index = max(self.next_index, index + 1)
-                        del self.pending[shot.index]
                         self.shots.append(shot.info)
                         self.thumbs[filename] = thumbnail
+                        name = f"{index:04d}"
+                        self.quality[name] = quality
+                        self.detector.set_needs_better(name, not quality["good"])
+                        self._record_quality(shot, name, blur, quality, replaced=False)
                         self.changed.notify_all()
                     if self.pagenum_worker is not None:
                         self.pagenum_worker.submit(Path(filename).stem)
-                if self.sound and winsound is not None:
+                if self.mode == "batch" and self.sound and winsound is not None:
                     threading.Thread(target=beep, daemon=True).start()
             finally:
                 temporary.unlink(missing_ok=True)
+
+    def _renumber_shots(self, shot: PendingShot, index: int) -> None:
+        # 後続の保存待ちと名前が重なるときは、後ろから付け替える。
+        renumbered = [(shot, index)]
+        for pending in self.pending.values():
+            if pending.index > index:
+                break
+            index += 1
+            renumbered.append((pending, index))
+        names = {}
+        for pending, new_index in reversed(renumbered):
+            old, new = f"{pending.index:04d}", f"{new_index:04d}"
+            self.detector.rebind(old, new)
+            names[old] = new
+            pending.index = new_index
+            pending.info["file"] = f"{new}.jpg"
+        self.last_shot_name = names.get(self.last_shot_name, self.last_shot_name)
+        self.pending = {pending.index: pending for pending in self.pending.values()}
+        self.next_index = max(self.next_index, index + 1)
+        for item in self.save_queue:
+            if isinstance(item, PendingVisit):
+                item.name = names.get(item.name, item.name)
+            elif item.replace in names:
+                item.replace = names[item.replace]
+                item.index = int(item.replace)
+                item.info["file"] = f"{item.replace}.jpg"
+
+    def _save_visit(self, visit: PendingVisit) -> None:
+        try:
+            data = page_ledger.record_visit(self.book_dir, visit.name, session=self.session)
+        except (ValueError, OSError):
+            with self.changed:
+                if self.last_visit is visit:
+                    self.last_visit = None
+            return
+        self._update_ledger(data)
+        with self.changed:
+            if not self.visits or self.visits[-1] != visit.name:
+                self.visits.append(visit.name)
+
+    @staticmethod
+    def _thumbnail(small: np.ndarray) -> bytes:
+        height, width = small.shape[:2]
+        thumb = cv2.resize(small, (240, max(1, round(240 * height / width))), interpolation=cv2.INTER_AREA)
+        return jpeg_bytes(thumb, 80)
+
+    def _record_quality(self, shot, name, blur, quality, *, replaced: bool) -> None:
+        if self.record:
+            self.record_queue.append((None, {
+                "event": "quality", "i": shot.frame_index, "shot": name,
+                "blur": blur, "score": quality["score"], "replaced": replaced,
+            }))
+            self.changed.notify_all()
+
+    def _save_candidate(self, shot: PendingShot, config) -> None:
+        name = shot.replace
+        filename = f"{name}.jpg"
+        destination = self.raw_dir / filename
+        if not destination.is_file():
+            return
+        blur = round(detect.blur_score(shot.frame), 3)
+        quality = detect.shot_quality(blur, shot.info["features"], config)
+        with self.changed:
+            old = self.quality.get(name)
+        if old is None:
+            image = self._read_shot(name)
+            if image is None:
+                with self.changed:
+                    self._record_quality(shot, name, blur, quality, replaced=False)
+                return
+            features, _, _ = detect.frame_features(detect.downscale(image), config)
+            old = detect.shot_quality(detect.blur_score(image), features, config)
+            with self.changed:
+                if destination.is_file():
+                    self.quality[name] = old
+
+        replaced = False
+        if detect.better(quality, old, config):
+            replaced = self._replace_candidate(shot, destination, blur, quality, old, config)
+        with self.changed:
+            self._record_quality(shot, name, blur, quality, replaced=replaced)
+
+    @staticmethod
+    def _replace_with_retry(source: Path, destination: Path) -> None:
+        # Windows でページ番号の読み取り中にファイルが開かれていることがある。
+        for attempt in range(5):
+            try:
+                os.replace(source, destination)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+
+    def _replace_candidate(self, shot, destination, blur, quality, old, config) -> bool:
+        fd, temporary_name = tempfile.mkstemp(suffix=".tmp", dir=self.raw_dir)
+        os.close(fd)
+        temporary = Path(temporary_name)
+        try:
+            capture.save_jpeg(shot.frame, temporary)
+            thumbnail = self._thumbnail(shot.small)
+            with self.shot_lock:
+                if not destination.is_file():
+                    return False
+                archive = None
+                try:
+                    if config.keep_replaced:
+                        directory = self.raw_dir / "_replaced"
+                        directory.mkdir(exist_ok=True)
+                        number = 1
+                        backup = directory / f"{shot.replace}-{number}.jpg"
+                        while backup.exists():
+                            number += 1
+                            backup = directory / f"{shot.replace}-{number}.jpg"
+                        self._replace_with_retry(destination, backup)
+                        archive = backup
+                    self._replace_with_retry(temporary, destination)
+                except OSError:
+                    if archive is not None:
+                        self._replace_with_retry(archive, destination)
+                    return False
+                # ページ番号は引き継ぎ、補正と OCR は次の process.py で画像の sha256 の違いからやり直す。
+                filename = destination.name
+                with self.changed:
+                    for info in self.shots:
+                        if info["file"] == filename:
+                            info.update(blur=blur, blurry=blur > config.blur_max, quality=quality,
+                                        improved=info.get("improved", 0) + 1)
+                            break
+                    self.thumbs[filename] = thumbnail
+                    self.improved.append({
+                        "file": filename, "from": old["score"], "to": quality["score"],
+                        "blur_from": old["blur"], "blur_to": quality["blur"],
+                        "replaced": archive.relative_to(self.book_dir).as_posix() if archive is not None else None,
+                    })
+                    self.quality[shot.replace] = quality
+                    self.detector.set_needs_better(shot.replace, not quality["good"])
+                    self.changed.notify_all()
+                return True
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _save_recording(self, items, config) -> None:
         stamp = datetime.now()
@@ -455,7 +736,7 @@ def camera_frames():
 
 def make_server(scanner: Scanner, port: int) -> ThreadingHTTPServer:
     token = secrets.token_urlsafe()
-    page = PAGE_HTML.replace("__SCAN_TOKEN__", token).encode("utf-8")
+    page = PAGE_HTML.replace("__SCAN_TOKEN__", token).replace("__SCAN_MODE__", scanner.mode).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -560,6 +841,7 @@ PAGE_HTML = """<!doctype html>
                  border: .45rem solid #97f0bb; opacity: 0; }
   .view.flash::after { animation: flash .35s ease-out; }
   @keyframes flash { from { opacity: 1; } to { opacity: 0; } }
+  body[data-mode="reading"] .view::after { border-width: .15rem; border-color: #97f0bb66; }
   .readout { margin-top: .85rem; font-variant-numeric: tabular-nums; }
   #state { border: 1px solid currentColor; border-radius: .4rem; padding: .25rem .55rem; color: #c4cdd7; }
   #state[data-state="no_book"] { color: #bac5db; }
@@ -578,7 +860,7 @@ PAGE_HTML = """<!doctype html>
   figcaption { margin-top: .25rem; color: #b7c0ca; font-size: .8rem; }
 </style>
 </head>
-<body>
+<body data-mode="__SCAN_MODE__">
 <header>
   <h1>書籍スキャン</h1>
   <div class="controls">
@@ -612,6 +894,12 @@ const warningLabels = {
   dark: "照明が暗い", hand: "手が写っています", blur: "直前のページがぼけています。撮り直してください",
   edge: "本が画面の端にかかっています"
 };
+const attentionLabels = {
+  edge: "本が画面の端にかかっています。本を内側に動かしてください",
+  dark: "照明が暗すぎます",
+  lost: "本が見えません。続けるときは本をカメラの下に置いてください"
+};
+const reading = document.body.dataset.mode === "reading";
 const el = id => document.getElementById(id);
 const view = el("view"), placeholder = el("placeholder");
 let preview = el("preview"), previewPending = false;
@@ -619,6 +907,7 @@ const state = el("state"), count = el("count"), fps = el("fps"), warnings = el("
 const thumbs = el("thumbs"), stop = el("stop"), retake = el("retake"), audio = el("audio");
 const error = el("error");
 let sound, previousCount = 0, previousShots = "", stopped = false;
+let previousAttentionCounts = {};
 let actionPending = false, actionVersion = 0, flashTimer;
 let pollFailures = 0;
 
@@ -645,14 +934,18 @@ function signalShot() {
     view.classList.add("flash");
     flashTimer = setTimeout(() => view.classList.remove("flash"), 350);
   });
+  if (!reading) playTone(1200, .12);
+}
+
+function playTone(frequency, duration) {
   if (sound?.state !== "running") return;
   const tone = sound.createOscillator();
   const gain = sound.createGain();
-  tone.frequency.value = 1200;
+  tone.frequency.value = frequency;
   gain.gain.value = 0.1;
   tone.connect(gain).connect(sound.destination);
   tone.start();
-  tone.stop(sound.currentTime + .12);
+  tone.stop(sound.currentTime + duration);
 }
 
 function finish() {
@@ -664,8 +957,8 @@ function finish() {
   if (preview.hidden) placeholder.textContent = "停止しました";
 }
 
-function updateThumbnails(names, blurryNames) {
-  const key = JSON.stringify([names, blurryNames]);
+function updateThumbnails(names, blurryNames, improvements) {
+  const key = JSON.stringify([names, blurryNames, improvements]);
   if (key === previousShots) return;
   previousShots = key;
   thumbs.replaceChildren(...names.map(name => {
@@ -695,16 +988,25 @@ async function poll() {
     pollFailures = 0;
     if (stopped || version !== actionVersion) return;
     count.textContent = status.count + " 枚";
-    updateThumbnails(status.shots, status.blurry);
+    updateThumbnails(status.shots, reading ? [] : status.blurry, status.improvements);
     if (status.phase === "stopping") {
       finish();
       return;
     }
-    state.textContent = states[status.state] ?? "準備中";
-    state.dataset.state = status.state ?? "";
+    const displayState = reading && status.state === "hand" ? "settling" : status.state;
+    state.textContent = states[displayState] ?? "準備中";
+    state.dataset.state = displayState ?? "";
     fps.textContent = status.phase === "running" ? status.fps.toFixed(1) + " fps" : "";
-    const labels = status.warnings.map(warning => warningLabels[warning] ?? warning);
+    const labels = reading
+      ? status.attention.map(warning => attentionLabels[warning])
+      : [...status.warnings.filter(warning => !status.attention.includes(warning))
+          .map(warning => warningLabels[warning] ?? warning),
+         ...status.attention.map(warning => attentionLabels[warning])];
     warnings.textContent = labels.length ? "警告 " + labels.join("、") : "";
+    if (status.attention.some(name => status.attention_counts[name] > (previousAttentionCounts[name] ?? 0))) {
+      playTone(600, .25);
+    }
+    previousAttentionCounts = status.attention_counts ?? {};
     retake.disabled = actionPending || status.phase !== "running";
     if (status.count > previousCount) signalShot();
     previousCount = status.count;
@@ -780,6 +1082,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8766, help="待ち受けるポート（既定: 8766）")
     parser.add_argument("--no-browser", action="store_true", help="ブラウザを開かない")
     parser.add_argument("--config", type=Path, help="めくり検知の設定ファイル")
+    parser.add_argument(
+        "--mode", choices=("reading", "batch"), default="reading",
+        help="reading は読みながら撮る（撮れた音と、ぼけ・手の警告を出さない）、batch はまとめて撮る（今までの動作）",
+    )
     parser.add_argument("--no-record", action="store_true", help="縮小映像と判定を録画しない")
     parser.add_argument("--max-seconds", type=float, help="起動から指定した秒数で停止する")
     args = parser.parse_args(argv)
@@ -791,7 +1097,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> int:
-    scanner = Scanner(cli.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record)
+    scanner = Scanner(cli.resolve_books_dir(args.books_dir) / args.book, record=not args.no_record, mode=args.mode)
     with capture.book_lock(scanner.book_dir):
         return _run_locked(scanner, args)
 
