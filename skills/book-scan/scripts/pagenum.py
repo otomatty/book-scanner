@@ -90,6 +90,13 @@ def _failed(reason: str) -> dict:
 
 
 class LlmReader:
+    def __init__(
+        self, *, usage_path: Path | None = None, effort: str | None = "low", max_output_tokens: int = 2048,
+    ):
+        self.usage_path = usage_path
+        self.effort = effort
+        self.max_output_tokens = max_output_tokens
+
     def read(self, bands: list[Band]) -> dict[str, dict]:
         try:
             import llm
@@ -110,7 +117,8 @@ class LlmReader:
         try:
             result = llm.call_json(
                 prompt=prompt, images=[encode_band(band) for band in bands], schema=SCHEMA,
-                system=SYSTEM, purpose="pagenum", max_output_tokens=512, timeout_s=60.0,
+                system=SYSTEM, purpose="pagenum", usage_path=self.usage_path, effort=self.effort,
+                max_output_tokens=self.max_output_tokens, timeout_s=60.0,
             )
         except getattr(llm, "LlmUnavailable", ()) as exc:
             raise ReaderUnavailable(cli.safe_message(exc)) from exc
@@ -200,7 +208,7 @@ class PagenumWorker:
         session: str | None = None,
     ):
         self.book_dir = book_dir
-        self.reader = LlmReader() if reader is None else reader
+        self.reader = LlmReader(usage_path=book_dir / "usage.jsonl") if reader is None else reader
         self.on_update = on_update
         self.session = session
         self.unavailable: str | None = None
@@ -296,7 +304,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     book_dir = cli.resolve_books_dir(args.books_dir) / args.book
-    reader = LlmReader()
+    reader = LlmReader(usage_path=book_dir / "usage.jsonl")
     unavailable = None
     readings = {}
     failed = []
