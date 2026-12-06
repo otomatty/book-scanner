@@ -139,6 +139,22 @@ function frame(content, shelf = false) {
   </main>`;
 }
 
+const stepNames = {
+  correct: "補正", ocr: "OCR", rebuild: "再現", refine: "見た目の補正", ledger: "台帳",
+  issues: "確認一覧", export: "PDF", markdown: "Markdown",
+};
+
+function processingNote(processing) {
+  if (!processing) return "";
+  if (processing.running) {
+    const previous = processing.last_error
+      ? ` <small title="${escape(processing.last_error)}">（前回: 止まりました）</small>` : "";
+    return `<p class="processing-note">いま: ${escape(stepNames[processing.step] ?? processing.step ?? "準備")}${previous}</p>`;
+  }
+  if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
+  return "";
+}
+
 function readButton(item) {
   return button("read", item.has_shots ? "続きを読む" : "読み始める", "primary", item.id);
 }
@@ -154,11 +170,13 @@ function shelfCard(item) {
   const unclosed = item.unclosed;
   return `<article class="shelf-item">
     <div class="book-title"><span class="book-spine" aria-hidden="true">${escape(item.title.slice(0, 1))}</span>
-      <div><h2>${escape(item.title)}</h2><p>栞 ${pageLabel(bookmark?.label)}
+      <div><h2>${escape(item.title)}${item.finalize_pending ? ' <small class="running">仕上げ待ち</small>' : ""}</h2><p>栞 ${pageLabel(bookmark?.label)}
         ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
         ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
     <div class="book-progress">${progress}</div>
-    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}${label === "処理の残り" && item.processing?.running
+      ? ' <small class="running">処理中</small>' : ""}${label === "処理の残り" && item.pending_shots
+      ? ` <small>中断 ${item.pending_shots} 枚</small>` : ""}</dd></div>`).join("")}</dl>
     ${unclosed ? link(hash("close", item.id, unclosed.session),
       `前回（${dateLabel(unclosed.ended_at || unclosed.started_at)}）の読み終えをまだ見ていません`, "button plain unclosed") : ""}
     <div class="actions">${readButton(item)}${link(hash("book", item.id), "1 冊の全体", "button plain")}</div>
@@ -208,7 +226,7 @@ function closeView(item) {
       <div class="close-row ${item.missing.length ? "gap-row" : ""}"><h2>抜けの疑い</h2><div>${missing}</div></div>
       <div class="close-row"><h2>未読</h2><div><strong>${escape(item.skipped.join("、") || "なし")}</strong><p>拾い読みで飛ばした範囲。読んだときに撮れる</p></div></div>
       <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p></div></div>
-      <div class="close-row"><h2>処理の残り</h2><strong>${item.processing_left} ページ</strong></div>
+      <div class="close-row"><h2>処理の残り</h2><div><strong>${item.processing_left} ページ</strong>${processingNote(item.processing)}</div></div>
     </div>
     <footer class="close-footer"><div><b>エージェントへの要約</b><p>${escape(item.summary)}</p></div>
       ${button("close", "本を閉じる", "primary", item.book)}</footer>

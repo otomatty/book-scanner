@@ -129,6 +129,8 @@ progress::-moz-progress-bar { border-radius: 4px; background: var(--accent); }
 .book-counts > div { display: flex; justify-content: space-between; gap: .4rem; border-bottom: 1px solid var(--line); padding: 5px 0; }
 .book-counts dt { color: var(--muted); font-size: .82rem; }
 .book-counts dd { font-weight: 700; font-variant-numeric: tabular-nums; }
+.book-counts .running { color: var(--muted); font-size: .72rem; font-weight: 400; }
+.processing-note { color: var(--muted); }
 
 dialog {
   max-width: calc(100vw - 2rem);
