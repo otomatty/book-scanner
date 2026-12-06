@@ -44,6 +44,7 @@ ATTENTION = {
     "dark": (10, "照明が暗い", "本に照明を当ててください"),
     "no_book": (20, "カメラが本を見失いました", "本をマットの中央に戻してください"),
 }
+SHUTDOWN_STOP_TIMEOUT = 30
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
@@ -607,58 +608,71 @@ class App:
         return {"closed": True}
 
     def stop(self, reason="button", *, allow_idle=False, timeout=None):
-        with self.mutations:
-            reading = self.active
-            if reading is None:
-                if allow_idle:
-                    return None
-                raise ValueError("読書中の本がありません")
-            scanner = reading.scanner
-            path = scanner.book_dir
-            self.stopping = True
+        if timeout is None:
+            with self.mutations:
+                return self._stop_locked(reason, allow_idle, None)
+        started = time.perf_counter()
+        if not self.mutations.acquire(timeout=timeout):
+            if _SAVE_UNFINISHED not in self.warnings:
+                self.warnings.append(_SAVE_UNFINISHED)
+            raise RuntimeError(_SAVE_UNFINISHED)
+        try:
+            return self._stop_locked(reason, allow_idle, max(0.0, timeout - (time.perf_counter() - started)))
+        finally:
+            self.mutations.release()
+
+    def _stop_locked(self, reason, allow_idle, timeout):
+        reading = self.active
+        if reading is None:
+            if allow_idle:
+                return None
+            raise ValueError("読書中の本がありません")
+        scanner = reading.scanner
+        path = scanner.book_dir
+        self.stopping = True
+        try:
+            elapsed_reading = time.perf_counter() - reading.reading_started
+            scanner.stop(reason)
+            if not scanner.done.wait(timeout):
+                self.warnings.append(_SAVE_UNFINISHED)
+                raise RuntimeError(_SAVE_UNFINISHED)
+            if reading.thread is not None:
+                reading.thread.join()
+            ended_at = timestamp()
+            scanner._close_pagenum()
+            summary = scanner.summary()
+            self.warnings.extend(summary["warnings"])
+            log = {
+                "step": "scan", "ok": scanner.error is None, "failed": [],
+                "elapsed_s": round(time.perf_counter() - reading.started, 3), **summary,
+            }
+            if scanner.error is not None:
+                error = f"撮影を完了できませんでした（{cli.safe_message(scanner.error)}）"
+                log["error"] = self.error = error
+                log["failed"] = [cli.failure(f"{n:04d}", error) for n in sorted(scanner.pending)]
             try:
-                elapsed_reading = time.perf_counter() - reading.reading_started
-                scanner.stop(reason)
-                if not scanner.done.wait(timeout):
-                    self.warnings.append(_SAVE_UNFINISHED)
-                    raise RuntimeError(_SAVE_UNFINISHED)
-                if reading.thread is not None:
-                    reading.thread.join()
-                ended_at = timestamp()
-                scanner._close_pagenum()
-                summary = scanner.summary()
-                self.warnings.extend(summary["warnings"])
-                log = {
-                    "step": "scan", "ok": scanner.error is None, "failed": [],
-                    "elapsed_s": round(time.perf_counter() - reading.started, 3), **summary,
-                }
-                if scanner.error is not None:
-                    error = f"撮影を完了できませんでした（{cli.safe_message(scanner.error)}）"
-                    log["error"] = self.error = error
-                    log["failed"] = [cli.failure(f"{n:04d}", error) for n in sorted(scanner.pending)]
-                try:
-                    with (path / "scan_log.jsonl").open("a", encoding="utf-8", newline="\n") as file:
-                        file.write(scan.json_text(log) + "\n")
-                except OSError as exc:
-                    self.warnings.append(f"scan_log.jsonl に書けませんでした（{cli.safe_message(exc)}）")
-                history, entry = self._history_entry(path, scanner.session)
-                entry["reading_s"] = (reading_seconds(entry) or 0) + elapsed_reading
-                entry["ended_at"] = ended_at
-                write_json(path / "reading.json", {"sessions": history})
-                book = Book(path, history)
-                data = book.close_data(entry)
-                row = {key: data[key] for key in ("book", "session", "pages", "first_label", "last_label",
-                                                 "skipped", "closed", "processing_left")}
-                row.update(shots=summary["count"],
-                           missing=[gap["label"] for gap in book.derived["missing"]])
-                self.sessions.append(row)
-                return data
-            finally:
-                thread = reading.thread
-                if scanner.done.is_set() and thread is not None and not thread.is_alive():
-                    self.active = None
-                    self.stopping = False
-                    reading.lock.__exit__(None, None, None)
+                with (path / "scan_log.jsonl").open("a", encoding="utf-8", newline="\n") as file:
+                    file.write(scan.json_text(log) + "\n")
+            except OSError as exc:
+                self.warnings.append(f"scan_log.jsonl に書けませんでした（{cli.safe_message(exc)}）")
+            history, entry = self._history_entry(path, scanner.session)
+            entry["reading_s"] = (reading_seconds(entry) or 0) + elapsed_reading
+            entry["ended_at"] = ended_at
+            write_json(path / "reading.json", {"sessions": history})
+            book = Book(path, history)
+            data = book.close_data(entry)
+            row = {key: data[key] for key in ("book", "session", "pages", "first_label", "last_label",
+                                             "skipped", "closed", "processing_left")}
+            row.update(shots=summary["count"],
+                       missing=[gap["label"] for gap in book.derived["missing"]])
+            self.sessions.append(row)
+            return data
+        finally:
+            thread = reading.thread
+            if scanner.done.is_set() and thread is not None and not thread.is_alive():
+                self.active = None
+                self.stopping = False
+                reading.lock.__exit__(None, None, None)
 
     def quit(self, reason):
         if not self.finished.is_set():
@@ -668,7 +682,7 @@ class App:
     def shutdown(self):
         # 開きかけのセッションは quit を見てロックを解放する。保存が戻らなければロックは残す。
         try:
-            self.stop(self.stopped_by, allow_idle=True, timeout=30)
+            self.stop(self.stopped_by, allow_idle=True, timeout=SHUTDOWN_STOP_TIMEOUT)
         except RuntimeError as exc:
             if str(exc) != _SAVE_UNFINISHED:
                 raise
@@ -812,7 +826,7 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             elif path == "/api/reading/start":
                 result = app.start(data.get("book"), data.get("mode"))
             elif path == "/api/reading/stop":
-                result = app.stop()
+                result = app.stop(timeout=60)
             elif path == "/api/close/done":
                 result = app.close_done(data.get("book"), data.get("session"))
             elif path == "/api/quit":
