@@ -1,0 +1,912 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "opencv-python",
+#   "numpy",
+#   "cv2-enumerate-cameras",
+# ]
+# ///
+"""本棚から読書を始め、撮影とページの台帳をローカル画面で見る。"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import capture
+import cli
+import detect
+import ledger
+import scan
+
+UI_DIR = Path(__file__).with_name("app_ui")
+MAX_JSON_BYTES = 64 * 1024
+CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+ATTENTION = {
+    "edge": (10, "本が画面の端にかかっています", "本をマットの中央に寄せてください"),
+    "dark": (10, "照明が暗い", "本に照明を当ててください"),
+    "no_book": (20, "カメラが本を見失いました", "本をマットの中央に戻してください"),
+}
+
+
+class Attention:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.seen_book = False
+        self.since = {}
+
+    def update(self, status: dict):
+        if "attention" in status:
+            return status.get("attention")
+        state = status.get("state")
+        if state is not None and state not in {"dark", "no_book"}:
+            self.seen_book = True
+        conditions = {
+            "dark": state == "dark",
+            "edge": "edge" in (status.get("warnings") or []),
+            "no_book": self.seen_book and state == "no_book",
+        }
+        now = self.clock()
+        notice = None
+        for code, (delay, title, instruction) in ATTENTION.items():
+            if not conditions[code]:
+                self.since.pop(code, None)
+            elif now - self.since.setdefault(code, now) >= delay and notice is None:
+                notice = {"code": code, "title": title, "instruction": instruction}
+        return notice
+
+
+class CameraHub:
+    """カメラを一つのスレッドで開き、撮影中だけフレームを引き渡す。"""
+
+    def __init__(self, factory=None):
+        self.factory = factory or capture.Camera
+        self.changed = threading.Condition()
+        self.latest = None
+        self.sequence = 0
+        self.consumed = None
+        self.state = "opening"
+        self.error = None
+        self.thread = None
+        self.closing = False
+
+    def open(self, quitting):
+        with self.changed:
+            if self.thread is None or self.state == "error":
+                self.state, self.error, self.latest = "opening", None, None
+                self.thread = threading.Thread(target=self._read, daemon=True)
+                self.thread.start()
+            while self.state == "opening" and not quitting.is_set():
+                self.changed.wait(0.1)
+            if quitting.is_set():
+                raise RuntimeError("画面を終了しています")
+            if self.error is not None:
+                raise self.error
+
+    def _read(self):
+        try:
+            with self.factory() as camera:
+                camera.wait_until_settled()
+                with self.changed:
+                    self.state = "ready"
+                    self.changed.notify_all()
+                while True:
+                    with self.changed:
+                        self.changed.wait_for(lambda: self.closing or self.consumed is None
+                                              or self.consumed == self.sequence)
+                        if self.closing:
+                            return
+                    frame = camera.read()
+                    with self.changed:
+                        self.latest = frame
+                        self.sequence += 1
+                        self.changed.notify_all()
+        except Exception as exc:
+            with self.changed:
+                self.error = exc
+                self.state = "error"
+                self.changed.notify_all()
+
+    def _frames(self, stop, sequence):
+        while not stop.is_set():
+            with self.changed:
+                self.changed.wait_for(
+                    lambda: stop.is_set() or self.closing or self.error is not None
+                    or sequence != self.sequence,
+                    timeout=0.1,
+                )
+                if stop.is_set() or self.closing:
+                    return
+                if self.error is not None:
+                    raise self.error
+                if sequence == self.sequence:
+                    continue
+                sequence, frame = self.sequence, self.latest
+                self.consumed = sequence
+                self.changed.notify_all()
+            yield frame
+
+    @contextmanager
+    def source(self, stop):
+        with self.changed:
+            sequence = self.consumed = self.sequence
+        try:
+            yield self._frames(stop, sequence)
+        finally:
+            with self.changed:
+                self.consumed = None
+                self.changed.notify_all()
+
+    def close(self):
+        with self.changed:
+            self.closing = True
+            self.changed.notify_all()
+        if self.thread is not None:
+            # カメラのドライバー内で読み取りが止まっても画面は終了できる。
+            self.thread.join(timeout=1)
+
+
+def timestamp():
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def date_id():
+    return datetime.now().strftime("book-%Y%m%d")
+
+
+def read_json(path, default):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return default
+    return data if type(data) is type(default) else default
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        temporary.write_text(scan.json_text(data) + "\n", encoding="utf-8", newline="\n")
+        for attempt in range(4):
+            try:
+                temporary.replace(path)
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                # Windows では読み取り中のファイルを一時的に置き換えられない。
+                time.sleep(.05)
+            else:
+                break
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def mtime(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def session_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def reading_seconds(entry):
+    seconds = entry.get("reading_s")
+    if type(seconds) in (int, float):
+        try:
+            seconds = float(seconds)
+        except OverflowError:
+            pass
+        else:
+            if 0 <= seconds < math.inf:
+                return seconds
+    started, ended = (session_time(entry.get(key)) for key in ("started_at", "ended_at"))
+    return max(0, ended - started) if None not in (started, ended) else None
+
+
+def session_group(derived, session):
+    if not session:
+        return {}
+    return next((row for row in derived.get("sessions", []) if row["session"] == session), {})
+
+
+def label_range(first, last):
+    if first is None:
+        return None
+    return f"p.{first}" if first == last else f"p.{first}–{last}"
+
+
+@dataclass
+class Book:
+    path: Path
+    reading: list
+    meta: dict = field(init=False)
+    derived: dict = field(init=False)
+    review: set = field(init=False)
+    processing: set = field(init=False)
+
+    def __post_init__(self):
+        self.meta = read_json(self.path / "book.json", {})
+        self.derived = ledger.load(self.path)["derived"]
+        report = read_json(self.path / "review" / "issues.json", {})
+        pages = report.get("pages")
+        self.review = {
+            row["page"] for row in (pages if isinstance(pages, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("page"), str) and row.get("items")
+        }
+        self.processing = set()
+        for page in self.derived["pages"]:
+            name = page["page"]
+            html = mtime(self.path / "html" / f"{name}.html")
+            png = mtime(self.path / "pages" / f"{name}.png")
+            if html is None or (png is not None and html < png):
+                self.processing.add(name)
+
+    @property
+    def title(self):
+        title = self.meta.get("title")
+        return title if isinstance(title, str) and title else self.path.name
+
+    @property
+    def total(self):
+        total = self.meta.get("total_pages")
+        return total if type(total) is int and total >= 1 else None
+
+    def shelf_item(self, active_session):
+        numbers = {(page["numbering"], page["number"]) for page in self.derived["pages"]
+                   if page["label"] is not None}
+        pages = len(numbers) + sum(page["label"] is None for page in self.derived["pages"])
+        times = [session_time(row["session"]) for row in self.derived["sessions"]]
+        last = max((value for value in times if value is not None), default=None)
+        if last is None:
+            modified = mtime(self.path / "ledger.json")
+            last = modified / 1e9 if modified is not None else None
+        last_read = datetime.fromtimestamp(last).astimezone().isoformat() if last is not None else None
+        unclosed = next((row for row in reversed(self.reading)
+                         if not row.get("closed") and row["session"] != active_session), None)
+        skipped = self.derived["skipped"]
+        if self.total is None:
+            unread = sum(gap["count"] for gap in skipped)
+        else:
+            last_numbers = {kind: max((number for series, number in numbers if series == kind), default=0)
+                            for kind in ("arabic", "roman")}
+            bookmark = self.derived["bookmark"]
+            if bookmark and bookmark["label"] is not None:
+                number, kind = ledger.parse_page_number(bookmark["label"])
+                last_numbers[kind] = number
+            unread = sum(max(0, min(gap["last"], last_numbers[gap["numbering"]]) - gap["first"] + 1)
+                         for gap in skipped)
+        has_shots = bool(self.derived["sessions"]) or any(
+            path.is_file() and scan.SHOT_NAME.fullmatch(path.name)
+            for path in (self.path / "raw").glob("*.jpg")
+        )
+        return {
+            "id": self.path.name, "title": self.title, "total_pages": self.total,
+            "bookmark": self.derived["bookmark"], "last_read": last_read, "pages": pages,
+            "percent": min(100, round(100 * pages / self.total)) if self.total else None,
+            "has_shots": has_shots, "unread": unread,
+            "missing": sum(gap["count"] for gap in self.derived["missing"]),
+            "processing_left": len(self.processing), "review": len(self.review), "unclosed": unclosed,
+        }
+
+    def close_data(self, entry):
+        group = session_group(self.derived, entry["session"])
+        shots = set(group.get("shots", []))
+        missing = [gap for gap in self.derived["missing"]
+                   if shots.intersection((gap["after_shot"], gap["before_shot"]))]
+        skipped = [gap["label"] for gap in self.derived["skipped"]]
+        seconds = reading_seconds(entry)
+        minutes = round(seconds / 60) if seconds is not None else None
+        pages = group.get("pages", 0)
+        review, processing = len(self.review), len(self.processing)
+        missing_text = "、".join(gap["label"] for gap in missing) or "なし"
+        skipped_text = "、".join(skipped) or "なし"
+        return {
+            **entry, "book": self.path.name, "title": self.title, "pages": pages,
+            "first_label": group.get("first_label"), "last_label": group.get("last_label"),
+            "range": label_range(group.get("first_label"), group.get("last_label")), "minutes": minutes,
+            "missing": missing, "skipped": skipped, "review": review, "processing_left": processing,
+            "summary": (f"今日 {pages} ページ · 抜けの疑い {missing_text} · 未読 {skipped_text}"
+                        f" · 確認 {review} ページ · 処理の残り {processing} ページ"),
+        }
+
+    def page_map(self, session):
+        shots = set(session_group(self.derived, session).get("shots", []))
+        by_number = defaultdict(list)
+        for page in self.derived["pages"]:
+            if page["label"] is not None:
+                by_number[page["numbering"], page["number"]].append(page)
+        gaps = {(gap["numbering"], n) for gap in self.derived["missing"]
+                for n in range(gap["first"], gap["last"] + 1)}
+        bookmark = self.derived["bookmark"] or {}
+
+        def cell(kind, n):
+            rows = by_number.get((kind, n), [])
+            today = any(row["shot"] in shots for row in rows)
+            ids = {row["page"] for row in rows}
+            if self.review & ids:
+                state = "review"
+            elif self.processing & ids:
+                state = "processing"
+            elif today:
+                state = "today"
+            elif rows:
+                state = "read"
+            else:
+                state = "gap" if (kind, n) in gaps else "unread"
+            return {
+                "number": n, "label": rows[0]["label"] if rows else ledger._label(n, kind),
+                "state": state, "today": today, "processing": bool(self.processing & ids),
+                "review": bool(self.review & ids),
+                "shots": list(dict.fromkeys(row["shot"] for row in rows)),
+                "inferred": any(row["inferred"] for row in rows), "duplicate": len(rows) > 1,
+                "current": bookmark.get("page") in ids,
+            }
+
+        def band(kind, first, last, title):
+            return {"numbering": kind, "title": title,
+                    "cells": [cell(kind, number) for number in range(first, last + 1)]}
+
+        arabic = max(self.total or 0, max((n for kind, n in by_number if kind == "arabic"), default=0))
+        roman = max((n for kind, n in by_number if kind == "roman"), default=0)
+        bands = [band("roman", 1, roman, "前付け")] if roman else []
+        for first in range(1, arabic + 1, 30):
+            last = min(first + 29, arabic)
+            bands.append(band("arabic", first, last, label_range(first, last)))
+        return {
+            "id": self.path.name, "title": self.title, "total_pages": self.total, "bands": bands,
+            "has_shots": self.shelf_item(session)["has_shots"],
+            "unnumbered": sum(page["label"] is None for page in self.derived["pages"]),
+        }
+
+
+@dataclass
+class Reading:
+    id: str
+    title: str
+    mode: str
+    scanner: scan.Scanner
+    lock: object
+    started: float = field(default_factory=time.perf_counter)
+    reading_started: float = field(init=False)
+    attention: Attention = field(default_factory=Attention)
+    status_lock: object = field(default_factory=threading.Lock)
+    thread: threading.Thread | None = None
+
+    def status(self):
+        with self.status_lock:
+            status = self.scanner.status()
+            return status, self.attention.update(status)
+
+
+class App:
+    def __init__(self, books_dir: Path, *, book=None, config=None, record=True, camera_factory=None):
+        self.root = books_dir.resolve()
+        self.preferred = book
+        self.config = config
+        self.record = record
+        self.camera = CameraHub(camera_factory)
+        self.mutations = threading.Lock()
+        self.finished = threading.Event()
+        self.stopped_by = None
+        self.active = None
+        self.current_sessions = {}
+        self.sessions = []
+        self.warnings = []
+        self.last_book = None
+        self.error = None
+        if book is not None:
+            path = self.path(book, must_exist=False)
+            path.mkdir(parents=True, exist_ok=True)
+            if not self.is_book(path):
+                write_json(path / "book.json", {"title": book, "total_pages": None, "created_at": timestamp()})
+
+    def path(self, book, *, must_exist=True):
+        if not isinstance(book, str) or not cli.BOOK_ID_RE.fullmatch(book):
+            raise ValueError("本の ID は英数字、ハイフン、アンダースコアだけ使えます")
+        path = self.root / book
+        if path.resolve() != path:
+            raise ValueError("本棚の外を指す本の ID は使えません")
+        if must_exist and not self.is_book(path):
+            raise ValueError("本棚にその本がありません")
+        return path
+
+    @staticmethod
+    def is_book(path):
+        return path.is_dir() and ((path / "raw").is_dir() or (path / "ledger.json").is_file()
+                                  or (path / "book.json").is_file())
+
+    @staticmethod
+    def history(path):
+        sessions = read_json(path / "reading.json", {}).get("sessions")
+        if not isinstance(sessions, list):
+            return []
+        return [row for row in sessions if isinstance(row, dict) and isinstance(row.get("session"), str)]
+
+    def book(self, id):
+        path = self.path(id)
+        return Book(path, self.history(path))
+
+    def shelf(self):
+        books = []
+        if self.root.is_dir():
+            active = self.active
+            for path in self.root.iterdir():
+                if cli.BOOK_ID_RE.fullmatch(path.name) and path.resolve() == path and self.is_book(path):
+                    session = active.scanner.session if active and active.id == path.name else None
+                    try:
+                        books.append(Book(path, self.history(path)).shelf_item(session))
+                    except (OSError, ValueError):
+                        # ほかの本は、台帳を読めない本があっても表示する。
+                        continue
+        books.sort(key=lambda row: (
+            row["id"] != self.preferred, -(session_time(row["last_read"]) or 0), row["id"],
+        ))
+        return {"books": books, "default_id": date_id()}
+
+    def create(self, data):
+        title = data.get("title")
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
+            raise ValueError("書名は 1〜200 文字で入力してください")
+        total = data.get("total_pages")
+        if total is not None and (type(total) is not int or total < 1):
+            raise ValueError("総ページ数は 1 以上の整数で入力してください")
+        with self.mutations:
+            self.root.mkdir(parents=True, exist_ok=True)
+            if "id" in data:
+                path = self.path(data["id"], must_exist=False)
+                try:
+                    path.mkdir()
+                except FileExistsError:
+                    raise ValueError("その ID は既に使われています") from None
+            else:
+                stem = date_id()
+                suffix = 1
+                while True:
+                    name = stem if suffix == 1 else f"{stem}-{suffix}"
+                    path = self.root / name
+                    try:
+                        path.mkdir()
+                        break
+                    except FileExistsError:
+                        suffix += 1
+            try:
+                write_json(path / "book.json", {"title": title.strip(), "total_pages": total,
+                                               "created_at": timestamp()})
+            except OSError:
+                path.rmdir()
+                raise
+        return {"id": path.name}
+
+    def _history_entry(self, path, session, *, start=False):
+        history = self.history(path)
+        entry = next((row for row in history if row["session"] == session), None)
+        if entry is None and start:
+            entry = {"session": session, "started_at": timestamp(), "ended_at": None, "closed": False}
+            history.append(entry)
+        if entry is None:
+            raise ValueError("その読書の記録がありません")
+        return history, entry
+
+    def start(self, id, mode):
+        if mode not in ("reading", "batch"):
+            raise ValueError("読書のモードを指定してください")
+        with self.mutations:
+            if self.finished.is_set():
+                raise ValueError("画面を終了しています")
+            if self.active is not None:
+                raise ValueError("読書中の本があります")
+            path = self.path(id)
+            book = self.book(id)
+            guard = capture.book_lock(path)
+            guard.__enter__()
+            try:
+                config = detect.load_config(self.config)
+                detector = detect.Detector(config)
+                scanner = scan.Scanner(path, record=self.record, sound=False)
+                scanner.session = self.current_sessions.get(id, timestamp())
+                reading = Reading(id, book.title, mode, scanner, guard)
+                self.active = reading
+                self.camera.open(self.finished)
+                history, entry = self._history_entry(path, scanner.session, start=True)
+                entry.update(ended_at=None, closed=False, reading_s=reading_seconds(entry) or 0)
+                write_json(path / "reading.json", {"sessions": history})
+                reading.thread = threading.Thread(target=self._run_scanner, args=(reading, detector, config))
+                reading.reading_started = time.perf_counter()
+                reading.thread.start()
+                self.current_sessions[id] = scanner.session
+                self.last_book = id
+                return {"book": id, "session": scanner.session, "mode": mode}
+            except BaseException:
+                self.active = None
+                guard.__exit__(None, None, None)
+                raise
+
+    def _run_scanner(self, reading, detector, config):
+        scanner = reading.scanner
+
+        @contextmanager
+        def source():
+            with self.camera.source(scanner.stop_event) as frames:
+                def observed():
+                    for frame in frames:
+                        yield frame
+                        reading.status()
+
+                yield observed()
+
+        scanner.run(source(), detector, detect.downscale, config)
+
+    def reading_status(self):
+        active = self.active
+        if active is None:
+            return {"phase": "shelf", "book": None, "session": None, "mode": None, "scanner": None,
+                    "attention": None, "today_pages": 0, "state": None, "count": 0,
+                    "bookmark": None, "camera": self.camera.state, "note": None, "latest": None}
+        status, attention = active.status()
+        session = active.scanner.session
+        derived = status.get("ledger") or {}
+        error = active.scanner.error
+        return {
+            "phase": "reading", "book": active.id, "title": active.title, "session": session,
+            "mode": active.mode, "scanner": status, "attention": attention,
+            "today_pages": session_group(derived, session).get("pages", 0),
+            "state": status.get("state"), "count": status.get("count", 0),
+            "bookmark": derived.get("bookmark"), "camera": self.camera.state,
+            "note": status.get("note"), "latest": next(iter(status.get("shots") or []), None),
+            "error": cli.safe_message(error) if error is not None else None,
+        }
+
+    def close_data(self, id, session=None):
+        book = self.book(id)
+        if session is None:
+            session = self.current_sessions.get(id)
+            if session is None and book.reading:
+                session = book.reading[-1]["session"]
+        entry = next((row for row in book.reading if row["session"] == session), None)
+        if entry is None:
+            raise ValueError("その読書の記録がありません")
+        return book.close_data(entry)
+
+    def close_done(self, id, session):
+        if not isinstance(session, str) or not session:
+            raise ValueError("読書の回を指定してください")
+        with self.mutations:
+            path = self.path(id)
+            history, entry = self._history_entry(path, session)
+            if self.active and self.active.id == id and self.active.scanner.session == session:
+                raise ValueError("読書を停止してから本を閉じてください")
+            entry["closed"] = True
+            write_json(path / "reading.json", {"sessions": history})
+            for row in self.sessions:
+                if (row["book"], row["session"]) == (id, session):
+                    row["closed"] = True
+        return {"closed": True}
+
+    def stop(self, reason="button", *, allow_idle=False):
+        with self.mutations:
+            reading = self.active
+            if reading is None:
+                if allow_idle:
+                    return None
+                raise ValueError("読書中の本がありません")
+            scanner = reading.scanner
+            path = scanner.book_dir
+            try:
+                elapsed_reading = time.perf_counter() - reading.reading_started
+                scanner.stop(reason)
+                scanner.done.wait()
+                reading.thread.join()
+                ended_at = timestamp()
+                scanner._close_pagenum()
+                summary = scanner.summary()
+                self.warnings.extend(summary["warnings"])
+                log = {
+                    "step": "scan", "ok": scanner.error is None, "failed": [],
+                    "elapsed_s": round(time.perf_counter() - reading.started, 3), **summary,
+                }
+                if scanner.error is not None:
+                    error = f"撮影を完了できませんでした（{cli.safe_message(scanner.error)}）"
+                    log["error"] = self.error = error
+                    log["failed"] = [cli.failure(f"{n:04d}", error) for n in sorted(scanner.pending)]
+                try:
+                    with (path / "scan_log.jsonl").open("a", encoding="utf-8", newline="\n") as file:
+                        file.write(scan.json_text(log) + "\n")
+                except OSError as exc:
+                    self.warnings.append(f"scan_log.jsonl に書けませんでした（{cli.safe_message(exc)}）")
+                history, entry = self._history_entry(path, scanner.session)
+                entry["reading_s"] = (reading_seconds(entry) or 0) + elapsed_reading
+                entry["ended_at"] = ended_at
+                write_json(path / "reading.json", {"sessions": history})
+                book = Book(path, history)
+                data = book.close_data(entry)
+                row = {key: data[key] for key in ("book", "session", "pages", "first_label", "last_label",
+                                                 "skipped", "closed", "processing_left")}
+                row.update(shots=summary["count"],
+                           missing=[gap["label"] for gap in book.derived["missing"]])
+                self.sessions.append(row)
+                return data
+            finally:
+                self.active = None
+                reading.lock.__exit__(None, None, None)
+
+    def quit(self, reason):
+        if not self.finished.is_set():
+            self.stopped_by = reason
+            self.finished.set()
+
+    def shutdown(self):
+        # 開きかけのセッションは quit を見てロックを解放する。
+        try:
+            self.stop(self.stopped_by, allow_idle=True)
+        finally:
+            self.camera.close()
+
+
+def make_server(app: App, port: int) -> ThreadingHTTPServer:
+    token = secrets.token_urlsafe()
+    assets = {
+        "/": ("text/html", (UI_DIR / "index.html").read_text(encoding="utf-8")
+              .replace("__SCAN_TOKEN__", token).encode("utf-8")),
+        "/app.js": ("text/javascript", (UI_DIR / "app.js").read_bytes()),
+        "/app.css": ("text/css", (UI_DIR / "app.css").read_bytes()),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def setup(self):
+            self.request.settimeout(15)
+            super().setup()
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            hosts = self.headers.get_all("Host", [])
+            port = self.server.server_port
+            if len(hosts) != 1 or hosts[0] not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                self.send_error(403)
+                return False
+            return True
+
+        def send_error(self, code, message=None, explain=None):
+            messages = {400: "リクエストを解釈できません", 403: "アクセスできません",
+                        404: "指定の場所がありません", 415: "本文は application/json にしてください",
+                        503: "カメラの映像を準備しています"}
+            self._json(code, {"error": messages.get(code, "このリクエストには対応していません")})
+
+        def _send(self, code, content_type, body):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy", CSP)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, code, body):
+            self._send(code, "application/json; charset=utf-8", scan.json_text(body).encode("utf-8"))
+
+        def _error(self, exc):
+            self._json(400, {"error": cli.japanese_reason("操作に失敗しました", cli.safe_message(exc))})
+
+        def do_GET(self):
+            try:
+                self._get()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                self._error(exc)
+
+        def _get(self):
+            url = urlsplit(self.path)
+            path = url.path
+            query = parse_qs(url.query, keep_blank_values=True)
+            book = query.get("book", [None])[0]
+            if path in assets:
+                kind, content = assets[path]
+                self._send(200, f"{kind}; charset=utf-8", content)
+            elif path in {"/api/status", "/api/reading"}:
+                data = app.reading_status()
+                if path == "/api/reading":
+                    data.pop("scanner")
+                self._json(200, data)
+            elif path == "/api/shelf":
+                self._json(200, app.shelf())
+            elif path == "/api/book":
+                item = app.book(book)
+                self._json(200, item.page_map(app.current_sessions.get(book)))
+            elif path == "/api/close":
+                self._json(200, app.close_data(book, query.get("session", [None])[0]))
+            elif path == "/preview.jpg":
+                active = app.active
+                frame = active.scanner.preview if active else None
+                if frame is None:
+                    self.send_error(503)
+                else:
+                    self._send(200, "image/jpeg", scan.jpeg_bytes(frame, 70))
+            elif path.startswith("/thumb/"):
+                name = path.removeprefix("/thumb/")
+                active = app.active
+                thumbnail = active.scanner.thumbs.get(name) if active and scan.SHOT_NAME.fullmatch(name) else None
+                if thumbnail is None:
+                    self.send_error(404)
+                else:
+                    self._send(200, "image/jpeg", thumbnail)
+            else:
+                self.send_error(404)
+
+        def _body(self):
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or self.headers.get("Transfer-Encoding") is not None:
+                raise ValueError("本文の長さを指定してください")
+            try:
+                size = int(lengths[0])
+                if not 0 < size <= MAX_JSON_BYTES:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("本文は 64 KB 以内の JSON にしてください") from None
+            try:
+                data = json.loads(self.rfile.read(size).decode("utf-8"))
+            except (ValueError, RecursionError):
+                raise ValueError("本文を JSON として読み取れません") from None
+            if not isinstance(data, dict):
+                raise ValueError("本文は JSON オブジェクトにしてください")
+            return data
+
+        def do_POST(self):
+            supplied = self.headers.get_all("X-Scan-Token", [])
+            if len(supplied) != 1 or not secrets.compare_digest(supplied[0].encode("latin-1"), token.encode()):
+                self.send_error(403)
+                return
+            if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+                self.send_error(415)
+                return
+            try:
+                self._post(self._body())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                self._error(exc)
+
+        def _post(self, data):
+            path = urlsplit(self.path).path
+            if path == "/api/books":
+                result = app.create(data)
+            elif path == "/api/reading/start":
+                result = app.start(data.get("book"), data.get("mode"))
+            elif path == "/api/reading/stop":
+                result = app.stop()
+            elif path == "/api/close/done":
+                result = app.close_done(data.get("book"), data.get("session"))
+            elif path == "/api/quit":
+                try:
+                    self._json(200, {"ok": True})
+                finally:
+                    app.quit("button")
+                return
+            else:
+                self.send_error(404)
+                return
+            self._json(200, result)
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+class AppParser(cli.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        for index, token in enumerate(argv):
+            if token == "--":
+                break
+            option, separator, value = token.partition("=")
+            if option == "--book":
+                if not separator:
+                    value = argv[index + 1] if index + 1 < len(argv) else ""
+                self.book = value if cli.BOOK_ID_RE.fullmatch(value) else None
+        parsed = argparse.ArgumentParser.parse_args(self, argv, namespace)
+        if parsed.book is not None and cli.BOOK_ID_RE.fullmatch(parsed.book) is None:
+            self.book = None
+            self.invalid("--book は英数字、ハイフン、アンダースコアだけ使えます")
+        self.book = parsed.book
+        return parsed
+
+    def invalid(self, message):
+        raise SystemExit(cli.emit_summary("app", self.book, self.started, error=message, code=2,
+                                          sessions=[], stopped_by="error"))
+
+
+def parse_args(argv=None):
+    parser = AppParser("app", description="本棚から読書と撮影を始める", allow_abbrev=False)
+    parser.add_argument("--books-dir", help="本棚のフォルダ")
+    parser.add_argument("--book", help="本棚の先頭に出す本の ID")
+    parser.add_argument("--port", default=8767, type=int, help="待ち受けるポート（既定: 8767）")
+    parser.add_argument("--no-browser", action="store_true", help="ブラウザを開かない")
+    parser.add_argument("--config", type=Path, help="めくり検知の設定ファイル")
+    parser.add_argument("--no-record", action="store_true", help="縮小映像と判定を録画しない")
+    parser.add_argument("--max-seconds", type=float, help="起動から指定した秒数で停止する")
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.invalid("--port は 1 から 65535 にしてください")
+    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds < 0):
+        parser.invalid("--max-seconds は 0 以上の有限の秒数にしてください")
+    return args
+
+
+def run(args):
+    started = time.perf_counter()
+    app = None
+    error = None
+    try:
+        app = App(cli.resolve_books_dir(args.books_dir), book=args.book, config=args.config,
+                  record=not args.no_record)
+        with make_server(app, args.port) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/"
+                print(url, file=sys.stderr, flush=True)
+                if not args.no_browser and args.max_seconds != 0:
+                    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+                remaining = None if args.max_seconds is None else max(0, args.max_seconds - (time.perf_counter() - started))
+                if not app.finished.wait(remaining):
+                    app.quit("timeout")
+            except KeyboardInterrupt:
+                app.quit("interrupt")
+            finally:
+                try:
+                    app.quit("error")
+                    app.shutdown()
+                finally:
+                    server.shutdown()
+                    thread.join()
+    except Exception as exc:
+        error = cli.japanese_reason("画面の処理に失敗しました", cli.safe_message(exc))
+    return cli.emit_summary(
+        "app", args.book or (app.last_book if app else None), started,
+        error=error or (app.error if app else None), warnings=app.warnings if app else [],
+        sessions=app.sessions if app else [], stopped_by=(app.stopped_by if app else None) or "error",
+    )
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+    try:
+        args = parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return run(args)
+
+
+if __name__ == "__main__":
+    scan._terminate(main())
