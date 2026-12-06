@@ -98,7 +98,10 @@ LEGACY_HTML = (
     '<meta name="rebuild-input" content="fixture">\n<style>p { margin: 0; }</style>\n'
     '</head>\n<body><div class="page"></div></body></html>\n'
 )
+RESPONSE_SHA256 = "ab" * 32
 BASE = LEGACY_HTML.replace(
+    "<style>", f'<meta name="haiku-response" content="{RESPONSE_SHA256}">\n<style>',
+).replace(
     '<div class="page"></div>',
     '<div class="page"><p data-block="0" data-orig="0.1000 0.7000">Fixture</p></div>',
 )
@@ -475,6 +478,7 @@ def test_round_failure_preserves_accepted_css() -> None:
         accepted_css = refine.render_css({0: {"margin_top": 1}})
         assert result["css"] == accepted_css
         assert path.read_bytes().decode("utf-8") == refine.insert_refine(BASE, accepted_css)
+        assert refine.rebuild._read_rebuild_meta(path).haiku_response == RESPONSE_SHA256
         sidecar = path.with_suffix(".refine.json")
         assert json.loads(sidecar.read_text(encoding="utf-8")) == result
         first, second = result["rounds"]

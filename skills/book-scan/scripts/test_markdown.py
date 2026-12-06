@@ -7,6 +7,7 @@
 # ]
 # ///
 """1 冊の Markdown 出力を実データなしで確かめる。"""
+import hashlib
 import io
 import json
 import tempfile
@@ -20,7 +21,7 @@ import ledger
 import markdown
 import page_input
 from test_cli import assert_summary
-from test_issues import block, line, make_page, write_json
+from test_issues import block, line, make_page as make_issues_page, write_json
 
 FIGURE_NAME = "0001L-fig1-abcdef012345.jpg"
 NOTE = (
@@ -44,6 +45,17 @@ def run_markdown(book: Path, code: int = 0, *args: str) -> dict:
 def add_html(book: Path, page: str, markup: str) -> None:
     with (book / "html" / f"{page}.html").open("a", encoding="utf-8") as html:
         html.write(markup)
+
+
+def make_page(
+    book: Path, page: str, lines: list[dict], blocks: list[dict] | None = None,
+    *, mode: str | None = "haiku", stale: bool = False, record_response: bool = True,
+) -> None:
+    make_issues_page(book, page, lines, blocks, mode=mode, stale=stale)
+    if record_response and mode == "haiku" and blocks is not None:
+        response = book / "html" / f"{page}.haiku.json"
+        sha256 = hashlib.sha256(response.read_bytes()).hexdigest()
+        add_html(book, page, f'<meta name="haiku-response" content="{sha256}">')
 
 
 def make_figure(book: Path) -> Path:
@@ -238,9 +250,67 @@ def test_fallback_and_unreadable_response() -> None:
             {"page": "0001", "reason": "画像のページ"}, {"page": "0002", "reason": reason},
         ]
         assert summary["warnings"] == [f"0002: {reason}。OCR の文字を載せました"]
+        assert summary["unverified"] == []
         assert (book / summary["output"]).read_text(encoding="utf-8") == "\n\n".join(
             f"<!-- {page} -->\n\n{NOTE}\n\nFirst line\n\n\\*Next" for page in ("0001", "0002")
         ) + "\n"
+
+
+def test_matching_response_exports_figure() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        make_page(book, "0001L", [], [block("figure", box=[0, 0, 30, 30])])
+        source = make_figure(book)
+        add_html(book, "0001L", f'<figure data-block="0"><img src="../figures/{FIGURE_NAME}"></figure>')
+
+        summary = run_markdown(book)
+        assert summary["stale"] == summary["unverified"] == summary["warnings"] == []
+        assert summary["figures"] == 1
+        assert (book / summary["output"]).read_text(encoding="utf-8") == (
+            f"<!-- 0001L -->\n\n![](figures/{FIGURE_NAME})\n"
+        )
+        assert (book / "md" / "figures" / FIGURE_NAME).read_bytes() == source.read_bytes()
+
+
+def test_changed_response_leaves_previous_markdown() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        page = "0001L"
+        figure = block("figure", box=[0, 0, 30, 30])
+        make_page(book, page, [], [figure])
+        add_html(book, page, f'<figure data-block="0"><img src="../figures/{FIGURE_NAME}"></figure>')
+        make_figure(book)
+        exported = run_markdown(book)
+        output = book / exported["output"]
+        previous = output.read_bytes()
+
+        # 新しい応答だけが保存され、図と HTML は古いまま残った場合。
+        make_issues_page(book, page, [], [block("paragraph"), figure], mode=None)
+        summary = run_markdown(book, 1)
+        assert summary["stale"] == [page]
+        assert summary["unverified"] == summary["fallback"] == []
+        assert summary["output"] is None
+        assert "rebuild.py --book=sample --pages 0001 --force" in summary["error"]
+        assert output.read_bytes() == previous
+
+
+def test_missing_response_record_exports_with_one_warning() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        for page in ("0001L", "0002L"):
+            lines = [line("a", "見出し", [0, 0, 20, 10])]
+            make_page(book, page, lines, [block("heading", ("a",), heading_level=1)], record_response=False)
+
+        summary = run_markdown(book)
+        assert summary["stale"] == summary["fallback"] == []
+        assert summary["unverified"] == ["0001L", "0002L"]
+        assert summary["warnings"] == [
+            "2 ページの再現 HTML に Haiku の応答の記録がないため、図の対応を確かめていません。"
+            "rebuild.py を --force --reuse で実行すると、費用をかけずに記録を付けられます"
+        ]
+        assert (book / summary["output"]).read_text(encoding="utf-8") == (
+            "<!-- 0001L -->\n\n# 見出し\n\n<!-- 0002L -->\n\n# 見出し\n"
+        )
 
 
 def test_bad_inputs_preserve_existing_output() -> None:
@@ -412,6 +482,9 @@ if __name__ == "__main__":
     test_book_contents()
     test_page_continuations()
     test_fallback_and_unreadable_response()
+    test_matching_response_exports_figure()
+    test_changed_response_leaves_previous_markdown()
+    test_missing_response_record_exports_with_one_warning()
     test_bad_inputs_preserve_existing_output()
     test_repair_guidance_for_book_id_starting_with_hyphen()
     test_figure_ocr_when_image_is_missing()

@@ -48,7 +48,7 @@ FAILURE_REASONS = {
 }
 EMPTY_DETAILS = {
     "output": None, "figures": 0, "fallback": [], "missing": [], "stale": [], "unrecorded": [],
-    "invalid_input": [], "md_bytes": 0,
+    "unverified": [], "invalid_input": [], "md_bytes": 0,
 }
 
 
@@ -332,7 +332,7 @@ def run(args: argparse.Namespace) -> int:
     page_ids = ordered_pages(book)
     html_dir = book / "html"
     source_figures = book / "figures"
-    failed, warnings, fallback = [], [], []
+    failed, warnings, fallback, unverified = [], [], [], []
     problems = {status: [] for status in FAILURE_REASONS}
     invalid_images, invalid_layouts = [], []
     pages: list[Page] = []
@@ -385,9 +385,15 @@ def run(args: argparse.Namespace) -> int:
             data, reason = None, "画像のページ"
             if html.haiku:
                 hashes = {"page_sha256": image_sha256, "layout_sha256": page_input.layout_sha256(lines)}
-                data, _, reason = rebuild._read_saved_response(html_dir, page, width, height, hashes)
+                data, _, digest_or_reason = rebuild._read_saved_response(html_dir, page, width, height, hashes)
                 if data is None:
+                    reason = digest_or_reason
                     warnings.append(f"{page}: {reason}。OCR の文字を載せました")
+                elif html.haiku_response is None:
+                    unverified.append(page)
+                elif html.haiku_response != digest_or_reason:
+                    fail(page, "stale")
+                    continue
             if data is None:
                 fallback.append(cli.failure(page, reason))
                 pages.append(_render_fallback(page, lines))
@@ -428,10 +434,15 @@ def run(args: argparse.Namespace) -> int:
     except Exception as exc:
         error = cli.japanese_reason("処理に失敗しました", cli.safe_message(exc))
 
+    if unverified:
+        warnings.append(
+            f"{len(unverified)} ページの再現 HTML に Haiku の応答の記録がないため、図の対応を確かめていません。"
+            "rebuild.py を --force --reuse で実行すると、費用をかけずに記録を付けられます"
+        )
     return cli.emit_summary(
         "markdown", args.book, started, pages=page_ids, failed=failed, warnings=warnings,
         error=error, output=output, figures=len(figures) if output else 0,
-        fallback=fallback, md_bytes=md_bytes, **problems,
+        fallback=fallback, unverified=unverified, md_bytes=md_bytes, **problems,
     )
 
 
