@@ -146,6 +146,7 @@ class Scanner:
         self.last_visit = None
         self.visit_pending = None
         self.clear_pending = False
+        self.clear_targets = set()
         self.last_clear_request = -math.inf
         self.last_shot_name = None
         self.retaken = []
@@ -197,13 +198,20 @@ class Scanner:
                         return
             derived = ledger["derived"]
             config = self.config
-            names = [] if config is None else page_ledger.match_candidates(
-                ledger, span=config.ledger_span_pages, limit=config.ledger_candidates,
-            )
+            # batch は台帳の候補を使わない。reading は直近の窓で照合済みの撮影を
+            # Detector が除いたあとも ledger_candidates 件が残るよう、多めに渡す。
+            if config is None or self.mode == "batch":
+                names = []
+            else:
+                names = page_ledger.match_candidates(
+                    ledger, span=config.ledger_span_pages,
+                    limit=config.ledger_candidates + config.dedupe_window,
+                )
             with self.changed:
                 self.ledger = ledger
                 self.ledger_view = {key: derived[key] for key in self.ledger_view}
                 self.ledger_candidates = names
+                self._prune_clear_targets()
                 if self.detector is not None:
                     self.detector.set_candidates(names)
                 if names and not self.input_done:
@@ -368,9 +376,9 @@ class Scanner:
             ]
             self.save_queue.clear()
             self.save_queue.extend(remaining)
-            if (self.pagenum_worker is None and self.ledger is not None
-                    and self.ledger.get("visit", {}).get("shot") == name):
+            if self.ledger is not None and self.ledger.get("visit", {}).get("shot") == name:
                 self.save_queue.append(ClearVisit(name))
+                self.last_clear_request = self._elapsed()
                 self.changed.notify_all()
             if self.last_visit is not None and self.last_visit.name == name:
                 self.last_visit = None
@@ -506,7 +514,7 @@ class Scanner:
                 self.visit_pending = None
             if decision.state == "same_page" and decision.match is not None:
                 if decision.match == self.last_shot_name:
-                    if self.last_visit is not None or (self.clear_pending and t >= self.last_clear_request + 5):
+                    if self.last_visit is not None:
                         self.save_queue.append(ClearVisit())
                         self.last_visit = None
                         self.visit_pending = None
@@ -516,6 +524,7 @@ class Scanner:
                     self.last_visit = PendingVisit(decision.match, self.last_shot_name)
                     self.visit_pending = None
                     self.save_queue.append(self.last_visit)
+            self._retry_clears(t)
             if decision.candidate is not None:
                 name = decision.candidate
                 info = {"file": f"{name}.jpg", "t": t, "features": self.features}
@@ -692,12 +701,44 @@ class Scanner:
                     self.visits.append(visit.name)
                 self.changed.notify_all()
 
+    def _prune_clear_targets(self) -> None:
+        if self.ledger is None:
+            return
+        visit = self.ledger.get("visit", {}).get("shot")
+        if visit is None:
+            self.clear_targets.clear()
+        else:
+            self.clear_targets.intersection_update((visit,))
+
+    def _retry_clears(self, t: float) -> None:
+        """解除の失敗を、状態にかかわらず 5 秒ごとに入れ直す。"""
+        self._prune_clear_targets()
+        if t < self.last_clear_request + 5:
+            return
+        requested = False
+        if self.clear_pending:
+            if self.last_visit is not None:
+                self.clear_pending = False
+            else:
+                self.save_queue.append(ClearVisit())
+                self.visit_pending = None
+                self.clear_pending = False
+                requested = True
+        for name in sorted(self.clear_targets):
+            self.save_queue.append(ClearVisit(name))
+            requested = True
+        if requested:
+            self.last_clear_request = t
+
     def _clear_visit(self, item: ClearVisit) -> None:
         try:
             data = page_ledger.clear_visit(self.book_dir, shot=item.shot)
         except OSError:
             with self.changed:
-                self.clear_pending = True
+                if item.shot is None:
+                    self.clear_pending = True
+                else:
+                    self.clear_targets.add(item.shot)
                 self.changed.notify_all()
             return
         except ValueError:
@@ -705,7 +746,10 @@ class Scanner:
         else:
             self._update_ledger(data)
         with self.changed:
-            self.clear_pending = False
+            if item.shot is None:
+                self.clear_pending = False
+            else:
+                self.clear_targets.discard(item.shot)
 
     @staticmethod
     def _thumbnail(small: np.ndarray) -> bytes:

@@ -536,6 +536,8 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     撮影中と同じく、撮影と置き換えの点数で候補の間隔を切り替え、置き換えた候補の特徴で照合する。
     台帳の候補（set_candidates）と以前の撮影の回の特徴（add_known）は録画にないので使わない。
     ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。
+    quality、candidates、matches、replacements の shot は再生内の連番にする。
+    同じフレームの quality イベントに撮影番号があれば recorded_shot に入れ、なければ null にする。
     """
     if config_path is not None and not config_path.is_file():
         raise FileNotFoundError(config_path)
@@ -546,6 +548,10 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     if not any("event" in row for row in records):
         records.sort(key=lambda row: row["t"])
     recorded_blur = {row["i"]: row["blur"] for row in records if row.get("event") == "quality"}
+    recorded_shot_by_frame = {}
+    for row in records:
+        if row.get("event") == "quality" and "shot" in row and "i" in row:
+            recorded_shot_by_frame.setdefault(row["i"], row["shot"])
 
     captures = []
     active_shots: list[str] = []
@@ -554,16 +560,31 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
     quality = []
     replacements = []
     current_quality: dict[str, dict] = {}
+    replay_to_recorded: dict[str, str] = {}
     recorded_captures = []
     retakes = 0
     states: Counter[str] = Counter()
     features: dict[str, list[float]] = {"page_match": [], "match_checked": []}
+
+    def stamp_recorded(shot_name: str | None = None) -> None:
+        for group in (quality, candidates, matches, replacements):
+            for item in group:
+                if "recorded_shot" in item:
+                    continue
+                if shot_name is not None and item["shot"] != shot_name:
+                    continue
+                item["recorded_shot"] = replay_to_recorded.get(item["shot"])
+
     for row in records:
         if "event" in row:
             if row["event"] == "retake":
                 detector.undo_last()
                 if active_shots:
-                    current_quality.pop(active_shots.pop())
+                    removed = active_shots.pop()
+                    current_quality.pop(removed)
+                    # 取り消した連番は次の撮影で再利用される。対応はここで確定し、推測で引き継がない。
+                    stamp_recorded(removed)
+                    replay_to_recorded.pop(removed, None)
                 retakes += 1
             continue
         index, t, filename = row["i"], row["t"], row["file"]
@@ -583,6 +604,10 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
             active_shots.append(shot)
         elif shot is not None:
             candidates.append({"i": index, "t": t, "shot": shot})
+        if shot is not None and shot not in replay_to_recorded:
+            recorded_shot = recorded_shot_by_frame.get(index)
+            if recorded_shot is not None:
+                replay_to_recorded[shot] = recorded_shot
         latest = active_shots[-1] if active_shots else None
         if decision.state == "same_page" and decision.match is not None and decision.match != latest:
             matches.append({"i": index, "t": t, "shot": decision.match})
@@ -613,6 +638,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
                 continue
             features.setdefault(name, []).append(value)
 
+    stamp_recorded()
     replay_indices = {shot["i"] for shot in captures}
     recorded_indices = set(recorded_captures)
     return {

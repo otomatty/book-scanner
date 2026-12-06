@@ -514,6 +514,22 @@ def test_replace_features_updates_recent_and_known_matches() -> None:
     assert hold(detector, replacement, 1.25)[-1].match == "0001"
 
 
+def test_recent_window_does_not_use_up_ledger_candidate() -> None:
+    config = detect.Config(ledger_candidates=1)
+    detector = detect.Detector(config)
+    current = page(2)
+    previous = page(1)
+    assert any(decision.capture for decision in hold(detector, current, 0))
+    detector.bind_last("0002")
+    detector.add_known("0001", detect.describe_page(previous, config))
+    detector.set_candidates(["0002", "0001"])
+
+    returned = hold(detector, previous, 1.25)
+    checked = [d for d in returned if d.features["match_checked"] != -1]
+    assert checked and checked[0].features["match_checked"] == 2
+    assert returned[-1].state == "same_page" and returned[-1].match == "0001"
+
+
 def test_invalid_detector_limits() -> None:
     for name in ("ledger_candidates", "improve_max"):
         try:
@@ -640,9 +656,10 @@ def test_replay_candidates_quality_and_matches() -> None:
         log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         summary = detect.replay(rec)
         assert summary["candidates"][:2] == [
-            {"i": 7, "t": 0.75, "shot": "0001"}, {"i": 11, "t": 1.25, "shot": "0001"},
+            {"i": 7, "t": 0.75, "shot": "0001", "recorded_shot": None},
+            {"i": 11, "t": 1.25, "shot": "0001", "recorded_shot": None},
         ]
-        assert summary["matches"][0] == {"i": 24, "t": 2.875, "shot": "0001"}
+        assert summary["matches"][0] == {"i": 24, "t": 2.875, "shot": "0001", "recorded_shot": None}
         assert all(row["shot"] == "0001" for row in summary["matches"])
         assert all(row["blur_source"] == "small" for row in summary["quality"])
         assert summary["replacements"] == []
@@ -657,7 +674,10 @@ def test_replay_candidates_quality_and_matches() -> None:
         assert scores[3]["blur"] == 0.4 and scores[7]["blur"] == 0.0
         assert scores[11]["blur_source"] == "small"
         assert recorded["replacements"] == [
-            {"i": 7, "shot": "0001", "from": scores[3]["score"], "to": scores[7]["score"]},
+            {
+                "i": 7, "shot": "0001", "from": scores[3]["score"], "to": scores[7]["score"],
+                "recorded_shot": None,
+            },
         ]
 
 
@@ -677,7 +697,8 @@ def test_replay_retries_until_quality_improves() -> None:
         summary = detect.replay(rec)
         assert summary["captures"] == [{"i": 6, "t": 0.625}]
         assert summary["candidates"] == [
-            {"i": 22, "t": 2.625, "shot": "0001"}, {"i": 38, "t": 4.625, "shot": "0001"},
+            {"i": 22, "t": 2.625, "shot": "0001", "recorded_shot": None},
+            {"i": 38, "t": 4.625, "shot": "0001", "recorded_shot": None},
         ]
         assert [row["i"] for row in summary["replacements"]] == [38]
 
@@ -708,12 +729,45 @@ def test_replay_replaces_features_with_accepted_candidate() -> None:
             summary = detect.replay(rec)
 
         assert [row["i"] for row in summary["replacements"]] == [22]
+        assert summary["replacements"][0]["recorded_shot"] is None
         replace_features.assert_called_once()
         shot, actual = replace_features.call_args.args
         assert shot == "0001"
         expected = detect.describe_page(cv2.imread(str(rec / "candidate.jpg")), detect.Config())
         np.testing.assert_array_equal(actual.points, expected.points)
         np.testing.assert_array_equal(actual.descriptors, expected.descriptors)
+
+
+def test_replay_recorded_shot_comes_only_from_quality_events() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        (rec / "config.json").write_text(
+            '{"still_s": 0.25, "improve_interval_s": 0.5, "improve_retry_s": 0.5}', encoding="utf-8"
+        )
+        for index in (1, 2):
+            ok, jpeg = cv2.imencode(".jpg", page(index))
+            assert ok
+            (rec / f"{index}.jpg").write_bytes(jpeg.tobytes())
+        rows = [
+            {"i": i, "t": (i - 1) * 0.125, "file": f"{number}.jpg", "capture": False}
+            for i, number in enumerate([1] * 12 + [2] * 8 + [1] * 8, 1)
+        ]
+        rows.extend((
+            {"event": "quality", "i": 1, "shot": "9999", "blur": 0.2},
+            {"event": "quality", "i": 3, "shot": "0012", "blur": 0.4},
+            {"event": "quality", "i": 7, "blur": 0.0},
+        ))
+        (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        summary = detect.replay(rec)
+        groups = ("quality", "candidates", "matches", "replacements")
+        assert all(summary[name] for name in groups)
+        for name in groups:
+            for row in summary[name]:
+                assert row["recorded_shot"] == ("0012" if row["shot"] == "0001" else None)
+        assert summary["replacements"][0]["shot"] == "0001"
+        assert any(row["shot"] == "0002" and row["recorded_shot"] is None for row in summary["quality"])
+        assert all(row["recorded_shot"] != "9999" for name in groups for row in summary[name])
 
 
 if __name__ == "__main__":
@@ -742,6 +796,7 @@ if __name__ == "__main__":
     test_rebind_keeps_known_features()
     test_known_cache_prefers_current_candidates()
     test_replace_features_updates_recent_and_known_matches()
+    test_recent_window_does_not_use_up_ledger_candidate()
     test_invalid_detector_limits()
     test_replay()
     test_replay_missing_config()
@@ -749,4 +804,5 @@ if __name__ == "__main__":
     test_replay_candidates_quality_and_matches()
     test_replay_retries_until_quality_improves()
     test_replay_replaces_features_with_accepted_candidate()
+    test_replay_recorded_shot_comes_only_from_quality_events()
     print("OK")
