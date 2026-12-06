@@ -98,8 +98,8 @@
   };
 
   const gapSpecs = [
-    { first: 36, last: 37, before: 17, after: 18, threshold: 39 },
-    { first: 88, last: 89, before: 45, after: 46, threshold: 46 }
+    { first: 36, last: 37, threshold: 39 },
+    { first: 88, last: 89, threshold: 46 }
   ];
 
   function numberedPair(first) {

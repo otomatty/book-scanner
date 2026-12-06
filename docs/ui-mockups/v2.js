@@ -470,20 +470,24 @@
       return design === "tabs" ? scan() : captureOverlay();
     }
     const gap = job.kind === "fill" ? missingGap(job.target) : null;
+    const before = gap && pageShot(gap.first - 1);
+    const after = gap && pageShot(gap.last + 1);
     const range = gap ? pageRange(gap.first, gap.last) : shotLabel(job.shot);
+    const context = before && after ? `（${shotNumber(before.id)} と ${shotNumber(after.id)} のあいだ）` : job.reason;
     const reference = (shot, label) => `<figure class="reference">
-      ${imageForShot(shot)}<figcaption><strong>${label}</strong><span class="mono">${shotNumber(shot.id)} · ${shotLabel(shot)}</span></figcaption>
+      ${shot ? imageForShot(shot) : ""}<figcaption><strong>${label}</strong>
+      <span class="mono">${shot ? `${shotNumber(shot.id)} · ${shotLabel(shot)}` : "まだ撮っていない"}</span></figcaption>
     </figure>`;
     return `<section class="fill-layout">
       <div class="fill-heading panel"><div>${design === "ribbon" ? button("resume", "← 撮影に戻る", "back-to-scan") : ""}<h1>${gap ? "撮り足し" : "撮り直し"} <span>${range}</span></h1>
-        <p>${gap ? `（${shotNumber(gap.before)} と ${shotNumber(gap.after)} のあいだ）` : job.reason}</p></div>
+        ${context ? `<p>${context}</p>` : ""}</div>
         ${button("cancel-job", "やめる")}</div>
       ${viewfinder()}
       <section class="fill-guide panel">
         <h2>${gap ? "見開きの目印" : "前回の見開き"}</h2>
         ${gap ? `<p>前の見開きの次のページを開く</p>
-          ${reference(shots.find(shot => shot.id === gap.before), "前の見開き")}
-          ${reference(shots.find(shot => shot.id === gap.after), "後の見開き")}` :
+          ${reference(before, "前の見開き")}
+          ${reference(after, "後の見開き")}` :
           `${reference(job.shot, "撮り直す見開き")}<span class="reason">${job.reason}</span>`}
         <div class="fill-wait" style="--state:${cameraStates[camera][1]}"><i></i>${cameraStates[camera][0]}</div>
       </section>
