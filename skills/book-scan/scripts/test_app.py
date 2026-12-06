@@ -263,6 +263,9 @@ class FakeCamera:
 
 
 class LocalPageReader:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
     def read(self, bands):
         return {band.side: ledger.make_reading("none") for band in bands}
 
