@@ -609,7 +609,7 @@ def _write(path: Path, data: dict, lock_path: Path, owned: os.stat_result) -> No
         temporary.unlink(missing_ok=True)
 
 
-def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[str] | None = None) -> dict:
+def _change(book_dir: Path, change: Callable[[dict, str], bool | None], *, notes: list[str] | None = None) -> dict:
     book_dir = book_dir.resolve()
     path = book_dir / LEDGER_FILE
     lock_path = book_dir / "ledger.lock"
@@ -636,10 +636,11 @@ def _change(book_dir: Path, change: Callable[[dict, str], None], *, notes: list[
             ledger = _empty_ledger(book_dir)
             notes.append(_REBUILT_NOTICE)
         now = _now()
-        change(ledger, now)
+        changed = change(ledger, now)
         ledger["derived"] = derive(ledger)
-        ledger["updated_at"] = now
-        _write(path, ledger, lock_path, owned)
+        if changed is not False:
+            ledger["updated_at"] = now
+            _write(path, ledger, lock_path, owned)
     return ledger
 
 
@@ -819,15 +820,29 @@ def remove_shot(book_dir: Path, shot: str) -> dict:
     return _change(book_dir, change)
 
 
-def record_visit(book_dir: Path, shot: str, *, session: str | None = None) -> dict:
+def record_visit(book_dir: Path, shot: str, *, session: str | None = None, latest: str | None = None) -> dict:
     """すでに撮影したページをいま読んでいることを記録する。"""
+    if latest is not None and not _valid_shot(latest):
+        raise ValueError("latest は 4 桁の撮影番号で指定してください")
+
     def change(ledger: dict, now: str) -> None:
         shots = ledger["shots"]
         if shot not in shots:
             raise ValueError(f"{shot} は台帳にありません")
         if session is not None and not isinstance(session, str):
             raise ValueError("session は文字列か null で指定してください")
-        ledger["visit"] = {"shot": shot, "at": now, "session": session, "latest": max(shots)}
+        latest_shot = max(shots)
+        if latest is not None:
+            latest_shot = max(latest, latest_shot)
+        ledger["visit"] = {"shot": shot, "at": now, "session": session, "latest": latest_shot}
+
+    return _change(book_dir, change)
+
+
+def clear_visit(book_dir: Path) -> dict:
+    """訪問を消して栞を最新の撮影に戻す。"""
+    def change(ledger: dict, _now: str) -> bool:
+        return ledger.pop("visit", None) is not None
 
     return _change(book_dir, change)
 
@@ -867,20 +882,24 @@ def match_candidates(ledger: dict, *, span: int, limit: int, exclude: Iterable[s
     """栞から近いページの撮影を、照合する順で返す。"""
     derived = ledger["derived"]
     bookmark = derived["bookmark"]
-    if bookmark is None or bookmark["number"] is None or limit <= 0:
+    if bookmark is None or limit <= 0:
         return []
     pages = derived["pages"]
-    numbering = next((page["numbering"] for page in pages if page["page"] == bookmark["page"]), None)
-    if numbering is None:
+    anchors: dict[str, list[int]] = {}
+    for page in pages:
+        if page["shot"] == bookmark["shot"] and page["number"] is not None:
+            anchors.setdefault(page["numbering"], []).append(page["number"])
+    if not anchors:
         return []
 
     excluded = set(exclude)
     distances: dict[str, int] = {}
     for page in pages:
         shot, number = page["shot"], page["number"]
-        if shot in excluded or number is None or page["numbering"] != numbering:
+        numbers = anchors.get(page["numbering"])
+        if shot in excluded or number is None or not numbers:
             continue
-        distance = abs(number - bookmark["number"])
+        distance = min(abs(number - anchor) for anchor in numbers)
         if distance <= span:
             distances[shot] = min(distances.get(shot, distance), distance)
     return sorted(distances, key=lambda shot: (distances[shot], -int(shot)))[:limit]

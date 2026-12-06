@@ -321,27 +321,45 @@ class Detector:
 
     def rebind(self, old: str, new: str) -> None:
         """撮影の番号が変わったときに、照合と候補の記録も付け替える。"""
-        if old == new:
+        if old == new or old not in self._named_captures:
             return
         for index, (t, name, features) in enumerate(self._captures):
             if name == old:
                 self._captures[index] = t, new, features
         for entries in (
-            self._named_captures, self._known, self._candidate_since,
+            self._named_captures, self._candidate_since,
             self._candidate_count, self._needs_better,
         ):
             if old in entries:
                 entries[new] = entries.pop(old)
-        self._candidate_names = [new if name == old else name for name in self._candidate_names]
+        if old not in self._known:
+            self._candidate_names = [new if name == old else name for name in self._candidate_names]
         if self._page_match is not None and self._page_match[1] == old:
             self._page_match = self._page_match[0], new
 
-    def add_known(self, name: str, features: PageFeatures) -> None:
-        """以前の撮影の特徴を登録し、古い登録から捨てる。"""
+    def add_known(self, name: str, features: PageFeatures) -> str | None:
+        """以前の撮影の特徴を登録し、照合候補にない古い登録から捨てる。"""
         self._known.pop(name, None)
         self._known[name] = features
         if len(self._known) > 64:
-            del self._known[next(iter(self._known))]
+            candidates = set(self._candidate_names)
+            discarded = next(
+                (name for name in self._known if name not in candidates), next(iter(self._known)),
+            )
+            del self._known[discarded]
+            return discarded
+        return None
+
+    def replace_features(self, name: str, features: PageFeatures) -> None:
+        """置き換えた画像の特徴を、登録済みの照合先に反映する。"""
+        if name in self._named_captures:
+            self._named_captures[name] = features
+            for index, (t, shot, _) in enumerate(self._captures):
+                if shot == name:
+                    self._captures[index] = t, name, features
+                    break
+        if name in self._known:
+            self._known[name] = features
 
     def set_candidates(self, names: list[str]) -> None:
         """台帳で選んだ照合先を近い順に受け取る。"""

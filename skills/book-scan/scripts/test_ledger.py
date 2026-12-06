@@ -371,6 +371,49 @@ def test_invalid_visit() -> None:
                 assert False, invalid
 
 
+def test_visit_latest_can_precede_ledger_registration() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        for shot in ("0001", "0002"):
+            ledger.ensure_shot(book, shot, [""])
+        for invalid in ("3", "00003", "abcd", 3):
+            try:
+                ledger.record_visit(book, "0001", latest=invalid)
+            except ValueError as exc:
+                assert "latest" in str(exc)
+            else:
+                assert False, invalid
+
+        assert ledger.record_visit(book, "0001", latest="0001")["visit"]["latest"] == "0002"
+        data = ledger.record_visit(book, "0001", latest="0003")
+        assert data["visit"]["latest"] == "0003"
+        assert not data["derived"]["bookmark"]["visited"]
+        data = ledger.ensure_shot(book, "0003", [""])
+        assert data["derived"]["bookmark"]["visited"]
+        assert data["derived"]["bookmark"]["shot"] == "0001"
+        data = ledger.ensure_shot(book, "0004", [""])
+        assert not data["derived"]["bookmark"]["visited"]
+        assert data["derived"]["bookmark"]["shot"] == "0004"
+
+
+def test_clear_visit() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        path = book / ledger.LEDGER_FILE
+        assert ledger.clear_visit(book)["derived"]["bookmark"] is None
+        assert not path.exists()
+        for shot in ("0001", "0002"):
+            ledger.ensure_shot(book, shot, [""])
+        ledger.record_visit(book, "0001")
+        cleared = ledger.clear_visit(book)
+        assert "visit" not in cleared
+        assert not cleared["derived"]["bookmark"]["visited"]
+        assert cleared["derived"]["bookmark"]["shot"] == "0002"
+        with patch.object(ledger, "_write", wraps=ledger._write) as write:
+            assert ledger.clear_visit(book) == cleared
+        write.assert_not_called()
+
+
 def test_match_candidates() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory)
@@ -390,6 +433,25 @@ def test_match_candidates() -> None:
         assert ledger.match_candidates(data, span=0, limit=6) == ["0003"]
         assert ledger.match_candidates(data, span=20, limit=1, exclude=iter(["0003"])) == ["0004"]
         assert ledger.match_candidates(data, span=20, limit=0) == []
+
+
+def test_match_candidates_uses_numbered_sides_of_bookmark() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory)
+        path = book / ledger.LEDGER_FILE
+        path.write_text(json.dumps(_fixture({
+            "0001": {"": "9998"}, "0002": {"L": "9999", "R": None},
+        })), encoding="utf-8")
+        data = ledger.load(book)
+        assert data["derived"]["bookmark"]["page"] == "0002R"
+        assert data["derived"]["bookmark"]["number"] is None
+        assert ledger.match_candidates(data, span=1, limit=6) == ["0002", "0001"]
+
+        path.write_text(json.dumps(_fixture({
+            "0001": {"": "20"}, "0002": {"L": "21", "R": "22"}, "0003": {"": "23"},
+        })), encoding="utf-8")
+        data = ledger.record_visit(book, "0002")
+        assert ledger.match_candidates(data, span=1, limit=6) == ["0002", "0003", "0001"]
 
 
 def test_find_page() -> None:
@@ -627,7 +689,10 @@ if __name__ == "__main__":
     test_sessions_and_bookmark_with_legacy_ledger()
     test_record_visit_and_remove_shot()
     test_invalid_visit()
+    test_visit_latest_can_precede_ledger_registration()
+    test_clear_visit()
     test_match_candidates()
+    test_match_candidates_uses_numbered_sides_of_bookmark()
     test_find_page()
     test_thread_writes_keep_every_reading()
     test_stale_lock_and_saved_derived()

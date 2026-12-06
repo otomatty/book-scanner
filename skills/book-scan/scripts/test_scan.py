@@ -60,6 +60,7 @@ class FakeDetector:
         self.candidate_lists = []
         self.known = []
         self.needs_better = []
+        self.replaced_features = []
 
     def update(self, t, small):
         assert t >= 0
@@ -83,6 +84,9 @@ class FakeDetector:
 
     def set_needs_better(self, name, flag):
         self.needs_better.append((name, flag))
+
+    def replace_features(self, name, features):
+        self.replaced_features.append((name, features))
 
 
 class FakeSound:
@@ -473,6 +477,11 @@ def test_replace_with_better_candidate():
             assert improvement["replaced"] == ("raw/_replaced/0001-1.jpg" if keep else None)
             assert detector.bindings == ["0001"]
             assert detector.needs_better == [("0001", True), ("0001", False)]
+            (name, features), = detector.replaced_features
+            assert name == "0001"
+            expected = scan.detect.describe_page(downscale(sharp), config)
+            assert np.array_equal(features.descriptors, expected.descriptors)
+            assert np.array_equal(features.points, expected.points)
             rows = recorded_rows(scanner)
             assert [row["candidate"] for row in rows if "candidate" in row] == ["0001", "0001"]
             quality = [row for row in rows if row.get("event") == "quality"]
@@ -498,10 +507,28 @@ def test_replace_previous_shot():
         assert destination.read_bytes() == scan.jpeg_bytes(sharp, 95)
         assert scanner.summary()["improved"][0]["file"] == "0012.jpg"
         assert scanner.summary()["count"] == 0
-        assert detector.needs_better == [("0012", False)]
+        assert detector.needs_better == [("0012", True), ("0012", False)]
+        assert [name for name, _ in detector.replaced_features] == ["0012"]
 
 
-def test_replace_restores_original_after_retries():
+def test_previous_shot_keeps_retry_interval_without_replacement():
+    _, blurred = quality_frames()
+    with tempfile.TemporaryDirectory() as tmp:
+        scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
+        scanner.raw_dir.mkdir()
+        scan.capture.save_jpeg(blurred, scanner.raw_dir / "0012.jpg")
+        detector = FakeDetector(
+            [FakeDecision("same_page", candidate="0012")], small_shape=downscale(blurred).shape,
+        )
+        config = scan.detect.Config(improve_margin=1.0)
+        scanner.run(nullcontext([blurred]), detector, downscale, config)
+        assert scanner.error is None, scanner.error
+        assert scanner.summary()["improved"] == []
+        assert detector.needs_better == [("0012", True)]
+        assert detector.replaced_features == []
+
+
+def test_replace_keeps_original_during_failed_retries():
     sharp, blurred = quality_frames()
     with tempfile.TemporaryDirectory() as tmp:
         scanner = scan.Scanner(Path(tmp), record=False, sound=False, pagenum=False)
@@ -511,9 +538,13 @@ def test_replace_restores_original_after_retries():
         destination = scanner.raw_dir / "0001.jpg"
         replace = os.replace
         attempted = []
+        original = scan.jpeg_bytes(blurred, 95)
 
         def locked_destination(source, target):
+            assert source != destination
             if target == destination and source.suffix == ".tmp":
+                assert destination.read_bytes() == original
+                assert (scanner.raw_dir / "_replaced/0001-1.jpg").read_bytes() == original
                 attempted.append(target)
                 raise PermissionError("JPEG is locked")
             replace(source, target)
@@ -522,9 +553,10 @@ def test_replace_restores_original_after_retries():
             scanner.run(nullcontext([blurred, sharp]), detector, downscale, scan.detect.Config())
         assert scanner.error is None, scanner.error
         assert attempted == [destination] * 5 and sleep.call_count == 4
-        assert destination.read_bytes() == scan.jpeg_bytes(blurred, 95)
+        assert destination.read_bytes() == original
         assert not list((scanner.raw_dir / "_replaced").iterdir())
         assert scanner.summary()["improved"] == []
+        assert detector.replaced_features == []
 
 
 def test_retake_discards_candidates():
@@ -627,6 +659,175 @@ def test_visit_only_when_match_differs_from_last_shot():
                 assert data["visit"]["shot"] == "0001"
                 assert scanner.summary()["visits"] == ["0001"]
                 assert data["derived"]["bookmark"]["visited"] is True
+
+
+def test_return_to_last_shot_clears_visit_after_delayed_registration():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.raw_dir.mkdir()
+        scan.capture.save_jpeg(frame(80), scanner.raw_dir / "0001.jpg")
+        scanner._update_ledger(ledger.ensure_shot(book, "0001", ["L"]))
+        detector = FakeDetector([
+            FakeDecision("captured", True), FakeDecision("same_page", match="0001"),
+            FakeDecision("same_page", match="0002"),
+        ])
+
+        def frames():
+            yield frame(120)
+            yield frame(80)
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: scanner.visits == ["0001"], timeout=5)
+            assert ledger.load(book)["visit"]["latest"] == "0002"
+            scanner._update_ledger(ledger.ensure_shot(book, "0002", ["L"]))
+            assert scanner.status()["ledger"]["bookmark"]["visited"]
+            yield frame(120)
+
+        scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None, scanner.error
+        assert "visit" not in ledger.load(book)
+        bookmark = scanner.status()["ledger"]["bookmark"]
+        assert bookmark["shot"] == "0002" and not bookmark["visited"]
+
+
+def test_new_capture_clears_visit_even_when_reusing_number():
+    for retake in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            raw = book / "raw"
+            raw.mkdir()
+            scan.capture.save_jpeg(frame(80), raw / "0001.jpg")
+            ledger.ensure_shot(book, "0001", ["L"])
+            scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+            detector = FakeDetector([
+                FakeDecision("captured", True), FakeDecision("same_page", match="0001"),
+                FakeDecision("captured", True),
+            ])
+            latest = "0002" if retake else "0003"
+
+            def frames():
+                yield frame(120)
+                wait_for_shots(scanner, 1)
+                scanner._update_ledger(ledger.ensure_shot(book, "0002", ["L"]))
+                yield frame(80)
+                with scanner.changed:
+                    assert scanner.changed.wait_for(lambda: scanner.visits == ["0001"], timeout=5)
+                assert scanner.status()["ledger"]["bookmark"]["visited"]
+                if retake:
+                    assert scanner.retake() == {"retaken": True, "count": 0}
+                yield frame(150)
+
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+            assert scanner.error is None, scanner.error
+            assert scanner.shots[-1]["file"] == f"{latest}.jpg"
+            assert "visit" not in ledger.load(book)
+            data = ledger.ensure_shot(book, latest, ["L"])
+            assert data["derived"]["bookmark"]["shot"] == latest
+            assert not data["derived"]["bookmark"]["visited"]
+
+
+def test_new_capture_clears_visit_from_previous_session():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        raw = book / "raw"
+        raw.mkdir()
+        for name in ("0001", "0002"):
+            scan.capture.save_jpeg(frame(80), raw / f"{name}.jpg")
+            ledger.ensure_shot(book, name, ["L"])
+        ledger.record_visit(book, "0001")
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        assert scanner.status()["ledger"]["bookmark"]["visited"]
+        scanner.run(nullcontext([frame(120)]), FakeDetector([FakeDecision("captured", True)]), downscale, FakeConfig())
+        assert scanner.error is None, scanner.error
+        assert scanner.visits == []
+        assert "visit" not in ledger.load(book)
+        assert not scanner.status()["ledger"]["bookmark"]["visited"]
+
+
+def test_visit_retries_once_when_missing_shot_is_registered():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        visit = FakeDecision("same_page", match="0001")
+        detector = FakeDetector([FakeDecision("captured", True)] * 2 + [visit] * 4)
+
+        def frames():
+            yield frame(80)
+            yield frame(120)
+            yield frame(80)
+            with scanner.changed:
+                assert scanner.changed.wait_for(lambda: scanner.visit_pending is not None, timeout=5)
+            yield frame(80)
+            yield frame(80)
+            record_visit.assert_called_once_with(book, "0001", session=scanner.session, latest="0002")
+            assert not scanner.save_queue
+            ledger.ensure_shot(book, "0001", ["L"])
+            scanner._update_ledger(ledger.ensure_shot(book, "0002", ["L"]))
+            yield frame(80)
+
+        with patch.object(ledger, "record_visit", wraps=ledger.record_visit) as record_visit:
+            scanner.run(nullcontext(frames()), detector, downscale, FakeConfig())
+        assert scanner.error is None, scanner.error
+        assert record_visit.call_count == 2
+        assert scanner.visits == ["0001"] and scanner.visit_pending is None
+        assert ledger.bookmark(book)["visited"]
+
+
+def test_visit_can_be_retried_during_pagenum_shutdown():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        reader = FakePagenumReader((22, 23), (24, 25))
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum_reader=reader)
+        image = spread()
+        detector = FakeDetector([
+            FakeDecision("captured", True), FakeDecision("captured", True),
+            FakeDecision("same_page", match="0001"),
+        ], small_shape=downscale(image).shape)
+        release = threading.Event()
+
+        def delayed_read(bands):
+            assert release.wait(5)
+            return FakePagenumReader.read(reader, bands)
+
+        with patch.object(reader, "read", side_effect=delayed_read):
+            try:
+                scanner.run(nullcontext([image] * 3), detector, downscale, FakeConfig())
+                assert scanner.visit_pending is not None
+            finally:
+                release.set()
+                scanner._close_pagenum()
+        assert scanner.error is None, scanner.error
+        assert scanner.visits == ["0001"]
+        assert ledger.bookmark(book)["shot"] == "0001" and ledger.bookmark(book)["visited"]
+
+
+def test_failed_and_evicted_features_can_be_requested_again():
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        scanner = scan.Scanner(book, record=False, sound=False, pagenum=False)
+        scanner.config = FakeConfig()
+        scanner.detector = scan.detect.Detector(scanner.config)
+        scanner.raw_dir.mkdir()
+        data = ledger.record_reading(book, "0065", "L", "capture", ledger.make_reading("ok", text="20"))
+        scanner._update_ledger(data)
+        assert scanner.feature_queue.popleft() == "0065"
+        scanner._load_features(["0065"])
+        assert "0065" not in scanner.feature_requested
+
+        features = scan.detect.PageFeatures(np.empty((0, 2)), None)
+        for index in range(1, 65):
+            name = f"{index:04d}"
+            scanner.detector.add_known(name, features)
+            scanner.feature_requested.add(name)
+        scan.capture.save_jpeg(frame(80), scanner.raw_dir / "0065.jpg")
+        scanner._update_ledger(data)
+        assert scanner.feature_queue.popleft() == "0065"
+        scanner._load_features(["0065"])
+        assert "0065" in scanner.feature_requested and "0001" not in scanner.feature_requested
+
+        data = ledger.record_reading(book, "0001", "L", "capture", ledger.make_reading("ok", text="18"))
+        scanner._update_ledger(data)
+        assert list(scanner.feature_queue) == ["0001"]
 
 
 def test_retake_saved():
@@ -854,8 +1055,8 @@ def test_scan_page_hides_ledger():
     poll = html.split("async function poll()", 1)[1].split("async function action", 1)[0]
     assert 'id="ledger"' not in html and 'id="ledger-unavailable"' not in html
     assert "#ledger" not in html and "status.ledger" not in poll
-    assert "status.attention_counts[" in poll and "attentionCounts" not in html
-    assert "previousAttentionCounts = status.attention_counts ?? {}" in poll
+    assert "status.attention.map" in poll
+    assert "previousAttentionCounts" not in html and "playTone(600" not in html
 
 
 def test_http():
@@ -1007,10 +1208,17 @@ if __name__ == "__main__":
     test_attention()
     test_replace_with_better_candidate()
     test_replace_previous_shot()
-    test_replace_restores_original_after_retries()
+    test_previous_shot_keeps_retry_interval_without_replacement()
+    test_replace_keeps_original_during_failed_retries()
     test_retake_discards_candidates()
     test_visits_and_ledger_candidates()
     test_visit_only_when_match_differs_from_last_shot()
+    test_return_to_last_shot_clears_visit_after_delayed_registration()
+    test_new_capture_clears_visit_even_when_reusing_number()
+    test_new_capture_clears_visit_from_previous_session()
+    test_visit_retries_once_when_missing_shot_is_registered()
+    test_visit_can_be_retried_during_pagenum_shutdown()
+    test_failed_and_evicted_features_can_be_requested_again()
     test_retake_saved()
     test_retake_during_save()
     test_recording_retake()

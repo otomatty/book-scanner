@@ -431,7 +431,7 @@ def test_known_page_matches() -> None:
     detector.rebind("0009", "0012")
     first = hold(detector, frame, 0)
     assert not any(d.capture for d in first)
-    assert first[-1].state == "same_page" and first[-1].match == "0012"
+    assert first[-1].state == "same_page" and first[-1].match == "0009"
 
 
 def test_rebind_and_undo_candidates() -> None:
@@ -457,6 +457,60 @@ def test_rebind_and_undo_candidates() -> None:
     assert detector.update(8.125, frame).candidate is None
     detector.set_needs_better("0012", True)
     assert detector.update(8.25, frame).candidate == "0012"
+
+
+def test_rebind_keeps_known_features() -> None:
+    config = detect.Config()
+    detector = detect.Detector(config)
+    older = detect.describe_page(page(1), config)
+    other = detect.describe_page(page(2), config)
+    detector.add_known("0001", older)
+    detector.add_known("0002", other)
+    detector.set_candidates(["0001", "0002"])
+    assert hold(detector, page(3), 0, frames=6)[-1].capture
+    detector.bind_last("0001")
+    current = detector._named_captures["0001"]
+
+    detector.rebind("0001", "0002")
+    assert detector._known["0001"] is older
+    assert detector._known["0002"] is other
+    assert detector._named_captures["0002"] is current
+    assert detector._candidate_names == ["0001", "0002"]
+
+
+def test_known_cache_prefers_current_candidates() -> None:
+    detector = detect.Detector(detect.Config())
+    features = detect.PageFeatures(np.empty((0, 2)), None)
+    names = [f"{i:04d}" for i in range(1, 67)]
+    detector.set_candidates([names[0]])
+    for name in names[:64]:
+        assert detector.add_known(name, features) is None
+
+    assert detector.add_known(names[64], features) == names[1]
+    assert len(detector._known) == 64 and names[0] in detector._known
+    assert names[1] not in detector._known
+    detector.set_candidates(names)
+    assert detector.add_known(names[65], features) == names[0]
+    assert len(detector._known) == 64 and names[65] in detector._known
+
+
+def test_replace_features_updates_recent_and_known_matches() -> None:
+    config = detect.Config()
+    detector = detect.Detector(config)
+    original = page(1)
+    replacement = page(2)
+    new_features = detect.describe_page(replacement, config)
+    assert hold(detector, original, 0, frames=6)[-1].capture
+    detector.bind_last("0001")
+    detector.add_known("0012", detect.describe_page(page(3), config))
+
+    detector.replace_features("0001", new_features)
+    detector.replace_features("0012", new_features)
+    detector.replace_features("0099", new_features)
+    assert detector._captures[-1][2] is new_features
+    assert detector._named_captures == {"0001": new_features}
+    assert detector._known == {"0012": new_features}
+    assert hold(detector, replacement, 1.25)[-1].match == "0001"
 
 
 def test_invalid_detector_limits() -> None:
@@ -626,6 +680,9 @@ if __name__ == "__main__":
     test_older_page_matches()
     test_known_page_matches()
     test_rebind_and_undo_candidates()
+    test_rebind_keeps_known_features()
+    test_known_cache_prefers_current_candidates()
+    test_replace_features_updates_recent_and_known_matches()
     test_invalid_detector_limits()
     test_replay()
     test_replay_missing_config()
