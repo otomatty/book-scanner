@@ -531,7 +531,12 @@ class Detector:
 
 
 def replay(rec: Path, config_path: Path | None = None) -> dict:
-    """録画から判定を再生する。ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。"""
+    """録画から判定を再生する。
+
+    撮影中と同じく、撮影と置き換えの点数で候補の間隔を切り替え、置き換えた候補の特徴で照合する。
+    台帳の候補（set_candidates）と以前の撮影の回の特徴（add_known）は録画にないので使わない。
+    ぼけの記録がなければ縮小画像で測るため、元の解像度での値とは異なる。
+    """
     if config_path is not None and not config_path.is_file():
         raise FileNotFoundError(config_path)
     detector = Detector(load_config(rec / "config.json" if config_path is None else config_path))
@@ -599,6 +604,7 @@ def replay(rec: Path, config_path: Path | None = None) -> dict:
                 })
                 current_quality[shot] = measured
                 detector.set_needs_better(shot, not measured["good"])
+                detector.replace_features(shot, describe_page(frame, detector.config))
         if row["capture"]:
             recorded_captures.append(index)
         states[decision.state] += 1

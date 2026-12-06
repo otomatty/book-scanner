@@ -12,6 +12,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -680,6 +681,40 @@ def test_replay_retries_until_quality_improves() -> None:
         assert [row["i"] for row in summary["replacements"]] == [38]
 
 
+def test_replay_replaces_features_with_accepted_candidate() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp)
+        original = page()
+        candidate = np.roll(original, 5, axis=1)
+        for filename, frame in (("original.jpg", original), ("candidate.jpg", candidate)):
+            ok, jpeg = cv2.imencode(".jpg", frame)
+            assert ok
+            (rec / filename).write_bytes(jpeg.tobytes())
+        rows = [
+            {
+                "i": i, "t": (i - 1) * 0.125, "capture": i == 6,
+                "file": "original.jpg" if i <= 6 else "candidate.jpg",
+            }
+            for i in range(1, 23)
+        ]
+        rows.extend((
+            {"event": "quality", "i": 6, "blur": 0.3},
+            {"event": "quality", "i": 22, "blur": 0.0},
+        ))
+        (rec / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        with patch.object(detect.Detector, "replace_features") as replace_features:
+            summary = detect.replay(rec)
+
+        assert [row["i"] for row in summary["replacements"]] == [22]
+        replace_features.assert_called_once()
+        shot, actual = replace_features.call_args.args
+        assert shot == "0001"
+        expected = detect.describe_page(cv2.imread(str(rec / "candidate.jpg")), detect.Config())
+        np.testing.assert_array_equal(actual.points, expected.points)
+        np.testing.assert_array_equal(actual.descriptors, expected.descriptors)
+
+
 if __name__ == "__main__":
     test_first_capture()
     test_blur_score()
@@ -712,4 +747,5 @@ if __name__ == "__main__":
     test_replay_retake()
     test_replay_candidates_quality_and_matches()
     test_replay_retries_until_quality_improves()
+    test_replay_replaces_features_with_accepted_candidate()
     print("OK")
