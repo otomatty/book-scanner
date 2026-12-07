@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import urllib.request
 
@@ -93,6 +94,14 @@ def test_parse_ndl():
     assert bookinfo.parse_ndl(b"not xml", ISBN) is None
     evil = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><rss><channel/></rss>'
     assert bookinfo.parse_ndl(evil, ISBN) is None
+    # 有効な書誌を含む XML は、宣言がなければ書誌を返し、同じ XML に DTD を足すと None を返す。
+    assert bookinfo.parse_ndl(NDL_XML, ISBN)["title"].startswith("Real World HTTP")
+    declaration = b'<!DOCTYPE rss [<!ENTITY a "b">]>\n'
+    with_dtd = NDL_XML.replace(b"<rss ", declaration + b"<rss ", 1)
+    assert bookinfo.parse_ndl(with_dtd, ISBN) is None
+    # 総ページ数の上限を超える値は使わない。
+    huge = NDL_XML.replace(b"466p", b"10000000p")
+    assert bookinfo.parse_ndl(huge, ISBN)["total_pages"] is None
     no_pages = NDL_XML.replace("466p".encode(), "21cm".encode())
     assert bookinfo.parse_ndl(no_pages, ISBN)["total_pages"] is None
     # 古い仕様の dcterms:extent も読む。
@@ -131,6 +140,20 @@ def test_lookup_ndl_failures(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", broken)
     assert bookinfo.lookup_ndl(ISBN) is None
+
+    # 応答の途中で切れても、例外にせず None を返す（Haiku の読み取りに進む）。
+    class Truncated:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            raise http.client.IncompleteRead(b"<rss>", 100)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout=None: Truncated())
+    assert bookinfo.lookup_ndl(ISBN) is None
     monkeypatch.setattr(urllib.request, "urlopen",
                         lambda request, timeout=None: io.BytesIO(b"x" * (bookinfo.NDL_MAX_BYTES + 10)))
     assert bookinfo.lookup_ndl(ISBN) is None
@@ -153,7 +176,33 @@ def test_read_cover_uses_call_json(monkeypatch):
     assert calls[0]["images"] == [b"a", b"b"] and calls[0]["purpose"] == "cover" and calls[0]["backend"] == "api"
 
 
-def test_import_sets_msmf_option_before_cv2():
-    # cv2 を先に読むとカメラを開くのに数十秒かかるので、bookinfo を読んだ時点で環境変数が "0" になっていること。
+def _run_python(code, **env):
     import os
-    assert os.environ.get("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS") == "0"
+    import subprocess
+    import sys
+
+    full = {key: value for key, value in os.environ.items() if key != "OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"}
+    full.update(env)
+    scripts = os.path.dirname(os.path.abspath(__file__))
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                            env=full, cwd=scripts)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_import_sets_msmf_option_before_cv2():
+    # cv2 を先に読むとカメラを開くのに数十秒かかるので、bookinfo を読む前は cv2 が無く、
+    # cv2 が読み込まれた時点で環境変数が "0" になっていること。別のプロセスで確かめる。
+    code = (
+        "import os, sys\n"
+        "assert 'cv2' not in sys.modules\n"
+        "import bookinfo\n"
+        "assert 'cv2' in sys.modules\n"
+        "print(os.environ.get('OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS'))\n"
+    )
+    assert _run_python(code) == "0"
+    # 利用者が値を決めていれば上書きしない。
+    assert _run_python(code, OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS="1") == "1"
+    # cv2 を読み込む import の前にある（cv2 を読む import の行より前で設定している）。
+    source = open(bookinfo.__file__, encoding="utf-8").read()
+    assert source.index("setdefault(") < source.index("\nimport cv2")

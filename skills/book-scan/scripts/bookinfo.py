@@ -17,12 +17,15 @@ NDL サーチの OpenSearch API について（2026-12-07 に実物の応答で�
 """
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+MAX_TOTAL_PAGES = 5000  # 総ページ数の上限（紙の本として十分。これを超える値は信用しない）
 
 # MSMF で開くのに数十秒かかるのを避ける（cv2 の import より前に必要。capture.py と同じ）
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
@@ -157,7 +160,7 @@ def parse_ndl(body: bytes, isbn: str) -> dict | None:
         pages = int(match.group(1)) if match else None
         return {
             "title": title, "author": "、".join(authors), "publisher": _text(item, "dc:publisher"),
-            "total_pages": pages if pages and pages >= 1 else None, "isbn": isbn, "source": "ndl",
+            "total_pages": pages if pages and 1 <= pages <= MAX_TOTAL_PAGES else None, "isbn": isbn, "source": "ndl",
         }
     return None
 
@@ -171,7 +174,7 @@ def lookup_ndl(isbn: str, *, timeout: float = 10) -> dict | None:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(NDL_MAX_BYTES + 1)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     if len(body) > NDL_MAX_BYTES:
         return None

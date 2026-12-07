@@ -92,8 +92,11 @@ COVER_SIDES = ("front", "back")
 COVER_THUMB_WIDTH = 240
 COVER_MAX_WIDTH = 1600
 REGISTER_PREFIX = ".register-"
+REGISTERING_PREFIX = ".registering-"  # 公開前の作業フォルダの一時名（起動時の掃除の対象にならない）
+REGISTERING_STALE_S = 60
 TRASH_DIR = ".trash"
 META_FIELD_MAX = 200
+MAX_TOTAL_PAGES = bookinfo.MAX_TOTAL_PAGES
 REGISTER_MESSAGES = {
     "front": "表紙をカメラに見せてください",
     "back": "本を裏返して、裏表紙をカメラに見せてください",
@@ -105,7 +108,8 @@ SHUTDOWN_STOP_TIMEOUT = 30
 PAGENUM_JOIN_TIMEOUT = 20
 PENDING_FILE = "app_pending.json"
 ISSUED_FILE = "app_issues.json"
-PROCESSING_LOCK = "processing.lock"
+PROCESSING_LOCK = "processing.lock"  # 古い名前（読むだけ）。今は持ち主ごとの processing-<pid>.lock
+PROCESSING_MARKS = "processing-*.lock"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
@@ -146,6 +150,7 @@ class ArmedDetector:
 COVER_CHANGE_PIXEL_DIFF = 20  # 基準の画面と比べて「変わった画素」とみなす灰色の差
 COVER_CHANGE_MIN = 0.08  # 変わった画素が画面のこの割合以上なら、何かが置かれたとみなす
 COVER_LIFT_MIN = 0.3  # 動いている間の差の最大がこの割合以上なら、本を持ち上げた・裏返したとみなす
+COVER_EMPTY_UNIFORM = 0.9  # 最初の画面のこの割合以上が一様なら、空のマットらしいとみなす
 COVER_STATES = ("dark", "no_book", "hand")  # 白いページの判定が本を見つけられなかった状態（紙の中の肌色の印刷も hand になる）
 
 
@@ -160,8 +165,11 @@ class CoverDetector:
     撮らずに静止が続いた画面（空のマットなど）と、撮った画面は、新しい基準にする。
     hand は動きが無いとき settling として返す（ArmedDetector が動きとみなさないため）。
     mat（何も置かれていないマットの灰色の縮小画面）を渡すと、それに近い静止画面は何も置かれていない
-    とみなして撮らない。mat_found には、最初のフレームが空のマットだったと思われるとき、撮れた時点で
-    その画面が入る（最初から本があったときは None）。
+    とみなして撮らない。mat_found には、撮れた時点でマットだと分かった画面が入る。
+    mat を渡されていないときは、動きの間に差が COVER_LIFT_MIN 以上になった（持ち上げた）あとの最初の静止を
+    撮らず、空のマットの候補（_mat_candidate）にして基準にする（最初の画面がほぼ一様なら、それを最初から
+    候補にする）。次に動いて止まったとき、候補と
+    COVER_CHANGE_MIN 以上違えば撮り（候補を mat_found にする）、近ければ撮らない。
     """
 
     def __init__(self, config, inner=None, mat=None):
@@ -169,6 +177,7 @@ class CoverDetector:
         self.inner = inner if inner is not None else detect.Detector(config)
         self._mat = mat
         self.mat_found = None
+        self._mat_candidate = None  # mat が分からないとき、持ち上げのあとの最初の静止画面（空のマットかもしれない）
         self._first = None
         self._base = None
         self._still_since = None
@@ -182,8 +191,19 @@ class CoverDetector:
             return 1.0
         return float(np.count_nonzero(cv2.absdiff(a, b) > COVER_CHANGE_PIXEL_DIFF)) / a.size
 
+    @staticmethod
+    def _looks_empty(gray):
+        """画面のほとんどが一様（ほぼ同じ灰色）なら、何も置かれていないマットらしい。"""
+        gray = gray.astype(np.int16)
+        return float(np.count_nonzero(np.abs(gray - int(np.median(gray))) <= COVER_CHANGE_PIXEL_DIFF)) / gray.size >= COVER_EMPTY_UNIFORM
+
     def _note_capture(self, gray):
-        if self._first is not None and self._diff(gray, self._first) >= COVER_CHANGE_MIN:
+        if self._mat is not None:
+            return
+        if self._mat_candidate is not None:
+            if self._diff(gray, self._mat_candidate) >= COVER_CHANGE_MIN:
+                self.mat_found = self._mat_candidate
+        elif self._first is not None and self._diff(gray, self._first) >= COVER_CHANGE_MIN:
             self.mat_found = self._first
 
     def update(self, t, small):
@@ -191,6 +211,8 @@ class CoverDetector:
         gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         if self._first is None:
             self._first = gray
+            if self._mat is None and self._looks_empty(gray):
+                self._mat_candidate = gray
         if decision.capture:
             self._own_last = False
             self._note_capture(gray)
@@ -213,8 +235,15 @@ class CoverDetector:
         features["cover_change"] = change
         if t < self._still_since + self.config.still_s or self._fired:
             return dataclasses.replace(decision, state=state, features=features)
-        empty = self._mat is not None and self._diff(gray, self._mat) < COVER_CHANGE_MIN
+        reference = self._mat if self._mat is not None else self._mat_candidate
+        empty = reference is not None and self._diff(gray, reference) < COVER_CHANGE_MIN
         if empty or (change < COVER_CHANGE_MIN and self._peak < COVER_LIFT_MIN):
+            self._base = gray
+            self._peak = 0.0
+            return dataclasses.replace(decision, state=state, features=features)
+        if reference is None and self._peak >= COVER_LIFT_MIN:
+            # マットが分からないまま持ち上げた。空のマットかもしれないので撮らず、候補にして基準にする。
+            self._mat_candidate = gray
             self._base = gray
             self._peak = 0.0
             return dataclasses.replace(decision, state=state, features=features)
@@ -683,14 +712,14 @@ class Processor:
         self.marked = False
 
     def _sync_mark(self):
-        """仕事がある間だけ、本のフォルダに processing.lock（別のアプリのインスタンスが見る印）を置く。
+        """仕事がある間だけ、本のフォルダに processing-<pid>.lock（別のアプリのインスタンスが見る印。持ち主ごと）を置く。
 
         self.changed の中で呼ぶ。仕事は、実行中、または（閉じていなければ）待ち行列・仕上げの待ち。
         本のフォルダがなければ作り直さない。書けない・消せないときは何もしない。"""
         busy = self.running or (not self.closing and bool(self.queue or self.full))
         if busy == self.marked:
             return
-        path = self.books_dir / self.book / PROCESSING_LOCK
+        path = self.books_dir / self.book / f"processing-{os.getpid()}.lock"
         with suppress(OSError):
             if busy:
                 if path.parent.is_dir():
@@ -814,6 +843,11 @@ class Processor:
         with self.changed:
             busy = self.in_flight()
             return _pending_on_disk(self.books_dir / self.book, exclude=busy)
+
+    def busy(self):
+        """実行中、待ち行列、仕上げの待ちのどれかがあるか。一度の観測で読む。"""
+        with self.changed:
+            return bool(self.running or self.queue or self.full)
 
     def status(self):
         with self.changed:
@@ -1268,7 +1302,7 @@ class Book:
             return {"numbering": kind, "title": title,
                     "cells": [cell(kind, number) for number in range(first, last + 1)]}
 
-        arabic = max(self.total or 0, max((n for kind, n in by_number if kind == "arabic"), default=0))
+        arabic = min(MAX_TOTAL_PAGES, max(self.total or 0, max((n for kind, n in by_number if kind == "arabic"), default=0)))
         roman = max((n for kind, n in by_number if kind == "roman"), default=0)
         bands = [band("roman", 1, roman, "前付け")] if roman else []
         for first in range(1, arabic + 1, 30):
@@ -1344,6 +1378,7 @@ class Registration:
     version: dict = field(default_factory=lambda: {"front": 0, "back": 0})
     mat: object = None  # 何も置かれていないマットの灰色の縮小画面（表紙の段で最初に何も無かったときだけ）
     lock: object = field(default_factory=threading.RLock)
+    calling: int | None = None  # 外部呼び出し（NDL、Haiku）を最後に始めた世代
 
 
 def _send_to_trash(path):
@@ -1405,23 +1440,57 @@ def _pid_alive(pid):
     return True
 
 
+class _RelocatedLock:
+    """移したフォルダの中の scan.lock を、返すときに消す（capture.book_lock は入った時のパスを消すため）。"""
+
+    def __init__(self, folder):
+        self.path = folder / "scan.lock"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.path.unlink(missing_ok=True)
+        return False
+
+
+def _lock_owner_alive(folder):
+    """folder/scan.lock の持ち主が生きている（または読めない）なら True。lock がなければ None。"""
+    lock = folder / "scan.lock"
+    if not lock.exists():
+        return None
+    try:
+        pid = json.loads(lock.read_text(encoding="utf-8")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return True
+    return _pid_alive(pid)
+
+
 def sweep_register_folders(root):
-    """異常終了で残った登録の作業フォルダ（.register-*）を消す。
+    """異常終了で残った登録の作業フォルダ（.register-*、公開前の .registering-*）を消す。
     新しい本でも表紙の撮り直しでも、登録中は作業フォルダに scan.lock を置く。
-    scan.lock がない、または scan.lock の pid のプロセスが生きていないものだけ。読めない lock や生きているものは残す。"""
+    scan.lock がない、または scan.lock の pid のプロセスが生きていないものだけ。読めない lock や生きているものは残す。
+    一時名（.registering-*）は、lock を取る前の短い間があるので、lock がなく古いものだけ消す。"""
     if not root.is_dir():
         return
     for work in root.glob(f"{REGISTER_PREFIX}*"):
         if not work.is_dir() or work.is_symlink():
             continue
-        lock = work / "scan.lock"
-        if lock.exists():
+        if _lock_owner_alive(work):
+            continue
+        shutil.rmtree(work, ignore_errors=True)
+    for work in root.glob(f"{REGISTERING_PREFIX}*"):
+        if not work.is_dir() or work.is_symlink():
+            continue
+        alive = _lock_owner_alive(work)
+        if alive is None:
             try:
-                pid = json.loads(lock.read_text(encoding="utf-8")).get("pid")
-            except (OSError, ValueError, AttributeError):
+                if time.time() - work.stat().st_mtime < REGISTERING_STALE_S:
+                    continue
+            except OSError:
                 continue
-            if _pid_alive(pid):
-                continue
+        elif alive:
+            continue
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -1459,6 +1528,7 @@ class App:
         self.raw_cache_lock = threading.Lock()
         # 表紙で本を登録している途中の状態（Registration）と、ごみ箱に移した本（元に戻す札 -> 移した先）。
         self.registration = None
+        self.known_mat = None  # 分かった空のマットの画面。次の登録の mat の初期値にする（カメラは動かない前提）
         self.trashed = {}
         self.error = None
         if book is not None:
@@ -1918,6 +1988,8 @@ class App:
     def _clean_total(total):
         if total is not None and (type(total) is not int or total < 1):
             raise ValueError("総ページ数は 1 以上の整数で入力してください")
+        if total is not None and total > MAX_TOTAL_PAGES:
+            raise ValueError(f"総ページ数は {MAX_TOTAL_PAGES} までにしてください")
         return total
 
     @staticmethod
@@ -2127,28 +2199,21 @@ class App:
                 raise ValueError("読書中の本があります")
             if self._registering():
                 raise ValueError("本の登録の途中です")
-            work = self.root / f"{REGISTER_PREFIX}{secrets.token_hex(4)}"
-            work_guard = None
+            path = self.path(book) if book is not None else None
+            # 一時名のフォルダに scan.lock を取ってから .register-* に公開する（掃除に消されない）。
+            work, work_guard = self._open_work_folder()
             if book is not None:
-                path = self.path(book)
-                work.mkdir(parents=True)
-                guard = capture.book_lock(path)
                 # 撮り直しでも作業フォルダに持ち主の印（scan.lock）を置き、起動時の片付けから守る。
-                work_guard = capture.book_lock(work)
+                guard = capture.book_lock(path)
+                try:
+                    guard.__enter__()
+                except BaseException:
+                    work_guard.__exit__(None, None, None)
+                    shutil.rmtree(work, ignore_errors=True)
+                    raise
             else:
-                guard = capture.book_lock(work)
-            entered = []
-            try:
-                for lock in (guard, work_guard):
-                    if lock is not None:
-                        lock.__enter__()
-                        entered.append(lock)
-            except BaseException:
-                for lock in reversed(entered):
-                    lock.__exit__(None, None, None)
-                shutil.rmtree(work, ignore_errors=True)
-                raise
-            reg = Registration(secrets.token_hex(4), work, book, guard, work_guard)
+                guard, work_guard = work_guard, None
+            reg = Registration(secrets.token_hex(4), work, book, guard, work_guard, mat=self.known_mat)
             try:
                 self._register_capture(reg, "front")
             except BaseException:
@@ -2157,6 +2222,28 @@ class App:
                 raise
             self.registration = reg
             return self._register_status()
+
+    def _open_work_folder(self):
+        """登録の作業フォルダ（.register-<乱数>）を作り、中に scan.lock を取って返す。
+
+        先に掃除の対象にならない一時名で作って lock を取り、改名して公開する。"""
+        token = secrets.token_hex(4)
+        temp = self.root / f"{REGISTERING_PREFIX}{token}"
+        work = self.root / f"{REGISTER_PREFIX}{token}"
+        lock = capture.book_lock(temp)
+        try:
+            lock.__enter__()
+        except BaseException:
+            shutil.rmtree(temp, ignore_errors=True)
+            raise
+        try:
+            os.rename(temp, work)
+        except BaseException:
+            lock.__exit__(None, None, None)
+            shutil.rmtree(temp, ignore_errors=True)
+            raise
+        lock.__exit__(None, None, None)  # 元のパス（もう無い）を消すだけ
+        return work, _RelocatedLock(work)
 
     def _register_capture(self, reg, side):
         """side の画像を 1 枚撮るスキャナーを始める。self.mutations の中で呼ぶ。"""
@@ -2213,12 +2300,13 @@ class App:
 
     def _register_shot_done(self, reading):
         """1 枚撮れたら、別のスレッドで止め、切り出して、次の段へ進む。"""
-        reg = self.registration
+        reg = None
         try:
             if not self.mutations.acquire(timeout=60):
                 self.warnings.append("本の登録の撮影を止められませんでした")
                 return
             try:
+                reg = self.registration  # register_start の代入は self.mutations の中なので、取ってから読む
                 if reg is None or self.active is not reading or reg.reading is not reading:
                     return
                 self._register_halt(reading)
@@ -2255,8 +2343,10 @@ class App:
             self._register_capture(reg, side)
             return
         found = getattr(reading.detector, "mat_found", None)
-        if reg.mat is None and found is not None:
-            reg.mat = found
+        if found is not None:
+            if reg.mat is None:
+                reg.mat = found
+            self.known_mat = found
         cover = reg.work / "cover"
         cover.mkdir(exist_ok=True)
         (cover / f"{side}.jpg").write_bytes(scan.jpeg_bytes(self._crop_cover(image), 92))
@@ -2282,11 +2372,15 @@ class App:
         threading.Thread(target=self._register_lookup, args=(reg, generation), daemon=True).start()
 
     def _register_current(self, reg, generation):
-        """この登録が取り消されも撮り直されもしていないか。self.mutations は取らない。"""
-        if self.registration is not reg:
-            return False
+        """この登録が取り消されも撮り直されもしていないかを確かめ、そうなら「この世代で外部呼び出しを始めた」を記録する。
+
+        確認と記録は reg.lock の中でまとめる。取り消しと撮り直しは reg.lock の中で世代を進めるので、
+        進めたあとは新しい外部呼び出しが始まらない。self.mutations は取らない。"""
         with reg.lock:
-            return reg.generation == generation
+            if self.registration is not reg or reg.generation != generation:
+                return False
+            reg.calling = generation
+            return True
 
     def _register_lookup(self, reg, generation):
         """バーコード、NDL サーチ、必要なら Haiku の順に書誌を調べる。"""
@@ -2395,11 +2489,22 @@ class App:
         cover = path / "cover"
         cover.mkdir(exist_ok=True)
         old = cover / "front.jpg"
-        if old.is_file():
-            archive = cover / "_replaced"
-            archive.mkdir(exist_ok=True)
-            old.replace(archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg")
-        shutil.copyfile(reg.work / "cover" / "front.jpg", old)
+        # 新しい画像を一時ファイルに書き、前の画像はコピーで残し、最後に置き換える（途中で失敗しても前の表紙が残る）。
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cover, prefix=".front-", suffix=".tmp", delete=False) as out:
+                temporary = Path(out.name)
+                out.write((reg.work / "cover" / "front.jpg").read_bytes())
+            if old.is_file():
+                archive = cover / "_replaced"
+                archive.mkdir(exist_ok=True)
+                shutil.copyfile(old, archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg")
+            os.replace(temporary, old)
+        except BaseException:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink()
+            raise
         meta = read_json(path / "book.json", {})
         row = meta.get("cover") if isinstance(meta.get("cover"), dict) else {}
         row = {**row, "front": "cover/front.jpg", "taken_at": timestamp()}
@@ -2580,8 +2685,8 @@ class App:
             return 0
         return sum(1 for file in raw.glob("*.jpg") if scan.SHOT_NAME.fullmatch(file.name))
 
-    def _busy_reason(self, id):
-        """その本を削除・改名できない理由。できるなら None。"""
+    def _busy_reason(self, id, *, own_lock=False):
+        """その本を削除・改名できない理由。できるなら None。own_lock は、自分が scan.lock を取っているとき。"""
         active = self.active
         if active is not None and active.id == id:
             return "読書中・撮影中の本は変えられません"
@@ -2591,19 +2696,20 @@ class App:
         with self.processors_lock:
             processor = self.processors.get(id)
         if processor is not None:
-            status = processor.status()
-            if status["running"] or status["queued"] or processor.full:
+            if processor.busy():
                 return "裏の処理が動いているか待っている本は変えられません"
         # 別のアプリのインスタンスが裏の処理をしている印（自分の印は processors の判定に任せる）。
-        mark = read_json(self.root / id / PROCESSING_LOCK, {})
-        pid = mark.get("pid")
-        if type(pid) is int and pid != os.getpid() and _pid_alive(pid):
-            return "別のアプリで裏の処理をしている本は変えられません"
+        folder = self.root / id
+        for mark_path in [*folder.glob(PROCESSING_MARKS), folder / PROCESSING_LOCK]:
+            mark = read_json(mark_path, {})
+            pid = mark.get("pid") if isinstance(mark, dict) else None
+            if type(pid) is int and pid != os.getpid() and _pid_alive(pid):
+                return "別のアプリで裏の処理をしている本は変えられません"
         with self.retake_lock:
             reading_numbers = self.pagenum_active.get(id, 0) > 0
         if reading_numbers:
             return "撮り直した見開きのページ番号を読んでいる本は変えられません"
-        if (self.root / id / "scan.lock").exists():
+        if not own_lock and (self.root / id / "scan.lock").exists():
             return "撮影の途中の本は変えられません（scan.lock）"
         return None
 
@@ -2658,14 +2764,32 @@ class App:
         with self.mutations:
             path = self.path(id)
             target = self.path(new, must_exist=False)
-            reason = self._busy_reason(id)
-            if reason is not None:
-                raise ValueError(reason)
-            if self._shot_count(path):
-                raise ValueError("撮影画像のある本の ID は変えられません")
-            if target.exists():
-                raise ValueError("その ID は既に使われています")
-            path.rename(target)
+
+            def check(own_lock=False):
+                reason = self._busy_reason(id, own_lock=own_lock)
+                if reason is not None:
+                    raise ValueError(reason)
+                if self._shot_count(path):
+                    raise ValueError("撮影画像のある本の ID は変えられません")
+                if target.exists():
+                    raise ValueError("その ID は既に使われています")
+
+            check()
+            # 別のインスタンスが撮影を始められないよう、scan.lock を取ってから確かめ直して改名する。
+            guard = capture.book_lock(path)
+            try:
+                guard.__enter__()
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from None
+            try:
+                check(own_lock=True)
+                path.rename(target)
+                # 移した先に scan.lock を持ち越さない（返すときは元のパスを消そうとするだけ）。
+                with suppress(OSError):
+                    (target / "scan.lock").unlink(missing_ok=True)
+            finally:
+                with suppress(OSError):
+                    guard.__exit__(None, None, None)
             self._forget_book(id, new)
         return {"id": new}
 
@@ -2726,12 +2850,23 @@ class App:
                     trash = self.root / TRASH_DIR
                     trash.mkdir(exist_ok=True)
                     destination = trash / f"{id}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
-                    path.rename(destination)
-                    # 移した先に撮影のロックを持ち越さない（元に戻したとき使用中に見えないように）。
-                    (destination / "scan.lock").unlink(missing_ok=True)
-                    # 別のインスタンスが送ってしまわないよう、持ち主の印を本のフォルダの隣に置く（書けなくても削除は続ける）。
+                    # 別のインスタンスが送ってしまわないよう、移す前に持ち主の印を隣に置く。書けなければ本は動かさない。
+                    owner = _trash_owner_path(destination)
+                    try:
+                        owner.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                    except OSError as exc:
+                        with suppress(OSError):
+                            owner.unlink(missing_ok=True)
+                        raise ValueError(f"ごみ箱の印を書けなかったので、削除を中止しました（{cli.safe_message(exc)}）") from None
+                    try:
+                        path.rename(destination)
+                    except BaseException:
+                        with suppress(OSError):
+                            owner.unlink(missing_ok=True)
+                        raise
+                    # 移した先に撮影のロックを持ち越さない（元に戻したとき使用中に見えないように）。消せなくても続ける。
                     with suppress(OSError):
-                        _trash_owner_path(destination).write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                        (destination / "scan.lock").unlink(missing_ok=True)
                     undo = secrets.token_urlsafe(8)
                     self.trashed[undo] = (id, destination)
                 else:
@@ -2754,6 +2889,9 @@ class App:
             source.rename(target)
             with suppress(OSError):
                 _trash_owner_path(source).unlink(missing_ok=True)
+            # 消せなかった古い scan.lock が残っていれば消す（失敗しても戻すのは成功にする）。
+            with suppress(OSError):
+                (target / "scan.lock").unlink(missing_ok=True)
             del self.trashed[token]
         return {"id": id}
 
@@ -2767,8 +2905,15 @@ class App:
         for entry in entries:
             if not entry.is_dir():
                 if entry.suffix == ".owner" and not entry.with_suffix("").is_dir():
+                    # フォルダのない印。持ち主が生きていれば、移す前かもしれないので残す。
+                    try:
+                        pid = json.loads(entry.read_text(encoding="utf-8")).get("pid")
+                    except (OSError, ValueError, AttributeError):
+                        pid = None
+                    if type(pid) is int and _pid_alive(pid):
+                        continue
                     with suppress(OSError):
-                        entry.unlink()  # フォルダのない印（孤児）
+                        entry.unlink()  # 孤児
                 continue
             owner = _trash_owner(entry)
             if owner is not None and owner != os.getpid() and _pid_alive(owner):

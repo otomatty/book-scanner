@@ -1572,14 +1572,16 @@ async function startRegistration(body) {
   const before = scene;
   const beforeData = data;
   const key = location.hash;
+  // 応答を待つ間にページを閉じても pagehide が取り消せるよう、要求を送る前に印を立てる。
+  registering = true;
   history.pushState(null, "", sceneKey({ name: "register" }));
   enter({ name: "register" });
   clearTimeout(timer);
   app.innerHTML = frame('<section class="new"><p class="cam-msg" role="status">カメラを起動しています</p></section>');
   try {
     await request("/api/register/start", body);
-    registering = true;
   } catch (error) {
+    registering = false;
     history.replaceState(null, "", key || sceneKey(before));
     enter(before);
     if (beforeData) updatePage(beforeData);
@@ -1653,7 +1655,15 @@ app.addEventListener("click", event => {
       break;
     case "face":
       detailUi.face = control.dataset.index === "back" ? "back" : "front";
-      preserveView(detailView);
+      {
+        // 書誌を直している最中は、入力欄の値を控えて、作り直したあとに戻す。
+        const typed = [...document.querySelectorAll('[data-form="edit"] [name]')].map(input => [input.name, input.value]);
+        preserveView(detailView);
+        for (const [name, value] of typed) {
+          const input = document.querySelector(`[data-form="edit"] [name="${name}"]`);
+          if (input) input.value = value;
+        }
+      }
       break;
     case "edit":
       detailUi.editing = true;

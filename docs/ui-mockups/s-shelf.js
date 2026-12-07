@@ -146,13 +146,14 @@
     const book = find(params.get("book")) || state.books[0];
     if (!book) return shelf(true);
     const busy = book.id === BUSY_ID;
-    const percent = Math.round(book.read / book.total * 100);
+    const known = book.total > 0;
+    const percent = known ? Math.round(book.read / book.total * 100) : 0;
     const started = book.bookmark > 0;
     const edit = editing;
     const titleBlock = edit
       ? `<div class="edit-grid"><label>書名<input data-edit="title" value="${esc(book.title)}"></label>
           <label>著者<input data-edit="author" value="${esc(book.author)}"></label>
-          <label>総ページ数<input data-edit="total" inputmode="numeric" value="${book.total}"></label>
+          <label>総ページ数<input data-edit="total" inputmode="numeric" value="${book.total ?? ""}"></label>
           <div class="actions">${action("save-edit", "保存する", "primary")}${action("cancel-edit", "やめる")}</div></div>`
       : `<h1 class="d-title">${esc(book.title)}</h1><p class="d-author">${esc(book.author)}</p>`;
     const reason = busy
@@ -175,8 +176,9 @@
         </dl>
         <section class="status" aria-label="読書の状態">
           <h2>読書の状態</h2>
-          <div class="progress-line"><strong>${book.read} / ${book.total} ページ</strong><span>${percent}%</span></div>
-          <progress value="${book.read}" max="${book.total}" aria-label="読んだページ"></progress>
+          ${known ? `<div class="progress-line"><strong>${book.read} / ${book.total} ページ</strong><span>${percent}%</span></div>
+          <progress value="${book.read}" max="${book.total}" aria-label="読んだページ"></progress>`
+    : `<div class="progress-line"><strong>${book.read} ページ撮影</strong></div>`}
           <dl class="counts">
             <div><dt>栞</dt><dd>${started ? `p.${book.bookmark}` : "なし"}</dd></div>
             <div><dt>最後に読んだ日</dt><dd>${D.fmtDate(book.lastRead)}</dd></div>
@@ -403,13 +405,22 @@
     showToast(permanent ? `『${book.title}』を完全に削除しました` : `『${book.title}』をごみ箱に移しました`, !permanent);
   }
 
-  app.addEventListener("click", event => {
+  function onAction(event) {
     const el = event.target.closest("[data-action]");
     if (!el || el.disabled) return;
     const [name, arg] = el.dataset.action.split(":");
     const book = find(params.get("book")) || state.books[0];
     switch (name) {
-      case "face": face = arg; render(); app.querySelector(`[data-action="face:${arg}"]`)?.focus(); break;
+      case "face": {
+        // 編集中は、入力欄の値を控えて、作り直したあとに戻す。
+        const typed = [...app.querySelectorAll("[data-edit]")].map(input => [input.dataset.edit, input.value]);
+        face = arg; render();
+        for (const [key, value] of typed) {
+          const input = app.querySelector(`[data-edit="${key}"]`);
+          if (input) input.value = value;
+        }
+        app.querySelector(`[data-action="face:${arg}"]`)?.focus(); break;
+      }
       case "edit": editing = !editing; render(); break;
       case "cancel-edit": editing = false; render(); break;
       case "save-edit": {
@@ -459,7 +470,9 @@
         break;
       }
     }
-  });
+  }
+  app.addEventListener("click", onAction);
+  toastArea.addEventListener("click", onAction);
 
   app.addEventListener("submit", event => event.preventDefault());
   app.addEventListener("input", event => {
@@ -473,7 +486,12 @@
       app.querySelector("[data-sort]").focus();
     } else if (event.target.closest("#del")) updateDialog(event.target.closest("#del"));
   });
-  app.addEventListener("close", event => { if (event.target.id === "del") event.target.querySelector('[value="trash"]').checked = true; }, true);
+  app.addEventListener("close", event => {
+    if (event.target.id !== "del") return;
+    event.target.querySelector('[value="trash"]').checked = true;
+    event.target.querySelector("[data-confirm-title]").value = "";
+    updateDialog(event.target);
+  }, true);
 
   function updateDialog(dialog) {
     const permanent = dialog.querySelector('[name="how"]:checked').value === "perm";
