@@ -105,6 +105,7 @@ SHUTDOWN_STOP_TIMEOUT = 30
 PAGENUM_JOIN_TIMEOUT = 20
 PENDING_FILE = "app_pending.json"
 ISSUED_FILE = "app_issues.json"
+PROCESSING_LOCK = "processing.lock"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
 
 
@@ -579,6 +580,25 @@ class Processor:
         self.finalize_requested = 0
         self.finalize_done = 0
         self.running_generation = 0
+        self.marked = False
+
+    def _sync_mark(self):
+        """仕事がある間だけ、本のフォルダに processing.lock（別のアプリのインスタンスが見る印）を置く。
+
+        self.changed の中で呼ぶ。仕事は、実行中、または（閉じていなければ）待ち行列・仕上げの待ち。
+        本のフォルダがなければ作り直さない。書けない・消せないときは何もしない。"""
+        busy = self.running or (not self.closing and bool(self.queue or self.full))
+        if busy == self.marked:
+            return
+        path = self.books_dir / self.book / PROCESSING_LOCK
+        with suppress(OSError):
+            if busy:
+                if path.parent.is_dir():
+                    path.write_text(json.dumps({"pid": os.getpid(), "started_at": timestamp()}), encoding="utf-8")
+                    self.marked = True
+            else:
+                path.unlink(missing_ok=True)
+                self.marked = False
 
     def _start_thread(self):
         if self.thread is None:
@@ -594,6 +614,7 @@ class Processor:
                 if shot not in self.queue:
                     self.queue.append(shot)
             if self.queue:
+                self._sync_mark()
                 self._start_thread()
                 self.changed.notify_all()
 
@@ -671,6 +692,7 @@ class Processor:
             if self.full:
                 return
             self.full = True
+            self._sync_mark()
             # 待ちに入れた時点で記録する（アプリが落ちても仕上げが残る）。
             # 公開と記録を同じロックの中で行い、ワーカーの解除と順序が入れ替わらないようにする。
             self.update_pending(finalize=True)
@@ -704,6 +726,7 @@ class Processor:
             with self.changed:
                 self.changed.wait_for(lambda: self.closing or self.queue or self.full)
                 if self.closing:
+                    self._sync_mark()
                     return
                 if self.queue:
                     shots, self.queue = self.queue, []
@@ -711,6 +734,7 @@ class Processor:
                     shots, self.full = None, False
                     self.running_generation = self.finalize_requested
                 self.running = True
+                self._sync_mark()
                 self.batch = list(shots or [])
                 self.running_full = shots is None
                 self.step = STEPS[0]
@@ -732,6 +756,7 @@ class Processor:
                         self.batch = []
                         self.running_full = False
                     self.proc = None
+                    self._sync_mark()
                     purge, self.purge_after = self.purge_after, False
                     self.changed.notify_all()
                 if purge:
@@ -845,11 +870,14 @@ class Processor:
             left = len(self.queue) + (len(self.batch) if self.terminated else 0)
             unfinished = self.full or (self.terminated and self.running_full)
             terminated, tree_pid = self.terminated, self.tree_pid
+            self._sync_mark()
         if terminated:
             # 親が終わっても、SIGTERM を無視する子孫が残りうる。
             _reap_tree(tree_pid)
         if self.thread is not None:
             self.thread.join(timeout=5)
+        with self.changed:
+            self._sync_mark()
         return {"shots": left, "finalize": unfinished}
 
 
@@ -2462,6 +2490,11 @@ class App:
             status = processor.status()
             if status["running"] or status["queued"] or processor.full:
                 return "裏の処理が動いているか待っている本は変えられません"
+        # 別のアプリのインスタンスが裏の処理をしている印（自分の印は processors の判定に任せる）。
+        mark = read_json(self.root / id / PROCESSING_LOCK, {})
+        pid = mark.get("pid")
+        if type(pid) is int and pid != os.getpid() and _pid_alive(pid):
+            return "別のアプリで裏の処理をしている本は変えられません"
         with self.retake_lock:
             reading_numbers = self.pagenum_active.get(id, 0) > 0
         if reading_numbers:

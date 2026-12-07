@@ -3347,6 +3347,52 @@ def test_book_delete_refuses_busy_books(register_app, monkeypatch):
     assert library.preferred is None and "alpha" not in library.processors
 
 
+def test_book_delete_refuses_book_marked_by_another_instance(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    mark = root / "alpha" / "processing.lock"
+    mark.write_text(json.dumps({"pid": os.getpid() + 1, "started_at": "x"}), encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: True)
+    assert library.book_info("alpha")["deletable"] is False
+    with pytest.raises(ValueError, match="別のアプリで裏の処理"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    # 死んだ pid の印（異常終了の残り）と、読めない印は無視する。
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: False)
+    assert library.book_info("alpha")["deletable"] is True
+    mark.write_text("not json", encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: True)
+    assert library.book_info("alpha")["deletable"] is True
+    mark.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    assert library.book_info("alpha")["deletable"] is True
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: False)
+    mark.write_text(json.dumps({"pid": os.getpid() + 1}), encoding="utf-8")
+    library.book_delete({"book": "alpha", "mode": "trash"})
+
+
+def test_processor_places_processing_lock_while_working(tmp_path, fake_process, monkeypatch):
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    path = tmp_path / "one"
+    make_raw(path, "0001", "0002")
+    mark = path / "processing.lock"
+    processor, _ = make_processor(tmp_path, fake_process)
+    assert not mark.exists()
+    processor.enqueue(["0001"])
+    assert json.loads(mark.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    processor.enqueue(["0002"])
+    fake_process.gate.touch()
+    wait_idle(processor, done=2)
+    wait_until(lambda: not mark.exists())
+    processor.finalize()
+    wait_idle(processor, done=3)
+    wait_until(lambda: not mark.exists())
+    # 閉じるときも消える。
+    processor.enqueue(["0001"])
+    processor.close(5)
+    assert not mark.exists()
+
+
 def _start_pagenum_reader(library, path, monkeypatch, generation=1):
     """_finish_retake と同じ手順で、ページ番号の読み取りのスレッドを始める（読み取りは止めてある）。"""
     started, release = threading.Event(), threading.Event()
