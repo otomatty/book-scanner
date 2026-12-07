@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pypdf"]
+# dependencies = ["pypdf", "pytest"]
 # ///
 import hashlib
 import io
