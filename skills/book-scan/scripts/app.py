@@ -1236,6 +1236,19 @@ class NoSendReader:
         raise pagenum.ReaderUnavailable(NO_SEND_REASON)
 
 
+def _trash_owner_path(folder):
+    return folder.with_name(folder.name + ".owner")
+
+
+def _trash_owner(folder):
+    """.trash の本のフォルダを移したインスタンスの pid。印がない・読めないときは None。"""
+    try:
+        pid = json.loads(_trash_owner_path(folder).read_text(encoding="utf-8")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return pid if type(pid) is int else None
+
+
 def _pid_alive(pid):
     """その pid のプロセスが生きているか。確かめられないときは生きているとみなす。"""
     if type(pid) is not int or pid <= 0:
@@ -2579,6 +2592,9 @@ class App:
                     path.rename(destination)
                     # 移した先に撮影のロックを持ち越さない（元に戻したとき使用中に見えないように）。
                     (destination / "scan.lock").unlink(missing_ok=True)
+                    # 別のインスタンスが送ってしまわないよう、持ち主の印を本のフォルダの隣に置く（書けなくても削除は続ける）。
+                    with suppress(OSError):
+                        _trash_owner_path(destination).write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
                     undo = secrets.token_urlsafe(8)
                     self.trashed[undo] = (id, destination)
                 else:
@@ -2599,6 +2615,8 @@ class App:
             if target.exists():
                 raise ValueError("同じ ID の本が既にあるので、元に戻せません")
             source.rename(target)
+            with suppress(OSError):
+                _trash_owner_path(source).unlink(missing_ok=True)
             del self.trashed[token]
         return {"id": id}
 
@@ -2608,11 +2626,23 @@ class App:
         if not trash.is_dir():
             return
         failed = 0
-        for entry in sorted(trash.iterdir()):
+        entries = sorted(trash.iterdir())
+        for entry in entries:
+            if not entry.is_dir():
+                if entry.suffix == ".owner" and not entry.with_suffix("").is_dir():
+                    with suppress(OSError):
+                        entry.unlink()  # フォルダのない印（孤児）
+                continue
+            owner = _trash_owner(entry)
+            if owner is not None and owner != os.getpid() and _pid_alive(owner):
+                continue  # 別のインスタンスが移したばかりの本は、そちらの「元に戻す」のために残す
             try:
                 _send_to_trash(entry)
             except Exception:
                 failed += 1
+            else:
+                with suppress(OSError):
+                    _trash_owner_path(entry).unlink(missing_ok=True)
         self.trashed = {token: row for token, row in self.trashed.items() if row[1].exists()}
         if failed:
             self.warnings.append(f"削除した本 {failed} 冊を OS のごみ箱に送れませんでした。"

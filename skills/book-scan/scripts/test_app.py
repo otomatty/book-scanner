@@ -3302,7 +3302,7 @@ def test_book_delete_trash_restore_and_permanent(register_app, monkeypatch):
     result = library.book_delete({"book": "alpha", "mode": "trash"})
     assert not path.exists() and result["undo"] and library.preferred is None
     assert "alpha" not in library.current_sessions and library.shelf()["books"] == []
-    trashed = list((root / ".trash").iterdir())
+    trashed = [p for p in (root / ".trash").iterdir() if p.is_dir()]
     assert len(trashed) == 1 and trashed[0].name.startswith("alpha-") and (trashed[0] / "raw" / "0001.jpg").is_file()
     assert not (trashed[0] / "scan.lock").exists()
     with pytest.raises(ValueError, match="元に戻せる"):
@@ -3312,7 +3312,7 @@ def test_book_delete_trash_restore_and_permanent(register_app, monkeypatch):
         library.book_restore({"undo": result["undo"]})
     shutil_rmtree(root / "alpha")
     assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
-    assert (root / "alpha" / "raw" / "0001.jpg").is_file() and not any((root / ".trash").iterdir())
+    assert (root / "alpha" / "raw" / "0001.jpg").is_file() and not any(p.is_dir() for p in (root / ".trash").iterdir())
     with pytest.raises(ValueError, match="元に戻せる"):
         library.book_restore({"undo": result["undo"]})
     # 書名が合えば完全に削除する。
@@ -3424,9 +3424,47 @@ def test_shutdown_sends_trash_to_os(register_app, monkeypatch):
     again.quit("test")
     again.shutdown()
     assert any("ごみ箱に送れませんでした" in text for text in again.warnings)
-    assert len(list((root / ".trash").iterdir())) == 1
+    assert len([p for p in (root / ".trash").iterdir() if p.is_dir()]) == 1
     monkeypatch.setattr(app, "_send_to_trash", send)
     make()
+    assert len(sent) == 2 and sent[1].startswith("beta-") and not (root / ".trash").exists()
+
+
+def test_empty_trash_leaves_books_trashed_by_a_live_other_instance(register_app, monkeypatch):
+    root, make = register_app
+    sent = []
+
+    def send(path):
+        sent.append(Path(path).name)
+        shutil_rmtree(path)
+
+    monkeypatch.setattr(app, "_send_to_trash", send)
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    folder = next(p for p in (root / ".trash").iterdir() if p.is_dir())
+    owner = folder.with_name(folder.name + ".owner")
+    assert json.loads(owner.read_text(encoding="utf-8")) == {"pid": os.getpid()}
+    # 持ち主が生きている別のプロセスなら送らない。
+    owner.write_text(json.dumps({"pid": os.getpid() + 1}), encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: True)
+    library._empty_trash()
+    assert sent == [] and folder.is_dir() and owner.is_file()
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
+    assert not owner.exists()
+    # 持ち主が死んでいれば送り、印も消す。
+    library.book_delete({"book": "alpha", "mode": "trash"})
+    folder = next(p for p in (root / ".trash").iterdir() if p.is_dir())
+    owner = folder.with_name(folder.name + ".owner")
+    owner.write_text(json.dumps({"pid": os.getpid() + 1}), encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: False)
+    library._empty_trash()
+    assert len(sent) == 1 and not owner.exists() and not (root / ".trash").exists()
+    # 自分の pid のものは、持ち主が生きていても送る。
+    make_book(root, "beta", "ベータ")
+    library.book_delete({"book": "beta", "mode": "trash"})
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: True)
+    library._empty_trash()
     assert len(sent) == 2 and sent[1].startswith("beta-") and not (root / ".trash").exists()
 
 
