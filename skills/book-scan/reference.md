@@ -51,23 +51,23 @@
 
 ### `app.py` の主なキー
 
-`app.py` は本棚の画面を開き、画面が終わったとき（本棚の「終了」、Ctrl+C、`--max-seconds`）に要約 JSON を 1 つ出す。共通キーのほかに次を持つ。
+`app.py` は表紙の本棚の画面を開き、画面が終わったとき（本棚の「終了」、Ctrl+C、`--max-seconds`）に要約 JSON を 1 つ出す。共通キーのほかに次を持つ。
 
 | キー | 意味 |
 | --- | --- |
 | `sessions` | 画面で読書を止めた回ごとの配列（止めた順）。撮り直しと撮り足しも 1 回に数える。各項目は `book`、`session`（読書の回の ID）、`shots`（その回に保存した撮影の枚数）、`pages`（その回で読んだページ数）、`first_label`・`last_label`（読んだ範囲の先頭・末尾のページ番号。なければ `null`）、`missing`（止めた時点で本に残っている抜けのラベルの配列）、`skipped`（未読のラベルの配列）、`closed`（本を閉じたか）、`processing_left`（HTML がまだない、または古いページ数） |
 | `processing` | 裏の処理の状態。キーは本の ID。各項目は `running`、`step`、`batch`、`queued`、`done_batches`、`failed_batches`、`last_error`、`finalize_pending`（PDF と Markdown の仕上げが残っているか）。`last_error` が `null` でなければ裏の処理が止まっている。`--no-process` のときは空 |
 | `stopped_by` | 終わったきっかけ（`button`、`interrupt`、`timeout`、`error`） |
-| `warnings` | 撮影中のぶれ、裏の処理の失敗、撮り直しの反映の失敗などの文。工程名が付くことがある |
+| `warnings` | 撮影中のぶれ、裏の処理の失敗、撮り直しの反映の失敗、ごみ箱に移した本を OS のごみ箱に送れなかったことなどの文。工程名が付くことがある |
 
-読書を一度も始めなければ `sessions` は空になる。本を閉じるとき（読み終えの画面の「本を閉じる」）に、裏の処理が PDF と Markdown まで作る。
+読書を一度も始めなければ `sessions` は空になる。削除した本の行は `sessions` に入らない（ごみ箱から戻すと戻る）ので、読んだ本をごみ箱に移して終えたときも空になる。本を閉じるとき（読み終えの画面の「本を閉じる」）に、裏の処理が PDF と Markdown まで作る。
 
 #### `app.py` の引数
 
 | 引数 | 意味 |
 | --- | --- |
 | `--books-dir` | 本の親フォルダ。既定は環境変数 `BOOK_SCAN_DIR`、なければリポジトリ直下の `books` |
-| `--book` | 本棚の先頭に出す本の ID。なければ作る |
+| `--book` | 最初に詳細を開く本の ID。なければ作る。新しい本は画面の「＋ 新しい本」で、最初に空のマットを覚えてから（段 `mat`。覚えたマットは起動の間は次の登録に使う。`POST /api/register/shoot` の「撮る」で手で撮れ、`register/retake` の `side: "mat"` で覚え直せる）、表紙と裏表紙（段 `front`、`back`。続く段は `lookup`、`needs_input`、`done`）を撮って登録する（ISBN だけを国立国会図書館サーチに送る。見つからなければ表紙の画像を Haiku で読む。国立国会図書館サーチにつながらなかったときは、画像を送らず書名を入力する。`--no-process` では画像を送らず、書名を入力する） |
 | `--port` | 待ち受けるポート（既定 `8767`） |
 | `--no-browser` | ブラウザを開かない |
 | `--config` | めくり検知の設定ファイル |
@@ -263,7 +263,7 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID
 
 | 工程 | コマンド |
 | --- | --- |
-| 画面（本棚、読書、確認、撮り直し、撮り足し） | `uv run "${CLAUDE_SKILL_DIR}/scripts/app.py" --book BOOK_ID` |
+| 画面（本棚、本の詳細、登録、読書、確認、撮り直し、撮り足し） | `uv run "${CLAUDE_SKILL_DIR}/scripts/app.py" --book BOOK_ID` |
 | 自動撮影（読みながら撮る） | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID` |
 | 自動撮影（まとめて撮る） | `uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID --mode batch` |
 | 指定枚数の撮影 | `uv run "${CLAUDE_SKILL_DIR}/scripts/capture.py" --book BOOK_ID --count 1` |
