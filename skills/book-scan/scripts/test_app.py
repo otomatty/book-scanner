@@ -3157,6 +3157,25 @@ def test_book_info_update_and_rename(register_app):
         library.book_rename({"book": "beta", "new_id": "delta"})
 
 
+def test_book_info_pending_and_exported_files(register_app, monkeypatch):
+    root, make = register_app
+    path = make_book(root, "alpha", "アルファ")
+    library = make(book="alpha")
+    info = library.book_info("alpha")
+    assert info["finalize_pending"] in (True, False) and info["pending_shots"] == 0
+    assert library.shelf()["preferred"] == "alpha"
+    # 書き出したファイルは、決まった名前のものだけ返す。
+    assert library.book_file("alpha", "pdf", "book.pdf") is None
+    (path / "pdf").mkdir()
+    (path / "pdf" / "book.pdf").write_bytes(b"%PDF-1.4")
+    (path / "md").mkdir()
+    (path / "md" / "book.md").write_text("# 本", encoding="utf-8")
+    assert library.book_file("alpha", "pdf", "book.pdf") == (b"%PDF-1.4", "application/pdf")
+    assert library.book_file("alpha", "md", "book.md")[1] == "text/plain; charset=utf-8"
+    assert library.book_file("alpha", "pdf", "other.pdf") is None
+    assert app.BOOK_FILE_ROUTE.fullmatch("/book/alpha/pdf/book.pdf")
+
+
 def test_book_delete_trash_restore_and_permanent(register_app, monkeypatch):
     root, make = register_app
     library = make()
@@ -3324,3 +3343,23 @@ def test_register_and_delete_http(register_app, monkeypatch):
     status, result = post("/api/book/delete", book="alpha", mode="trash")
     assert status == 200 and post("/api/book/restore", undo=result["undo"]) == (200, {"id": "alpha"})
     assert post("/api/book/rename", book="alpha", new_id="gamma") == (200, {"id": "gamma"})
+
+
+def test_sweep_stale_register_folders(tmp_path):
+    import subprocess
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    cases = {
+        ".register-nolock": None,
+        ".register-dead": json.dumps({"pid": dead.pid}),
+        ".register-alive": json.dumps({"pid": os.getpid()}),
+        ".register-broken": "not json",
+    }
+    for name, lock in cases.items():
+        folder = tmp_path / name
+        (folder / "cover").mkdir(parents=True)
+        if lock is not None:
+            (folder / "scan.lock").write_text(lock, encoding="utf-8")
+    app.App(tmp_path, record=False, camera_factory=camera_factory(FakeCamera()))
+    left = sorted(path.name for path in tmp_path.glob(".register-*"))
+    assert left == [".register-alive", ".register-broken"]

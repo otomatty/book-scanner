@@ -151,3 +151,9 @@ def test_read_cover_uses_call_json(monkeypatch):
     data = bookinfo.read_cover(b"a", b"b", backend="api")
     assert data["title"] == "題" and data["confident"] == {"title": True, "author": False, "publisher": False}
     assert calls[0]["images"] == [b"a", b"b"] and calls[0]["purpose"] == "cover" and calls[0]["backend"] == "api"
+
+
+def test_import_sets_msmf_option_before_cv2():
+    # cv2 を先に読むとカメラを開くのに数十秒かかるので、bookinfo を読んだ時点で環境変数が "0" になっていること。
+    import os
+    assert os.environ.get("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS") == "0"

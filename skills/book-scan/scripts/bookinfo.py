@@ -17,14 +17,18 @@ NDL サーチの OpenSearch API について（2026-12-07 に実物の応答で�
 """
 from __future__ import annotations
 
+import os
 import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import cv2
-import numpy as np
+# MSMF で開くのに数十秒かかるのを避ける（cv2 の import より前に必要。capture.py と同じ）
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 NDL_URL = "https://ndlsearch.ndl.go.jp/api/opensearch"
 NDL_MAX_BYTES = 2 * 1024 * 1024

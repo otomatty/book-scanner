@@ -78,7 +78,8 @@ async function request(path, body) {
       ...(body === undefined ? { signal: AbortSignal.timeout(4500) } : {}),
     });
   } catch (error) {
-    connection.hidden = false;
+    // 場面の切り替えなどで要求を中断したのは、接続の失敗ではない。
+    if (error?.name !== "AbortError") connection.hidden = false;
     throw error;
   }
   connection.hidden = true;
@@ -170,47 +171,127 @@ function readButton(item) {
   return button("read", item.has_shots ? "続きを読む" : "読み始める", "primary", item.id);
 }
 
-function shelfCard(item) {
-  const bookmark = item.bookmark;
-  const progress = item.total_pages === null
-    ? `<div><strong>${item.pages} ページ撮影</strong></div>`
-    : `<div><strong>${item.percent}%</strong><span>${item.pages} / ${item.total_pages} ページ</span></div>
-       <progress value="${item.pages}" max="${item.total_pages}" aria-label="読書の進み具合"></progress>`;
-  const counts = [["未読", item.unread], ["抜けの疑い", item.missing],
-    ["処理の残り", item.processing_left], ["確認が必要", item.review]];
-  const unclosed = item.unclosed;
-  return `<article class="shelf-item">
-    <div class="book-title"><span class="book-spine" aria-hidden="true">${escape(item.title.slice(0, 1))}</span>
-      <div><h2>${escape(item.title)}${item.finalize_pending ? ' <small class="running">仕上げ待ち</small>' : ""}</h2><p>栞 ${pageLabel(bookmark?.label)}
-        ${bookmark?.next_label == null ? "" : `（次 ${pageLabel(bookmark.next_label)}）`}
-        ／ 最終読書 ${dateLabel(item.last_read, true)}</p></div></div>
-    <div class="book-progress">${progress}</div>
-    <dl class="book-counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${label === "確認が必要" && value >= 1
-      ? `<a href="${escape(hash("review", item.id))}" class="button plain count-button" aria-label="確認が必要 ${value} ページを確認する">${value}</a>`
-      : value}${label === "処理の残り" && item.processing?.running
-      ? ' <small class="running">処理中</small>' : ""}${label === "処理の残り" && item.pending_shots
-      ? ` <small>中断 ${item.pending_shots} 枚</small>` : ""}</dd></div>`).join("")}</dl>
-    ${unclosed ? link(hash("close", item.id, unclosed.session),
-      `前回（${dateLabel(unclosed.ended_at || unclosed.started_at)}）の読み終えをまだ見ていません`, "button plain unclosed") : ""}
-    <div class="actions">${readButton(item)}${link(hash("book", item.id), "1 冊の全体", "button plain")}</div>
-  </article>`;
+const fileSize = bytes => {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+};
+
+// 表紙のない本の仮の表紙。色は ID から決める。
+const palettes = [
+  { bg: "#27465a", ink: "#f4efe3", accent: "#d6a24c" },
+  { bg: "#e9e1cf", ink: "#2f3a2f", accent: "#6f8f6a" },
+  { bg: "#8f3f35", ink: "#fbf1e4", accent: "#e8c58a" },
+  { bg: "#1f2740", ink: "#eef0f8", accent: "#c9d3f0" },
+  { bg: "#d8c9a5", ink: "#3a2f1e", accent: "#8a5a2b" },
+  { bg: "#3f6b66", ink: "#f2f6f1", accent: "#f0d9a0" },
+  { bg: "#f1ece0", ink: "#4a2a2a", accent: "#b5483c" },
+  { bg: "#5d7f58", ink: "#f6f3e6", accent: "#e6d7a3" },
+];
+
+function fakeCover(item) {
+  const sum = [...String(item.id)].reduce((total, char) => (total * 31 + char.codePointAt(0)) >>> 0, 7);
+  const color = palettes[sum % palettes.length];
+  const chars = [...String(item.title ?? item.id)];
+  const width = chars.length > 12 ? 6 : 5;
+  const lines = [];
+  for (let at = 0; at < chars.length && lines.length < 4; at += width) lines.push(chars.slice(at, at + width).join(""));
+  if (chars.length > width * 4) lines[3] = `${[...lines[3]].slice(0, -1).join("")}…`;
+  const text = lines.map((line, row) => `<text class="cv-title" x="50" y="${50 + row * 13}" font-size="${width > 5 ? 8.2 : 10.5}"
+    text-anchor="middle" fill="${color.ink}">${escape(line)}</text>`).join("");
+  const author = item.author ? `<text x="50" y="122" font-size="4.6" text-anchor="middle" fill="${color.ink}">${escape([...item.author].slice(0, 18).join(""))}</text>` : "";
+  return `<svg viewBox="0 0 100 141.4" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+    <rect width="100" height="141.4" fill="${color.bg}"/><rect width="100" height="9" fill="${color.accent}"/>${text}
+    <rect x="40" y="${54 + lines.length * 13}" width="20" height=".8" fill="${color.accent}"/>${author}</svg>`;
+}
+
+function coverBox(item, url, extra = "", alt = "") {
+  return `<span class="cv ${extra}">${url
+    ? `<img src="${escape(url)}" alt="${escape(alt)}" loading="lazy" decoding="async">` : fakeCover(item)}</span>`;
+}
+
+const SORTS = { recent: "最近読んだ順", registered: "登録順", title: "書名" };
+let shelfSort = (() => {
+  try {
+    const saved = localStorage.getItem("shelf-sort");
+    return Object.hasOwn(SORTS, saved) ? saved : "recent";
+  } catch {
+    return "recent";
+  }
+})();
+let shelfCols = 0;
+
+function sortedBooks(books) {
+  const list = [...books];
+  if (shelfSort === "title") return list.sort((a, b) => a.title.localeCompare(b.title, "ja"));
+  if (shelfSort === "registered") return list.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+  return list.sort((a, b) => String(b.last_read ?? b.created_at ?? "").localeCompare(String(a.last_read ?? a.created_at ?? "")));
+}
+
+function shelfSlot(item) {
+  const reading = item.bookmark != null && !(item.total_pages && item.pages >= item.total_pages);
+  const marked = item.review > 0 || item.missing > 0;
+  const unclosed = Boolean(item.unclosed) || item.pending_shots > 0;
+  const notes = [reading ? "読みかけ" : "", marked ? "確認が必要、または抜けの疑い" : "",
+    unclosed ? "閉じずに終えた回がある" : ""].filter(Boolean);
+  const label = `${item.title}${item.author ? `（${item.author}）` : ""}${notes.length ? `、${notes.join("、")}` : ""}`;
+  return `<li class="slot"><a class="spine-link" href="${escape(hash("detail", item.id))}" title="${escape(item.title)}" aria-label="${escape(label)}">
+    ${coverBox(item, item.cover && `${item.cover}&size=360`)}${reading ? '<span class="ribbon-mark" aria-hidden="true"></span>' : ""}${marked
+      ? '<span class="dot-mark" aria-hidden="true"></span>' : ""}${unclosed ? '<span class="open-mark" aria-hidden="true"></span>' : ""}</a></li>`;
+}
+
+function shelfCells(list, cols) {
+  const cells = list.map(shelfSlot);
+  cells.push(`<li class="slot"><button type="button" class="add-link" data-action="register-new" title="新しい本" aria-label="新しい本を登録する"><span class="cv add"><b>＋</b><span>新しい本</span></span></button></li>`);
+  while (cells.length % cols) cells.push('<li class="slot" aria-hidden="true"></li>');
+  return cells.join("");
+}
+
+function shelfColumns() {
+  const grid = document.querySelector(".shelf-grid");
+  return grid ? Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(" ").length) : 4;
+}
+
+function fitShelf() {
+  const grid = document.querySelector(".shelf-grid");
+  if (!grid || scene?.name !== "shelf" || !data?.books) return;
+  const cols = shelfColumns();
+  if (cols === shelfCols) return;
+  shelfCols = cols;
+  grid.innerHTML = shelfCells(sortedBooks(data.books), cols);
+}
+
+function newBookDialog(defaultId = "") {
+  return `<dialog id="new-book" aria-labelledby="new-title"><h2 id="new-title">カメラを使わずに登録</h2>
+    <form data-form="new">
+      <label>書名<input name="title" required autofocus></label>
+      <label>総ページ数（任意）<input name="total_pages" type="number" min="1" step="1"></label>
+      <label>ID（任意）<input name="id" pattern="[A-Za-z0-9_\\-]+" placeholder="${escape(defaultId)}"></label>
+      <div class="form-error" role="status"></div>
+      <div class="actions"><button type="submit" class="primary" aria-label="登録する">登録する</button>${button("cancel", "戻る")}</div>
+    </form>
+  </dialog>`;
 }
 
 function shelf({ books, default_id }) {
-  const setup = `<div class="actions">${button("new", "＋ 新しい本")}${button("quit", "終了", "plain")}</div>`;
+  const options = Object.entries(SORTS).map(([key, label]) =>
+    `<option value="${key}" ${shelfSort === key ? "selected" : ""}>${label}</option>`).join("");
+  const tools = `<div class="actions"><label class="sort">並び順 <select data-sort ${books.length ? "" : "disabled"}>${options}</select></label>
+    ${books.length ? button("batch", "まとめて撮る", "plain") : ""}${button("quit", "終了", "plain")}</div>`;
+  const body = books.length
+    ? `<div class="shelf-case"><ul class="shelf-grid" aria-label="本棚">${shelfCells(sortedBooks(books), shelfCols || 4)}</ul></div>`
+    : `<div class="shelf-case empty-case"><div class="empty-body"><p>まだ本がありません。</p>${button("register-new", "表紙を撮って最初の本を登録する", "primary")}</div><div class="plank" aria-hidden="true"></div></div>`;
   return frame(`<section class="shelf">
-    ${heading("本棚", `読みかけの本 <b>${books.length}</b> 冊`, setup)}
-    <div class="shelf-list">${books.map(shelfCard).join("")}</div>
-    ${books.length ? button("batch", "まとめて撮る", "plain batch-entry") : ""}
-    <dialog id="new-book" aria-labelledby="new-title"><h2 id="new-title">新しい本</h2>
-      <form data-form="new">
-        <label>書名<input name="title" required autofocus></label>
-        <label>総ページ数（任意）<input name="total_pages" type="number" min="1" step="1"></label>
-        <label>ID（任意）<input name="id" pattern="[A-Za-z0-9_\\-]+" placeholder="${escape(default_id)}"></label>
-        <div class="form-error" role="status"></div>
-        <div class="actions"><button type="submit" class="primary" aria-label="追加する">追加する</button>${button("cancel", "戻る")}</div>
-      </form>
-    </dialog>
+    ${heading("本棚", `<b>${books.length}</b> 冊`, tools)}
+    ${body}
+    <ul class="shelf-legend" aria-label="印の意味">
+      <li><span class="ribbon-mark sample" aria-hidden="true"></span>読みかけ（栞）</li>
+      <li><span class="dot-mark sample" aria-hidden="true"></span>確認が必要、または抜けの疑い</li>
+      <li><span class="open-mark sample" aria-hidden="true"></span>閉じずに終えた回がある</li>
+    </ul>
+    <p class="shelf-foot">${button("new", "カメラを使わずに書名を入れて登録する", "plain small")}</p>
+    ${newBookDialog(default_id)}
     <dialog id="batch-book" aria-labelledby="batch-title"><h2 id="batch-title">まとめて撮る</h2>
       <form data-form="batch">
         <label>本を選ぶ<select name="book" autofocus>${books.map(item => `<option value="${escape(item.id)}">${escape(item.title)}</option>`).join("")}</select></label>
@@ -219,6 +300,138 @@ function shelf({ books, default_id }) {
       </form>
     </dialog>
   </section>`, true);
+}
+
+// 知らせ（元に戻す付き）
+let toast = null;
+let toastTimer;
+const toastArea = document.querySelector("#toast-area");
+
+function drawToast() {
+  toastArea.innerHTML = toast ? `<div class="toast" role="status"><span>${escape(toast.text)}</span>${toast.undo
+    ? `<button type="button" data-action="undo" data-undo="${escape(toast.undo)}" data-title="${escape(toast.title ?? "")}">元に戻す</button>` : ""}</div>` : "";
+}
+
+function showToast(text, undo = null, title = "") {
+  clearTimeout(toastTimer);
+  toast = { text, undo, title };
+  drawToast();
+  toastTimer = setTimeout(() => { toast = null; drawToast(); }, 9000);
+}
+
+// 本の詳細（8-64）
+let detailUi = { face: "front", editing: false };
+
+function detailView(item) {
+  const weak = key => item.uncertain?.includes(key);
+  const mark = key => weak(key) ? ' <small class="weak-note">確認してください</small>' : "";
+  const id = encodeURIComponent(item.id);
+  const front = item.covers?.front;
+  const back = item.covers?.back;
+  const face = detailUi.face === "back"
+    ? (back ? coverBox(item, `${back}&size=640`, "big", `${item.title}の裏表紙`)
+      : '<span class="cv big empty-cv"><span>裏表紙の画像がありません</span></span>')
+    : coverBox(item, front && `${front}&size=640`, "big", `${item.title}の表紙`);
+  const titleBlock = detailUi.editing
+    ? `<form class="edit-grid" data-form="edit">
+        <label>書名<input name="title" value="${escape(item.title)}" maxlength="200" required autofocus></label>
+        <label>著者<input name="author" value="${escape(item.author ?? "")}" maxlength="200"></label>
+        <label>出版社<input name="publisher" value="${escape(item.publisher ?? "")}" maxlength="200"></label>
+        <label>総ページ数<input name="total_pages" type="number" min="1" step="1" value="${escape(item.total_pages ?? "")}"></label>
+        <div class="form-error" role="status"></div>
+        <div class="actions"><button type="submit" class="primary" aria-label="保存する">保存する</button>${button("cancel-edit", "やめる")}</div>
+      </form>`
+    : `<div><h1 class="d-title ${weak("title") ? "weak" : ""}">${escape(item.title)}</h1>${mark("title")}
+        <p class="d-author ${weak("author") ? "weak" : ""}">${escape(item.author || "著者の記録なし")}</p>${mark("author")}</div>`;
+  const progress = item.total_pages
+    ? `<div class="progress-line"><strong>${item.pages} / ${item.total_pages} ページ</strong><span>${item.percent}%</span></div>
+       <progress value="${item.pages}" max="${item.total_pages}" aria-label="読んだページ"></progress>`
+    : `<div class="progress-line"><strong>${item.pages} ページ撮影</strong></div>`;
+  const left = `${item.processing_left}${item.processing?.running ? ' <small class="running">処理中</small>' : ""}${item.finalize_pending
+    ? ' <small class="running">仕上げ待ち</small>' : ""}`;
+  const counts = [
+    ["栞", item.bookmark?.label == null ? "なし" : pageLabel(item.bookmark.label)],
+    ["最後に読んだ日", dateLabel(item.last_read, true)],
+    ["未読", item.unread], ["抜けの疑い", item.missing], ["確認が必要", item.review], ["処理の残り", left],
+  ];
+  const notices = [];
+  if (item.unclosed) {
+    notices.push(`<p class="notice">前回（${dateLabel(item.unclosed.ended_at || item.unclosed.started_at)}）は読み終えの画面を見ずに閉じています。</p>`);
+  }
+  if (item.pending_shots) notices.push(`<p class="notice">読書の途中で閉じた回の撮影が ${item.pending_shots} 枚、まだ取り込まれていません。</p>`);
+  const file = (label, url, has) => has
+    ? `<a class="button" href="${escape(url)}" target="_blank" rel="noopener" aria-label="${label}を開く">${label}</a>`
+    : `<button type="button" disabled>${label}（まだありません）</button>`;
+  const reason = item.deletable ? ""
+    : `<p class="reason" id="delete-reason">削除できません: ${escape(item.delete_reason ?? "いまは操作できません")}。終わってから削除してください。</p>`;
+  return frame(`<section class="detail">
+    <div class="d-cover">
+      <div class="d-face">${face}</div>
+      <div class="seg" role="group" aria-label="表紙と裏表紙">
+        ${button("face", "表紙", "", "", `data-index="front" aria-pressed="${detailUi.face === "front"}"`)}${button("face", "裏表紙", "", "", `data-index="back" aria-pressed="${detailUi.face === "back"}"`)}
+      </div>
+    </div>
+    <div class="d-main">
+      ${titleBlock}
+      <dl class="meta">
+        <div><dt>出版社</dt><dd class="${weak("publisher") ? "weak" : ""}">${escape(item.publisher || "—")}${mark("publisher")}</dd></div>
+        <div><dt>ISBN</dt><dd>${escape(item.isbn || "—")}</dd></div>
+        <div><dt>総ページ数</dt><dd>${item.total_pages ?? "—"}</dd></div>
+        <div><dt>登録日</dt><dd>${dateLabel(item.created_at, true)}</dd></div>
+      </dl>
+      <section class="status" aria-label="読書の状態"><h2>読書の状態</h2>
+        ${progress}
+        <dl class="counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+        ${processingNote(item.processing)}
+      </section>
+      ${notices.join("")}
+      <div class="actions main-actions">
+        ${button("read", item.has_shots ? "続きを読む" : "読み始める", "primary big-button", item.id)}
+        ${link(hash("book", item.id), "1 冊の全体", "button")}
+        ${item.review >= 1 ? link(hash("review", item.id), `確認が必要なページ（${item.review}）`, "button")
+    : button("none", "確認が必要なページ（0）", "plain", "", "disabled")}
+        ${item.unclosed ? link(hash("close", item.id, item.unclosed.session), "読み終えの画面を開く", "button plain unclosed") : ""}
+      </div>
+      <section class="files" aria-label="書き出したファイル"><h2>書き出したファイル</h2>
+        <div class="actions">${file("PDF", `/book/${id}/pdf/book.pdf`, item.has_pdf)}${file("Markdown", `/book/${id}/md/book.md`, item.has_markdown)}</div>
+      </section>
+      <div class="actions edit-actions">
+        ${button("edit", "書誌を直す", "", "", `aria-pressed="${detailUi.editing}"`)}${button("cover-retake", "表紙を撮り直す", "", item.id)}
+      </div>
+      <div class="danger-zone">
+        ${button("ask-delete", "この本を削除する…", "danger", item.id, item.deletable ? "" : 'disabled aria-describedby="delete-reason"')}${reason}
+      </div>
+    </div>
+    ${deleteDialog(item)}
+  </section>`);
+}
+
+function deleteDialog(item) {
+  return `<dialog id="delete-book" aria-labelledby="delete-title"><form data-form="delete">
+    <h2 id="delete-title">『${escape(item.title)}』を削除します</h2>
+    <p>次のものが消えます。</p>
+    <ul class="del-list"><li>撮影した画像 ${item.shot_count} 枚</li><li>表紙と裏表紙の画像</li><li>補正・OCR・再現の結果</li><li>PDF と Markdown</li><li>台帳</li></ul>
+    <p class="del-size">ディスクの使用量 <b>${fileSize(item.size_bytes)}</b></p>
+    <fieldset class="del-choice"><legend class="sr">削除の方法</legend>
+      <label><input type="radio" name="how" value="trash" checked> <span><b>ごみ箱に移す</b>（おすすめ）<small>元に戻せます。アプリを終了すると OS のごみ箱に入ります。</small></span></label>
+      <label><input type="radio" name="how" value="permanent"> <span><b>完全に削除する</b><small>元に戻せません。</small></span></label>
+    </fieldset>
+    <label class="perm-box" hidden>確認のため、書名を入力してください<input name="confirm_title" autocomplete="off" placeholder="${escape(item.title)}"></label>
+    <div class="form-error" role="status"></div>
+    <div class="actions end">${button("cancel", "やめる")}<button type="submit" class="primary" data-do aria-label="ごみ箱に移す">ごみ箱に移す</button></div>
+  </form></dialog>`;
+}
+
+function updateDeleteDialog() {
+  const form = document.querySelector("#delete-book form");
+  if (!form || !data) return;
+  const permanent = form.elements.how.value === "permanent";
+  const submit = form.querySelector("[data-do]");
+  form.querySelector(".perm-box").hidden = !permanent;
+  submit.textContent = permanent ? "完全に削除する" : "ごみ箱に移す";
+  submit.setAttribute("aria-label", submit.textContent);
+  submit.classList.toggle("danger-solid", permanent);
+  submit.disabled = permanent && form.elements.confirm_title.value.trim() !== data.title;
 }
 
 function fillButton(book, after, before) {
@@ -688,16 +901,241 @@ function updateReading(info) {
   }
 }
 
+// 表紙で本を登録する（8-62）。段はサーバーの状態（/api/register）から描き分ける。
+let reg = null;
+let registering = false;
+
+const newReg = () => ({ info: null, signature: "", book: null, loading: null, edit: null, id: null, error: "", sawActive: false });
+
+function steps(active) {
+  return `<ol class="steps" aria-label="手順">${["表紙", "裏表紙", "登録"].map((name, number) =>
+    `<li class="${number < active ? "done" : number === active ? "now" : ""}" ${number === active ? 'aria-current="step"' : ""}><b>${"①②③"[number]}</b> ${name}</li>`).join("")}</ol>`;
+}
+
+function registerThumb(label, url) {
+  return url
+    ? `<figure class="thumb"><span class="cv"><img src="${escape(url)}" alt="撮れた${label}"></span><figcaption>${label}</figcaption></figure>`
+    : `<figure class="thumb empty"><span class="cv ghost-cv"></span><figcaption>${label}</figcaption></figure>`;
+}
+
+function cameraTexts(info) {
+  const front = info.stage === "front";
+  const ready = info.camera === "ready";
+  const seen = ready && Boolean(info.armed);
+  const tag = info.camera === "error" ? "カメラを使えません" : !ready ? "カメラを準備しています"
+    : seen ? "本を見つけました" : "本を探しています";
+  const guide = front ? "本を閉じたまま、表紙を上にしてカメラの下に置いてください"
+    : "裏返して、裏表紙を上にして置いてください（バーコードが見えるように）";
+  return { seen, tag, text: !ready ? tag : seen ? "動かさないでください" : guide };
+}
+
+function registerCamera(r) {
+  const info = r.info;
+  const cover = info.mode === "cover";
+  const front = info.stage === "front";
+  const texts = cameraTexts(info);
+  const title = cover ? "表紙を撮り直す" : "新しい本を登録する";
+  return `<section class="new">
+    <header class="heading"><div><h1>${title}</h1><p>置くだけで撮れます。ボタンは要りません。</p></div>${cover ? "" : steps(front ? 0 : 1)}</header>
+    <div class="cam-layout">
+      <div class="cam" data-state="${texts.seen ? "seen" : "wait"}">
+        <img class="cam-feed" alt="カメラの映像" hidden>
+        <div class="cam-guide"></div>
+        <span class="cam-tag">${escape(texts.tag)}</span>
+      </div>
+      <aside class="shots" aria-label="撮れた画像">
+        ${registerThumb("表紙", info.images?.front)}${cover ? "" : registerThumb("裏表紙", info.images?.back)}
+      </aside>
+    </div>
+    <p class="cam-msg" role="status">${escape(texts.text)}</p>
+    <p class="form-error cam-error" role="status">${escape(info.error ?? "")}</p>
+    <div class="actions">${button("register-retake", "撮り直す", "", "", `data-side="${front ? "front" : "back"}"`)}${button("register-cancel", "やめる", "plain")}</div>
+  </section>`;
+}
+
+function registerLookup(r) {
+  const info = r.info;
+  const rows = [{ text: "表紙と裏表紙を撮りました", done: true }];
+  if (info.isbn) rows.push({ text: `ISBN ${info.isbn} を読みました`, done: true });
+  rows.push({ text: info.message || "書誌を調べています", done: false });
+  return `<section class="new">
+    <header class="heading"><div><h1>書誌を調べています</h1><p>そのままお待ちください。</p></div>${steps(2)}</header>
+    <div class="pair">${registerBigThumb("表紙", info.images?.front)}${registerBigThumb("裏表紙", info.images?.back)}</div>
+    <ol class="lookup" role="status" aria-label="進み具合">${rows.map(row => `<li class="${row.done ? "done" : ""}"><i aria-hidden="true"></i>${escape(row.text)}</li>`).join("")}</ol>
+    <div class="actions">${button("register-cancel", "やめる", "plain")}</div>
+  </section>`;
+}
+
+function registerBigThumb(label, url, caption = label) {
+  return `<figure class="thumb big-thumb"><span class="cv">${url ? `<img src="${escape(url)}" alt="撮れた${label}">` : ""}</span><figcaption>${escape(caption)}</figcaption></figure>`;
+}
+
+function registerNeedsInput(r) {
+  const info = r.info;
+  const meta = info.meta ?? {};
+  const weak = key => info.uncertain?.includes(key) || !meta[key];
+  const field = (key, label, value) => `<label class="nb-field ${weak(key) ? "weak" : ""}">${label}
+    <input name="${key}" value="${escape(value ?? "")}" maxlength="200" ${weak(key) ? `aria-describedby="weak-${key}"` : ""}>
+    ${weak(key) ? `<small id="weak-${key}">確認してください</small>` : ""}</label>`;
+  const sub = info.no_process ? "画像を送らない設定のため、書名を入れてください。"
+    : info.error ? info.error : meta.title ? "表紙の文字から書名を読みました。" : "書名を読み取れませんでした。入れてください。";
+  return `<section class="new nobarcode">
+    <header class="heading"><div><h1>${info.isbn ? "書誌が見つかりませんでした" : "バーコードを読めませんでした"}</h1><p>${escape(sub)}</p></div>${steps(2)}</header>
+    <div class="pair">${registerBigThumb("表紙", info.images?.front)}${registerBigThumb("裏表紙", info.images?.back, info.isbn ? "裏表紙" : "裏表紙（バーコードが見つかりません）")}</div>
+    <form class="nb-form" data-form="reg-confirm">
+      <label class="nb-field ${weak("title") ? "weak" : ""}">書名
+        <input name="title" value="${escape(meta.title ?? "")}" maxlength="200" required ${weak("title") ? 'aria-describedby="weak-title"' : ""}>
+        ${weak("title") ? '<small id="weak-title">確認してください</small>' : ""}</label>
+      ${field("author", "著者", meta.author)}
+      <label class="nb-field">総ページ数<input name="total_pages" type="number" min="1" step="1" placeholder="わかれば入れてください（あとでも可）"></label>
+      <div class="form-error" role="status"></div>
+      <div class="actions"><button type="submit" class="primary" aria-label="このまま登録する" ${meta.title ? "" : "disabled"}>このまま登録する</button>${button("register-retake", "もう一度裏表紙を撮る", "", "", 'data-side="back"')}${button("register-cancel", "やめる", "plain")}</div>
+    </form>
+  </section>`;
+}
+
+function registerDone(r) {
+  const book = r.book;
+  if (!book) return `<section class="new done"><p role="status">登録しています…</p></section>`;
+  const weak = key => book.uncertain?.includes(key);
+  const rows = [
+    ["title", "書名", book.title], ["author", "著者", book.author], ["publisher", "出版社", book.publisher],
+    ["total_pages", "総ページ数", book.total_pages],
+  ].map(([key, label, value]) => r.edit === key
+    ? `<div class="f-row editing"><dt>${label}</dt><dd><form class="inline-edit" data-form="reg-field" data-key="${key}">
+        <input name="value" value="${escape(value ?? "")}" aria-label="${label}" ${key === "total_pages" ? 'type="number" min="1" step="1"' : 'maxlength="200"'} autofocus>
+        <button type="submit" class="primary" aria-label="${label}を保存">保存</button>${button("reg-edit-cancel", "やめる", "plain small")}</form></dd></div>`
+    : `<div class="f-row"><dt>${label}</dt><dd><span class="f-val ${weak(key) ? "weak" : ""}">${escape(value || "—")}</span>${weak(key)
+      ? '<small class="weak-note">確認してください</small>' : ""}${button("reg-edit", "直す", "plain small", "", `data-key="${key}" aria-label="${label}を直す"`)}</dd></div>`);
+  rows.push(`<div class="f-row"><dt>ISBN</dt><dd><span class="f-val">${escape(book.isbn || "—")}</span></dd></div>`);
+  const id = r.id;
+  rows.push(r.edit === "id"
+    ? `<div class="f-row editing"><dt>本の ID</dt><dd><form class="inline-edit" data-form="reg-field" data-key="id">
+        <input name="value" value="${escape(id)}" aria-label="本の ID" pattern="[A-Za-z0-9_\\-]+" autofocus>
+        <button type="submit" class="primary" aria-label="本の ID を保存">保存</button>${button("reg-edit-cancel", "やめる", "plain small")}</form></dd></div>`
+    : `<div class="f-row"><dt>本の ID</dt><dd><span class="f-val">${escape(id)}</span>${book.renamable
+      ? button("reg-edit", "直す", "plain small", "", 'data-key="id" aria-label="本の ID を直す"') : ""}</dd></div>`);
+  return `<section class="new done">
+    <header class="heading"><div><h1>本棚に登録しました</h1><p>内容はあとからでも直せます。</p></div>${steps(3)}</header>
+    <div class="done-body">
+      ${coverBox(book, book.covers?.front && `${book.covers.front}&size=480`, "big", `${book.title}の表紙`)}
+      <div class="fields-wrap"><dl class="fields">${rows.join("")}</dl>
+        <p class="form-error" role="status">${escape(r.error)}</p></div>
+    </div>
+    <div class="actions">${button("read", "読み始める", "primary big-button", id)}${link(hash("detail", id), "本の詳細", "button")}${link(hash("shelf"), "本棚に戻る", "button")}</div>
+  </section>`;
+}
+
+function registerBody(r) {
+  const stage = r.info?.stage;
+  if (stage === "front" || stage === "back") return registerCamera(r);
+  if (stage === "lookup") return registerLookup(r);
+  if (stage === "needs_input") return registerNeedsInput(r);
+  if (stage === "done") return registerDone(r);
+  return "";
+}
+
+function registerFallback() {
+  return `<p class="shelf-foot">${button("new", "カメラを使わずに書名を入れて登録する", "plain small")}</p>${newBookDialog()}`;
+}
+
+function renderRegister() {
+  if (!reg?.info) return;
+  const camera = ["front", "back"].includes(reg.info.stage);
+  app.innerHTML = frame(`${registerBody(reg)}${registerFallback()}`);
+  if (camera) updateCamera(reg.info);
+}
+
+function updateCamera(info) {
+  if (!["front", "back"].includes(info.stage)) return;
+  const texts = cameraTexts(info);
+  document.querySelector(".cam")?.setAttribute("data-state", texts.seen ? "seen" : "wait");
+  setText(".cam-tag", texts.tag);
+  setText(".cam-msg", texts.text);
+  setText(".cam-error", info.error ?? "");
+  const feed = document.querySelector(".cam-feed");
+  if (feed && info.camera === "ready") {
+    feed.onload = () => { feed.hidden = false; };
+    feed.src = `/preview.jpg?t=${Date.now()}`;
+  }
+}
+
+async function loadRegisteredBook(r, id) {
+  if (r.loading === id) return;
+  r.loading = id;
+  try {
+    const book = await request(`/api/book/info?${query({ book: id })}`);
+    if (reg !== r) return;
+    r.book = book;
+    r.id = id;
+    renderRegister();
+  } catch (error) {
+    r.loading = null;
+    if (reg === r) report(error);
+  }
+}
+
+function updateRegister(info) {
+  const r = reg;
+  if (!r) return;
+  r.info = info;
+  registering = Boolean(info.active);
+  if (info.active) r.sawActive = true;
+  if (!info.stage) {
+    go("shelf", null, null, true);
+    return;
+  }
+  if (info.stage === "done" && info.mode === "cover") {
+    if (r.sawActive) showToast("表紙を撮り直しました");
+    go("detail", info.result?.id ?? info.book, null, true);
+    return;
+  }
+  if (info.stage === "done") {
+    const id = r.id ?? info.result?.id;
+    if (id && !r.book) loadRegisteredBook(r, id);
+  }
+  const camera = info.stage === "front" || info.stage === "back";
+  const signature = JSON.stringify(camera ? [info.stage, info.mode, info.images]
+    : [info.stage, info.message, info.images, info.error, info.meta, info.uncertain, info.isbn, info.source,
+      info.no_process, r.book?.id]);
+  if (signature !== r.signature) {
+    if (r.edit && info.stage === "done") return;
+    r.signature = signature;
+    renderRegister();
+  } else if (camera) {
+    updateCamera(info);
+  }
+}
+
+async function cancelRegistration() {
+  try {
+    await request("/api/register/cancel", {});
+  } catch (error) {
+    // 登録がもう終わっていた（取り消すものがない）ときは、そのまま離れてよい。
+    if (!(error instanceof RequestError) || !error.message.includes("途中ではありません")) throw error;
+  }
+  registering = false;
+}
+
+window.addEventListener("pagehide", () => {
+  if (!registering) return;
+  fetch("/api/register/cancel", {
+    method: "POST", keepalive: true, body: "{}",
+    headers: { "Content-Type": "application/json", "X-Scan-Token": token },
+  }).catch(() => {});
+});
+
 const SHOT_ID = /^[0-9]{4}$/;
-const RETURN_SCENE = /^#scene=(shelf|close|book|review)(&|$)/;
+const RETURN_SCENE = /^#scene=(shelf|close|book|review|detail)(&|$)/;
 const safeReturn = value => typeof value === "string" && RETURN_SCENE.test(value) ? value : "#scene=shelf";
 
 function parseScene(params) {
   const name = params.get("scene");
   const found = {
-    name: ["reading", "close", "book", "review", "capture"].includes(name) ? name : "shelf",
+    name: ["reading", "close", "book", "review", "capture", "detail", "register"].includes(name) ? name : "shelf",
     book: params.get("book"), session: params.get("session"), page: params.get("page"),
   };
+  if (found.name === "detail" && !found.book) return { ...found, name: "shelf" };
   if (found.name !== "capture") return found;
   const kind = params.get("kind");
   const shot = params.get("shot");
@@ -918,8 +1356,9 @@ function leaveCapture() {
 }
 
 function preserveView(render) {
-  const scroller = document.querySelector(".shelf-list, .ledger-map, .close-rows");
+  const scroller = document.querySelector(".ledger-map, .close-rows");
   const scroll = scroller?.scrollTop ?? 0;
+  const pageY = window.scrollY;
   const focused = app.contains(document.activeElement) && document.activeElement.matches("button, a")
     ? document.activeElement : null;
   const signature = element => [element.dataset.action, element.dataset.book, element.dataset.index,
@@ -927,8 +1366,9 @@ function preserveView(render) {
   const focus = focused ? signature(focused) : null;
   const confirming = quitTimer && scene.name === "shelf";
   app.innerHTML = render(data);
-  const updated = document.querySelector(".shelf-list, .ledger-map, .close-rows");
+  const updated = document.querySelector(".ledger-map, .close-rows");
   if (updated) updated.scrollTop = scroll;
+  window.scrollTo(0, pageY);
   if (confirming) setQuitPrompt();
   if (focus) [...app.querySelectorAll("button, a")].find(element => signature(element) === focus)?.focus({ preventScroll: true });
 }
@@ -939,7 +1379,11 @@ function updatePage(result) {
   if (key === dataKey) return;
   data = result;
   dataKey = key;
-  if (scene.name === "shelf") preserveView(shelf);
+  if (scene.name === "shelf") {
+    preserveView(shelf);
+    fitShelf();
+  }
+  if (scene.name === "detail" && !detailUi.editing) preserveView(detailView);
   if (scene.name === "close") preserveView(closeView);
   if (scene.name === "review") updateReview(result);
   if (scene.name === "book") {
@@ -953,6 +1397,21 @@ function updatePage(result) {
   clearMessage();
 }
 
+function pagePath({ name, book, session }) {
+  if (name === "shelf") return "/api/shelf";
+  if (name === "detail") return `/api/book/info?${query({ book: book || "" })}`;
+  return `/api/${name}?${query({ book: book || "", ...(session ? { session } : {}) })}`;
+}
+
+// 登録や編集のあとに、いまの場面の内容を取り直して描き直す。
+async function reloadPage() {
+  const view = scene;
+  const fresh = await request(pagePath(view));
+  if (view !== scene) return;
+  dataKey = "";
+  updatePage(fresh);
+}
+
 function schedule(delay = 0) {
   clearTimeout(timer);
   if (!quitting && scene) timer = setTimeout(poll, delay);
@@ -960,7 +1419,7 @@ function schedule(delay = 0) {
 
 async function poll() {
   const view = scene;
-  const { name, book, session } = view;
+  const { name } = view;
   try {
     if (name === "capture") {
       const info = await request("/api/reading");
@@ -974,16 +1433,25 @@ async function poll() {
       } else {
         updateReading(info);
       }
+    } else if (name === "register") {
+      const info = await request("/api/register");
+      if (view === scene && !busy) updateRegister(info);
     } else {
-      const path = name === "shelf" ? "/api/shelf"
-        : `/api/${name}?${query({ book: book || "", ...(session ? { session } : {}) })}`;
-      const result = await request(path);
+      const result = await request(pagePath(view));
       if (view === scene && !busy) updatePage(result);
     }
   } catch (error) {
-    if (view === scene && !busy) report(error);
+    if (view === scene && !busy) {
+      // 開こうとした本がない（消えた）ときは、本棚に戻って知らせる。
+      if (name === "detail" && !data && error instanceof RequestError) {
+        showToast(error.message);
+        go("shelf", null, null, true);
+      } else {
+        report(error);
+      }
+    }
   } finally {
-    if (view === scene && !busy) schedule(name === "reading" || name === "capture" ? 500 : 5000);
+    if (view === scene && !busy) schedule(["reading", "capture", "register"].includes(name) ? 500 : 5000);
   }
 }
 
@@ -998,6 +1466,8 @@ function enter(next, begin = false) {
   if (next.name !== "capture") capture = null;
   data = null;
   dataKey = "";
+  detailUi = { face: "front", editing: false };
+  reg = next.name === "register" ? newReg() : null;
   clearMessage();
   if (next.name === "reading") {
     mountReading(active);
@@ -1040,6 +1510,14 @@ function syncHash() {
         throw error;
       }
       next = locationScene();
+    }
+    if (registering && next.name !== "register") {
+      try {
+        await cancelRegistration();
+      } catch (error) {
+        history.replaceState(null, "", currentKey);
+        throw error;
+      }
     }
     if (capture && next.name !== "capture") {
       try {
@@ -1089,6 +1567,26 @@ async function startReading(id, mode, title) {
   }
 }
 
+// 登録の開始はカメラを開き終えるまで返らない。先に登録の場面に移り、「カメラを起動しています」を出す。
+async function startRegistration(body) {
+  const before = scene;
+  const beforeData = data;
+  const key = location.hash;
+  history.pushState(null, "", sceneKey({ name: "register" }));
+  enter({ name: "register" });
+  clearTimeout(timer);
+  app.innerHTML = frame('<section class="new"><p class="cam-msg" role="status">カメラを起動しています</p></section>');
+  try {
+    await request("/api/register/start", body);
+    registering = true;
+  } catch (error) {
+    history.replaceState(null, "", key || sceneKey(before));
+    enter(before);
+    if (beforeData) updatePage(beforeData);
+    throw error;
+  }
+}
+
 function setQuitPrompt() {
   const control = document.querySelector('[data-action="quit"]');
   if (!control) return;
@@ -1123,6 +1621,56 @@ app.addEventListener("click", event => {
     case "new":
       document.querySelector("#new-book").showModal();
       break;
+    case "register-new":
+      action(() => startRegistration({}));
+      break;
+    case "cover-retake":
+      action(() => startRegistration({ book: id }));
+      break;
+    case "register-retake":
+      action(async () => updateRegister(await request("/api/register/retake", { side: control.dataset.side })));
+      break;
+    case "register-cancel":
+      action(async () => {
+        const back = reg?.info?.mode === "cover" ? reg.info.book : null;
+        await cancelRegistration();
+        if (back) go("detail", back);
+        else go("shelf");
+      });
+      break;
+    case "reg-edit":
+      if (reg) {
+        reg.edit = control.dataset.key;
+        reg.error = "";
+        renderRegister();
+      }
+      break;
+    case "reg-edit-cancel":
+      if (reg) {
+        reg.edit = null;
+        renderRegister();
+      }
+      break;
+    case "face":
+      detailUi.face = control.dataset.index === "back" ? "back" : "front";
+      preserveView(detailView);
+      break;
+    case "edit":
+      detailUi.editing = true;
+      preserveView(detailView);
+      document.querySelector('[data-form="edit"] input')?.focus();
+      break;
+    case "cancel-edit":
+      detailUi.editing = false;
+      preserveView(detailView);
+      break;
+    case "ask-delete": {
+      const dialog = document.querySelector("#delete-book");
+      dialog.querySelector("form").reset();
+      updateDeleteDialog();
+      dialog.showModal();
+      break;
+    }
     case "batch":
       document.querySelector("#batch-book").showModal();
       break;
@@ -1130,7 +1678,7 @@ app.addEventListener("click", event => {
       control.closest("dialog").close();
       break;
     case "read": {
-      const item = data?.books?.find(row => row.id === id) || data;
+      const item = data?.books?.find(row => row.id === id) || data || reg?.book;
       action(() => startReading(id, "reading", item?.title));
       break;
     }
@@ -1221,29 +1769,137 @@ document.addEventListener("keydown", event => {
 
 app.addEventListener("change", event => {
   if (event.target.id === "capture-sound") captureSound = event.target.checked;
+  if (event.target.closest("#delete-book")) updateDeleteDialog();
+  if (event.target.matches("[data-sort]")) {
+    shelfSort = event.target.value;
+    try {
+      localStorage.setItem("shelf-sort", shelfSort);
+    } catch {
+      // 保存できなくても、この画面の間は選んだ順で並べる。
+    }
+    shelfCols = 0;
+    preserveView(shelf);
+    fitShelf();
+    document.querySelector("[data-sort]")?.focus();
+  }
 });
 
 app.addEventListener("submit", event => {
   event.preventDefault();
   const form = event.target;
   const values = new FormData(form);
-  if (form.dataset.form === "batch") {
-    const id = values.get("book");
-    const item = data.books.find(row => row.id === id);
-    form.closest("dialog").close();
-    action(() => startReading(id, "batch", item.title));
-  } else {
-    const errorBox = form.querySelector(".form-error");
-    errorBox.textContent = "";
-    action(async () => {
-      const title = values.get("title");
-      const total = values.get("total_pages");
-      const id = values.get("id");
-      await request("/api/books", { title, ...(total ? { total_pages: Number(total) } : {}), ...(id ? { id } : {}) });
+  const errorBox = form.querySelector(".form-error");
+  const fail = error => { if (error instanceof RequestError && errorBox) errorBox.textContent = error.message; };
+  if (errorBox) errorBox.textContent = "";
+  switch (form.dataset.form) {
+    case "batch": {
+      const id = values.get("book");
+      const item = data.books.find(row => row.id === id);
       form.closest("dialog").close();
-    }, error => { if (error instanceof RequestError) errorBox.textContent = error.message; });
+      action(() => startReading(id, "batch", item.title));
+      break;
+    }
+    case "new":
+      action(async () => {
+        const title = values.get("title");
+        const total = values.get("total_pages");
+        const id = values.get("id");
+        const created = await request("/api/books", { title, ...(total ? { total_pages: Number(total) } : {}), ...(id ? { id } : {}) });
+        form.closest("dialog").close();
+        go("detail", created.id);
+      }, fail);
+      break;
+    case "edit":
+      action(async () => {
+        const total = values.get("total_pages");
+        await request("/api/book/update", {
+          book: data.id, title: values.get("title"), author: values.get("author"),
+          publisher: values.get("publisher"), total_pages: total ? Number(total) : null,
+        });
+        detailUi.editing = false;
+        await reloadPage();
+      }, fail);
+      break;
+    case "delete":
+      action(async () => {
+        const mode = values.get("how") === "permanent" ? "permanent" : "trash";
+        const { id, title } = data;
+        const result = await request("/api/book/delete", {
+          book: id, mode, ...(mode === "permanent" ? { confirm_title: values.get("confirm_title") ?? "" } : {}),
+        });
+        form.closest("dialog").close();
+        showToast(mode === "permanent" ? `『${title}』を完全に削除しました` : `『${title}』をごみ箱に移しました`,
+          mode === "trash" ? result.undo : null, title);
+        go("shelf");
+      }, fail);
+      break;
+    case "reg-confirm": {
+      const meta = reg?.info?.meta ?? {};
+      action(async () => {
+        const total = values.get("total_pages");
+        updateRegister(await request("/api/register/confirm", {
+          title: values.get("title"), author: values.get("author") ?? "", publisher: meta.publisher ?? "",
+          isbn: meta.isbn ?? "", ...(total ? { total_pages: Number(total) } : {}),
+        }));
+      }, fail);
+      break;
+    }
+    case "reg-field": {
+      const r = reg;
+      const key = form.dataset.key;
+      const value = String(values.get("value") ?? "").trim();
+      action(async () => {
+        if (key === "id") {
+          const renamed = await request("/api/book/rename", { book: r.id, new_id: value });
+          r.id = renamed.id;
+        } else {
+          await request("/api/book/update", { book: r.id, [key]: key === "total_pages" ? (value ? Number(value) : null) : value });
+        }
+        r.book = await request(`/api/book/info?${query({ book: r.id })}`);
+        r.edit = null;
+        r.error = "";
+        if (reg === r) renderRegister();
+      }, error => {
+        if (error instanceof RequestError) {
+          r.error = error.message;
+          renderRegister();
+        }
+      });
+      break;
+    }
   }
 });
+
+toastArea.addEventListener("click", event => {
+  const control = event.target.closest('[data-action="undo"]');
+  if (!control) return;
+  const { undo, title } = control.dataset;
+  action(async () => {
+    await request("/api/book/restore", { undo });
+    showToast(`『${title}』を元に戻しました`);
+  });
+});
+
+app.addEventListener("input", event => {
+  if (event.target.closest("#delete-book")) updateDeleteDialog();
+  const confirm = event.target.closest('[data-form="reg-confirm"]');
+  if (confirm && event.target.name === "title") {
+    confirm.querySelector('[type="submit"]').disabled = !event.target.value.trim();
+  }
+});
+
+// --book で起動したときは、その本の詳細を最初に開く。
+async function openPreferred() {
+  if (location.hash) return;
+  try {
+    const { books, preferred } = await request("/api/shelf");
+    if (preferred && books.some(book => book.id === preferred)) {
+      history.replaceState(null, "", hash("detail", preferred));
+    }
+  } catch {
+    // 取れなければ本棚から始める。
+  }
+}
 
 async function boot() {
   try {
@@ -1270,7 +1926,17 @@ async function boot() {
       enter({ name: "reading", book: status.book, session: status.session });
       updateReading(status);
     } else {
-      syncHash();
+      const registration = await request("/api/register");
+      if (registration.active) {
+        // 登録の途中（別の画面を閉じたあとなど）なら、その続きの画面を開く。
+        const next = { name: "register" };
+        history.replaceState(null, "", sceneKey(next));
+        enter(next);
+        updateRegister(registration);
+      } else {
+        await openPreferred();
+        syncHash();
+      }
     }
   } catch (error) {
     report(error);

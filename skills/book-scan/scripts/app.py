@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import bookinfo
+import bookinfo  # cv2 を読むモジュールより先に環境変数を設定するもの（bookinfo、capture）を import する
 import capture
 import cli
 import correct
@@ -63,7 +63,7 @@ BOOK_HTML_CSP = (
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
 DECISIONS = ("ok", "later", "retake")
-BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw|katex/fonts|katex)/([^/]+)")
+BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw|pdf|md|katex/fonts|katex)/([^/]+)")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 CAPTURE_KINDS = ("retake", "fill")
 RAW_THUMB_WIDTH = 480
@@ -73,12 +73,14 @@ BOOK_FILE_NAMES = {
     "pages": re.compile(r"[0-9]{4}[LR]?\.png"),
     "html": re.compile(r"[0-9]{4}[LR]?(\.html|\.fallback\.jpg)"),
     "figures": re.compile(r"[0-9]{4}[LR]?-[A-Za-z0-9_.-]+\.(png|jpg|jpeg|svg)"),
+    "pdf": re.compile(r"book\.pdf"),
+    "md": re.compile(r"book\.md"),
     "katex": re.compile(r"katex\.min\.(js|css)"),
     "katex/fonts": re.compile(katex_assets.FONT_NAME),
 }
 BOOK_FILE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
-    ".html": "text/html; charset=utf-8",
+    ".html": "text/html; charset=utf-8", ".pdf": "application/pdf", ".md": "text/plain; charset=utf-8",
     ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2",
 }
 ATTENTION = {
@@ -1233,6 +1235,52 @@ class NoSendReader:
         raise pagenum.ReaderUnavailable(NO_SEND_REASON)
 
 
+def _pid_alive(pid):
+    """その pid のプロセスが生きているか。確かめられないときは生きているとみなす。"""
+    if type(pid) is not int or pid <= 0:
+        return True
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.GetLastError() != 87  # 87: そのプロセスがない
+        try:
+            code = ctypes.c_ulong()
+            if not kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def sweep_register_folders(root):
+    """異常終了で残った登録の作業フォルダ（.register-*）を消す。
+    scan.lock がない、または scan.lock の pid のプロセスが生きていないものだけ。読めない lock や生きているものは残す。"""
+    if not root.is_dir():
+        return
+    for work in root.glob(f"{REGISTER_PREFIX}*"):
+        if not work.is_dir() or work.is_symlink():
+            continue
+        lock = work / "scan.lock"
+        if lock.exists():
+            try:
+                pid = json.loads(lock.read_text(encoding="utf-8")).get("pid")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if _pid_alive(pid):
+                continue
+        shutil.rmtree(work, ignore_errors=True)
+
+
 class App:
     def __init__(self, books_dir: Path, *, book=None, config=None, record=True, camera_factory=None,
                  process_command=None, no_process=False):
@@ -1272,6 +1320,7 @@ class App:
             path.mkdir(parents=True, exist_ok=True)
             if not self.is_book(path):
                 write_json(path / "book.json", {"title": book, "total_pages": None, "created_at": timestamp()})
+        sweep_register_folders(self.root)
         # 前の回で .trash に残ったものは、起動のときに OS のごみ箱へ送る。
         self._empty_trash()
 
@@ -1677,7 +1726,7 @@ class App:
         books.sort(key=lambda row: (
             row["id"] != self.preferred, -(session_time(row["last_read"]) or 0), row["id"],
         ))
-        return {"books": books, "default_id": date_id()}
+        return {"books": books, "default_id": date_id(), "preferred": self.preferred}
 
     def _mkdir_dated(self):
         """book-YYYYMMDD の本のフォルダを作る（重なれば -2, -3…）。self.mutations の中で呼ぶ。"""
@@ -2344,6 +2393,8 @@ class App:
         session = active.scanner.session if active and active.id == id else None
         item = book.shelf_item(session)
         item["processing"] = self.processing(id)
+        item["finalize_pending"] = self.finalize_pending(id)
+        item["pending_shots"] = len(self.interrupted_shots(id))
         shots = self._shot_count(path)
         reason = self._busy_reason(id)
         uncertain = book.meta.get("uncertain")
