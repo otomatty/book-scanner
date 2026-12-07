@@ -1635,6 +1635,35 @@ def test_trash_owner_mark_is_published_atomically_and_temp_swept(register_app, m
     assert live.is_file() and not dead.exists()
 
 
+def test_trash_owner_mark_swept_while_temp_is_partially_written(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    other = make()
+    path = make_book(root, "alpha", "アルファ")
+    trash = root / ".trash"
+    monkeypatch.setattr(app, "_send_to_trash", lambda p: None)
+    real_write = Path.write_text
+    seen = []
+
+    def write_text(self, data, *args, **kwargs):
+        if self.name.endswith(".tmp") and ".owner-" in self.name:
+            # 一時ファイルができたが中身が空の時点で、別のインスタンスが掃除する。
+            real_write(self, "", *args, **kwargs)
+            monkeypatch.setattr(app, "_pid_alive", lambda pid: pid == os.getpid())
+            other._empty_trash()
+            seen.append((self.is_file(), [p.name for p in trash.iterdir() if p.name.endswith(".owner")]))
+        return real_write(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    monkeypatch.undo()
+    assert seen == [(True, [])]
+    assert not [p for p in trash.iterdir() if p.name.endswith(".tmp")]
+    assert [p for p in trash.iterdir() if p.suffix == ".owner"]
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
+    assert path.is_dir()
+
+
 def test_register_remembers_mat_across_registrations(register_app, monkeypatch):
     root, make = register_app
     library = make()
@@ -3287,8 +3316,11 @@ def register_app(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_send_to_trash", lambda path: shutil_rmtree(path))
     libraries = []
 
-    def make(**kwargs):
+    def make(known_mat=True, **kwargs):
         library = app.App(tmp_path, record=False, camera_factory=camera_factory(FakeCamera()), **kwargs)
+        if known_mat:
+            # 空のマットは覚えてある（登録は front から始まる）。覚える段は、known_mat=False で通す。
+            library.known_mat = np.full((8, 10), 100, dtype=np.uint8)
         libraries.append(library)
         return library
 
@@ -3349,33 +3381,226 @@ def date_id_today():
 
 
 def test_register_keeps_mat_found_in_front_stage(register_app, monkeypatch):
+    # 表紙の段の検知器が、撮れた時点で分かったマットを返したら、次の登録のために覚える。
     root, make = register_app
     library = make()
-    seen = []
     marker = np.zeros((4, 5), dtype=np.uint8)
     gate = threading.Event()  # 裏表紙の撮影を止めて、back の状態でマットを確かめる
     monkeypatch.setattr(detect, "Detector", gated_back_detector(gate))
 
-    class MatDetector(app.CoverDetector):
-        def __init__(self, config, inner=None, mat=None):
-            super().__init__(config, inner, mat)
-            seen.append(mat)
-
+    class MatSpy(app.CoverDetector):
         def update(self, t, small):
             decision = super().update(t, small)
-            if decision.capture and self._mat is None:
+            if decision.capture:
                 self.mat_found = marker
             return decision
 
-    monkeypatch.setattr(app, "CoverDetector", MatDetector)
+    monkeypatch.setattr(app, "CoverDetector", MatSpy)
     library.register_start({})
     try:
         wait_stage(library, "back")
-        assert library.registration.mat is marker and library.known_mat is marker
-        assert seen[0] is None and seen[1] is marker and len(seen) == 2
+        assert library.known_mat is marker
     finally:
         gate.set()
     library.register_cancel()
+
+
+def mat_scenes(still=20):
+    return [cover_scene(patch=x) for x in (0, 20, 40)] + [cover_scene()] * still
+
+
+def test_mat_detector_captures_still_mat_once():
+    config = detect.Config()
+    detector = app.MatDetector(config)
+    decisions = run_cover(detector, mat_scenes())
+    assert not any(d.capture for d in decisions[:4])
+    assert any(d.state == "moving" for d in decisions[:3])
+    captures = [i for i, d in enumerate(decisions) if d.capture]
+    assert len(captures) == 1 and decisions[captures[0]].state == "captured"
+    assert (captures[0] - 3) * 0.1 >= config.still_s - 1e-9
+    assert detector.mat_found is not None and detector.mat_found.shape == cover_scene().shape[:2]
+    assert np.array_equal(detector.mat_found, gray_of(cover_scene()))
+    detector.bind_last("0001")
+    detector.undo_last()
+    assert detector.mat_found is not None
+
+
+def test_mat_detector_waits_while_moving_and_when_dark():
+    config = detect.Config()
+    moving = run_cover(app.MatDetector(config), [cover_scene(patch=x) for x in (0, 20, 40, 60) * 8])
+    assert not any(d.capture for d in moving)
+    detector = app.MatDetector(config)
+    dark = run_cover(detector, [np.zeros((60, 80, 3), dtype=np.uint8)] * 30)
+    assert all(d.state == "dark" for d in dark) or not any(d.capture for d in dark)
+    assert not any(d.capture for d in dark) and detector.mat_found is None
+
+
+def test_mat_detector_does_not_remember_book_placed_from_start():
+    config = detect.Config()
+    # 模様のある（一様でない）最初の画面が静止していても撮らない。
+    detector = app.MatDetector(config)
+    decisions = run_cover(detector, [cover_scene(NAVY)] * 40)
+    assert not any(d.capture for d in decisions) and detector.mat_found is None
+    # 動いて止まったら撮る（本をどけた空のマット）。
+    scenes = [cover_scene(NAVY)] * 5 + [cover_scene(patch=x) for x in (0, 20, 40)] + [cover_scene()] * 20
+    decisions = run_cover(detector, scenes)
+    assert sum(d.capture for d in decisions) == 1
+    assert np.array_equal(detector.mat_found, gray_of(cover_scene()))
+
+
+def test_mat_detector_captures_uniform_first_screen_by_stillness():
+    config = detect.Config()
+    detector = app.MatDetector(config)
+    decisions = run_cover(detector, [cover_scene()] * 20)
+    assert sum(d.capture for d in decisions) == 1
+    assert np.array_equal(detector.mat_found, gray_of(cover_scene()))
+
+
+def test_mat_detector_ignores_inner_capture():
+    inner = FakeDetector(itertools.repeat(FakeDecision("captured", capture=True)), small_shape=cover_scene().shape)
+    detector = app.MatDetector(FakeConfig(), inner)
+    assert not detector.update(0, cover_scene()).capture
+
+
+def test_manual_trigger_captures_once_on_request():
+    inner = FakeDetector(itertools.repeat(FakeDecision("ready")), small_shape=cover_scene().shape)
+    trigger = app.ManualTrigger(inner)
+    assert not trigger.update(0, cover_scene()).capture
+    trigger.request()
+    shot = trigger.update(0.1, cover_scene())
+    assert shot.capture and shot.state == "captured"
+    assert not trigger.update(0.2, cover_scene()).capture
+    # 手で撮った撮影は、内側に知らせず、取り消しも内側へ渡さない。
+    trigger.bind_last("0001")
+    trigger.undo_last()
+    assert inner.bindings == [] and inner.undos == 0
+    # 内側が撮ったときは内側のもの。
+    inner.decisions = iter([FakeDecision("stable", capture=True)])
+    assert trigger.update(0.3, cover_scene()).capture
+    trigger.bind_last("0002")
+    trigger.undo_last()
+    assert inner.bindings == ["0002"] and inner.undos == 1
+
+
+def test_manual_trigger_passes_before_armed_and_notes_mat():
+    config = detect.Config()
+    armed = app.ArmedDetector(app.CoverDetector(config), forget_suppressed=True)
+    trigger = app.ManualTrigger(armed)
+    run_cover(trigger, [cover_scene()] * 3)
+    assert armed.armed is False and trigger.armed is False
+    trigger.request()
+    assert trigger.update(0.5, cover_scene(NAVY)).capture
+    # マットの段なら、手で撮った画面が mat_found になる。
+    mat = app.ManualTrigger(app.MatDetector(config))
+    run_cover(mat, [cover_scene(patch=0)] * 2)
+    assert mat.mat_found is None
+    mat.request()
+    assert mat.update(0.3, cover_scene()).capture
+    assert np.array_equal(mat.mat_found, gray_of(cover_scene()))
+
+
+def test_register_starts_with_mat_stage_then_front(register_app, monkeypatch):
+    root, make = register_app
+    library = make(known_mat=False)
+    gate = threading.Event()  # 表紙の撮影を止めて、front の段を確かめる
+    made = []
+
+    def factory(config):
+        made.append(1)
+        decisions = itertools.repeat(FakeDecision("ready")) if len(made) == 1 else gate_decisions(gate)
+        return FakeDetector(decisions, small_shape=(8, 10, 3))
+
+    monkeypatch.setattr(detect, "Detector", factory)
+    started = library.register_start({})
+    assert started["stage"] == "mat" and started["armed"] is True and not started["images"]["front"]
+    assert isinstance(library.active.detector, app.ManualTrigger)
+    assert isinstance(library.active.detector.inner, app.MatDetector)
+    status = wait_stage(library, "front")
+    reg = library.registration
+    assert reg.mat is not None and library.known_mat is reg.mat
+    assert library.register_image("front") is None and not (reg.work / "shot-mat").exists()
+    assert not (reg.work / "cover" / "mat.jpg").exists()
+    gate.set()
+    library.register_cancel()
+
+
+def gate_decisions(gate):
+    gate.wait(30)
+    while True:
+        yield FakeDecision("ready")
+
+
+def test_register_starts_at_front_when_mat_is_known(register_app):
+    root, make = register_app
+    library = make()
+    started = library.register_start({})
+    assert started["stage"] == "front"
+    assert library.registration.mat is library.known_mat
+    library.register_cancel()
+
+
+def test_register_shoot_takes_front_by_hand(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    # 内側は撮らない。手で撮ると表紙が撮れて back へ進む。
+    monkeypatch.setattr(detect, "Detector", lambda config: FakeDetector(
+        itertools.repeat(FakeDecision("ready")), small_shape=(8, 10, 3)))
+    library.register_start({})
+    time.sleep(.2)
+    assert library.registration.stage == "front" and library.register_image("front") is None
+    assert library.register_shoot()["stage"] == "front"
+    wait_stage(library, "back")
+    assert library.register_image("front")
+    library.register_cancel()
+
+
+def unsure_cover(monkeypatch):
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: {
+        "title": "あやしい題", "author": "", "publisher": "", "isbn": "",
+        "confident": {"title": False, "author": False, "publisher": False}})
+
+
+def test_register_shoot_rejected_outside_camera_stage(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    unsure_cover(monkeypatch)
+    with pytest.raises(ValueError, match="登録"):
+        library.register_shoot()
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    with pytest.raises(ValueError, match="撮れません"):
+        library.register_shoot()
+
+
+def test_register_retake_mat_relearns_and_goes_to_missing_side(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    gate = threading.Event()  # 裏表紙の撮影を止める
+    monkeypatch.setattr(detect, "Detector", gated_back_detector(gate))
+    old = library.known_mat
+    library.register_start({})
+    wait_stage(library, "back")
+    assert library.registration.mat is old
+    monkeypatch.setattr(detect, "Detector", lambda config: FakeDetector(
+        itertools.repeat(FakeDecision("ready")), small_shape=(8, 10, 3)))
+    status = library.register_retake({"side": "mat"})
+    assert status["stage"] == "mat" and library.known_mat is None and library.registration.mat is None
+    assert (library.registration.work / "cover" / "front.jpg").is_file()
+    gate.set()
+    wait_until(lambda: stage(library) == "back" and library.known_mat is not None)
+    assert library.registration.mat is library.known_mat and library.known_mat is not old
+    assert library.register_image("front")
+    library.register_cancel()
+
+
+def test_register_retake_mat_rejected_after_lookup(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    unsure_cover(monkeypatch)
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    with pytest.raises(ValueError):
+        library.register_retake({"side": "mat"})
 
 
 def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
@@ -4468,6 +4693,9 @@ def test_close_done_takes_scan_lock_and_marks_processing_before_returning(regist
                 seen.append((path / "scan.lock").is_file())
                 inner.finalize()
 
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
         return Spy()
 
     monkeypatch.setattr(library, "processor", processor)
@@ -4477,6 +4705,34 @@ def test_close_done_takes_scan_lock_and_marks_processing_before_returning(regist
     assert list(path.glob("processing-*.lock"))
     with pytest.raises(ValueError, match="裏の処理"):
         library.book_delete({"book": "alpha", "mode": "trash"})
+    fake_process.gate.touch()
+
+
+def test_close_done_does_not_start_when_processing_mark_cannot_be_written(register_app, fake_process, monkeypatch):
+    root, make = register_app
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library = make(process_command=fake_process.command)
+    path = make_book(root, "alpha", "アルファ")
+    app.write_json(path / "reading.json", {"sessions": [{"session": TODAY, "closed": False}]})
+    real_write = Path.write_text
+
+    def write_text(self, *args, **kwargs):
+        if self.name.startswith("processing-"):
+            raise OSError("disk full")
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    with pytest.raises(ValueError, match="処理中の印"):
+        library.close_done("alpha", TODAY)
+    assert app.read_json(path / "reading.json", {})["sessions"][0]["closed"] is False
+    assert not (path / "scan.lock").exists() and not list(path.glob("processing-*.lock"))
+    processor = library.processor("alpha")
+    assert not processor.full and not processor.running and processor.thread is None
+    monkeypatch.undo()
+    # 仕上げは始まっていないので、削除は印がないことで通ってしまう状態ではなく、閉じ直せる。
+    assert library._busy_reason("alpha") is None
+    assert library.close_done("alpha", TODAY) == {"closed": True}
+    assert list(path.glob("processing-*.lock"))
     fake_process.gate.touch()
 
 
@@ -4522,6 +4778,20 @@ def test_register_cleanup_failure_after_saving_book_completes_registration(regis
     assert first["stage"] == "done" and library.warnings
     books = [p for p in root.iterdir() if (p / "book.json").is_file()]
     assert len(books) == 1 and first["result"]["id"] == books[0].name
+
+
+def test_register_cleanup_warns_when_work_folder_remains(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    reg = library.registration
+    monkeypatch.setattr(app.shutil, "rmtree", lambda *a, **k: None)
+    library._register_cleanup(reg)
+    assert reg.work.exists()
+    assert library.warnings.count("登録の作業フォルダを片付けられませんでした") == 1
+    monkeypatch.undo()
+    library.register_cancel()
 
 
 def test_register_finish_resend_returns_recorded_book(register_app, monkeypatch):

@@ -89,6 +89,7 @@ ATTENTION = {
     "dark": ("照明が暗い", "本に照明を当ててください"),
 }
 COVER_SIDES = ("front", "back")
+REGISTER_CAMERA_STAGES = ("mat", "front", "back")  # カメラで撮っている段
 COVER_THUMB_WIDTH = 240
 COVER_MAX_WIDTH = 1600
 REGISTER_PREFIX = ".register-"
@@ -98,6 +99,7 @@ TRASH_DIR = ".trash"
 META_FIELD_MAX = 200
 MAX_TOTAL_PAGES = bookinfo.MAX_TOTAL_PAGES
 REGISTER_MESSAGES = {
+    "mat": "カメラの下に何も置かずに、少し待ってください",
     "front": "表紙をカメラに見せてください",
     "back": "本を裏返して、裏表紙をカメラに見せてください",
     "lookup": "書誌を調べています",
@@ -283,6 +285,118 @@ class CoverDetector:
             # 内側には取り消す撮影がない。次に動きを見るまで撮らない。
             self._own_last = False
             self._still_since = None
+        else:
+            self.inner.undo_last()
+
+    def __getattr__(self, name):
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+
+class MatDetector:
+    """空のマットを覚える段の検知器。何も置かれていない静止画面を 1 回だけ「撮る」。
+
+    detect.Detector を内側に持ち、その motion だけを使う（内側の撮影の判定は使わない）。
+    内側の状態が dark でなく、motion が config.motion_max 以下の状態が config.still_s 続いたら、
+    その画面を CoverDetector と同じ前処理（縮小画面の灰色とぼかし）で mat_found に入れて撮る。
+    動いている間は moving。撮ったあとは次の動きまで撮らない。
+    最初のフレーム（dark でないもの）が CoverDetector._looks_empty を満たさない（模様がある、本が置かれたまま）ときは、
+    最初から静止していても撮らず、一度動き（motion が config.motion_max を超える）を見るまで待つ。本を覚えないため。
+    模様のあるマットで何も置いていなければ動きが来ないので、利用者が ManualTrigger（手で覚える）で撮る。
+    内側は撮ったことを知らないので、bind_last と undo_last は何もしない。
+    """
+
+    def __init__(self, config, inner=None):
+        self.config = config
+        self.inner = inner if inner is not None else detect.Detector(config)
+        self.mat_found = None
+        self._armed = None  # None: 最初のフレームをまだ見ていない
+        self._still_since = None
+        self._fired = False
+
+    @staticmethod
+    def _gray(small):
+        return cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+
+    def update(self, t, small):
+        decision = self.inner.update(t, small)
+        features = dict(decision.features)
+        if decision.state == "dark":
+            self._still_since = None
+            return dataclasses.replace(decision, capture=False, features=features)
+        if self._armed is None:
+            self._armed = CoverDetector._looks_empty(self._gray(small))
+        if features.get("motion", 0.0) > self.config.motion_max:
+            self._still_since = None
+            self._fired = False
+            self._armed = True
+            return dataclasses.replace(decision, state="moving", capture=False, features=features)
+        if self._still_since is None:
+            self._still_since = t
+        if t < self._still_since + self.config.still_s or self._fired or not self._armed:
+            return dataclasses.replace(decision, state="settling", capture=False, features=features)
+        self._fired = True
+        self.mat_found = self._gray(small)
+        return dataclasses.replace(decision, state="captured", capture=True, features=features)
+
+    def note_manual(self, small):
+        """手で撮った画面を、空のマットとして覚える。"""
+        self.mat_found = self._gray(small)
+
+    def bind_last(self, name):
+        pass
+
+    def undo_last(self):
+        pass
+
+    def __getattr__(self, name):
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+
+class ManualTrigger:
+    """「撮る」ボタンの頼みを受ける包み。request() のあとの次の update で、内側が撮らなくても 1 回撮る。
+
+    内側（ArmedDetector など）の判定は先に受ける。内側が note_manual(small) を持てば、手で撮った画面を知らせる
+    （MatDetector は、その画面を mat_found にする）。手で撮った撮影は内側が知らないので、bind_last と
+    undo_last は内側に渡さない。
+    頼みの印は、画面のスレッド（request）と撮影のスレッド（update）が読み書きするので、Lock で守る。
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self._lock = threading.Lock()
+        self._requested = False
+        self._manual_last = False
+
+    def request(self):
+        with self._lock:
+            self._requested = True
+
+    def update(self, t, small):
+        decision = self.inner.update(t, small)
+        with self._lock:
+            requested, self._requested = self._requested, False
+        if decision.capture:
+            self._manual_last = False
+            return decision
+        if not requested:
+            return decision
+        self._manual_last = True
+        note = getattr(self.inner, "note_manual", None)
+        if note is not None:
+            note(small)
+        return dataclasses.replace(decision, state="captured", capture=True)
+
+    def bind_last(self, name):
+        if not self._manual_last:
+            self.inner.bind_last(name)
+
+    def undo_last(self):
+        if self._manual_last:
+            self._manual_last = False
         else:
             self.inner.undo_last()
 
@@ -678,6 +792,14 @@ def read_pending(book_dir):
 class NullProcessor:
     """--no-process のとき、裏の処理の代わりに置く何もしない窓口（Processor は作らない）。"""
 
+    changed = nullcontext()
+
+    def ensure_mark(self):
+        pass
+
+    def _sync_mark(self):
+        pass
+
     def enqueue(self, shots):
         pass
 
@@ -730,6 +852,16 @@ class Processor:
         self.finalize_done = 0
         self.running_generation = 0
         self.marked = False
+
+    def ensure_mark(self):
+        """処理中の印を同期的に書く（self.changed の中で呼ぶ）。書けなければ OSError を上げる。
+
+        仕事が無いと分かったときは、あとの _sync_mark が印を消す。"""
+        path = self.books_dir / self.book / f"processing-{os.getpid()}.lock"
+        if not path.parent.is_dir():
+            raise OSError("本のフォルダがありません")
+        path.write_text(json.dumps({"pid": os.getpid(), "started_at": timestamp()}), encoding="utf-8")
+        self.marked = True
 
     def _sync_mark(self):
         """仕事がある間だけ、本のフォルダに processing-<pid>.lock（別のアプリのインスタンスが見る印。持ち主ごと）を置く。
@@ -2225,7 +2357,8 @@ class App:
                     "attention": None, "today_pages": 0, "state": None, "count": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
                     "processing": None, "kind": None if active is None else "register", "target": None,
-                    "armed": None if active is None else getattr(active.detector, "armed", None),
+                    "armed": None if active is None else (True if getattr(active, "side", None) == "mat"
+                                                          else getattr(active.detector, "armed", None)),
                     "result": self.last_capture}
         status, attention = active.status()
         session = active.scanner.session
@@ -2284,7 +2417,7 @@ class App:
                 guard, work_guard = work_guard, None
             reg = Registration(secrets.token_hex(4), work, book, guard, work_guard, mat=self.known_mat)
             try:
-                self._register_capture(reg, "front")
+                self._register_capture(reg, "front" if reg.mat is not None else "mat")
             except BaseException:
                 self._register_release(reg)
                 shutil.rmtree(work, ignore_errors=True)
@@ -2321,7 +2454,10 @@ class App:
         shutil.rmtree(shot_dir, ignore_errors=True)
         config = detect.load_config(self.config)
         # 場面に入ったときに置かれているものは撮らず、動きを見てから止まったものを撮る（8-57）。
-        detector = ArmedDetector(CoverDetector(config, mat=reg.mat), forget_suppressed=True)
+        if side == "mat":
+            detector = ManualTrigger(MatDetector(config))
+        else:
+            detector = ManualTrigger(ArmedDetector(CoverDetector(config, mat=reg.mat), forget_suppressed=True))
         scanner = scan.Scanner(shot_dir, record=False, sound=False, mode="batch", pagenum=False)
         reading = Reading(reg.work.name, "", "batch", scanner, nullcontext(), kind="register",
                           detector=detector, side=side)
@@ -2413,6 +2549,21 @@ class App:
             self._register_capture(reg, side)
             return
         found = getattr(reading.detector, "mat_found", None)
+        if side == "mat":
+            if found is None:
+                found = MatDetector._gray(detect.downscale(image))
+            reg.mat = found
+            self.known_mat = found
+            shutil.rmtree(reg.work / f"shot-{side}", ignore_errors=True)
+            with reg.lock:
+                reg.error = None
+            if reg.book is not None or not (reg.work / "cover" / "front.jpg").is_file():
+                self._register_capture(reg, "front")
+            elif not (reg.work / "cover" / "back.jpg").is_file():
+                self._register_capture(reg, "back")
+            else:
+                self._register_start_lookup(reg)
+            return
         if found is not None:
             if reg.mat is None:
                 reg.mat = found
@@ -2573,6 +2724,9 @@ class App:
             shutil.rmtree(reg.work, ignore_errors=True)
         except Exception as exc:
             self.warnings.append(f"登録の作業フォルダを片付けられませんでした（{cli.safe_message(exc)}）")
+            return
+        if reg.work.exists():
+            self.warnings.append("登録の作業フォルダを片付けられませんでした")
 
     def _register_done(self, reg, meta, source, uncertain):
         with reg.lock:
@@ -2643,7 +2797,8 @@ class App:
                 "confident": dict(reg.confident), "uncertain": list(reg.uncertain), "source": reg.source,
                 "error": (cli.safe_message(scanner_error) if scanner_error is not None else reg.error),
                 "result": reg.result, "camera": self.camera.state, "no_process": self.no_process,
-                "armed": getattr(reading.detector, "armed", None) if reading is not None else None,
+                "armed": (True if reading.side == "mat" else getattr(reading.detector, "armed", None))
+                if reading is not None else None,
             }
 
     def register_status(self):
@@ -2651,23 +2806,47 @@ class App:
 
     def register_retake(self, data):
         side = data.get("side")
-        if side not in COVER_SIDES:
-            raise ValueError("side は front か back にしてください")
+        if side not in COVER_SIDES + ("mat",):
+            raise ValueError("side は front、back、mat のどれかにしてください")
         with self.mutations:
             reg = self._open_registration()
-            if reg.book is not None and side != "front":
+            if side == "mat":
+                if reg.stage not in REGISTER_CAMERA_STAGES:
+                    raise ValueError("マットを覚え直せるのは、撮影の段だけです")
+            elif reg.book is not None and side != "front":
                 raise ValueError("既存の本では表紙だけ撮り直せます")
             with reg.lock:
                 # 書誌を調べている途中なら、その結果は捨てる。
                 reg.generation += 1
                 reg.error = None
-                reg.meta, reg.confident, reg.uncertain = {}, {}, []
-                reg.version[side] += 1
+                if side != "mat":
+                    reg.meta, reg.confident, reg.uncertain = {}, {}, []
+                    reg.version[side] += 1
             active = self.active
             if active is not None and active.kind == "register":
                 self._register_halt(active)
-            (reg.work / "cover" / f"{side}.jpg").unlink(missing_ok=True)
+            if side == "mat":
+                # 撮れていた表紙・裏表紙はそのまま残し、覚え直したあと、まだ撮っていない面へ進む。
+                reg.mat = None
+                self.known_mat = None
+            else:
+                (reg.work / "cover" / f"{side}.jpg").unlink(missing_ok=True)
             self._register_capture(reg, side)
+            return self._register_status()
+
+    def register_shoot(self):
+        """「撮る」ボタン。撮影中の検知器に、次のフレームで撮るよう頼む。"""
+        with self.mutations:
+            reg = self._open_registration()
+            with reg.lock:
+                reading = reg.reading
+                stage = reg.stage
+            if stage not in REGISTER_CAMERA_STAGES or reading is None or reading is not self.active:
+                raise ValueError("今は撮れません")
+            request = getattr(reading.detector, "request", None)
+            if request is None:
+                raise ValueError("今は撮れません")
+            request()
             return self._register_status()
 
     def register_confirm(self, data):
@@ -3229,15 +3408,25 @@ class App:
                 guard = None if held else self._lock_existing_book(path)
             except RuntimeError as exc:
                 raise ValueError(str(exc)) from None
+            processor = self.processor(id)
             try:
+                try:
+                    with processor.changed:
+                        processor.ensure_mark()
+                except OSError as exc:
+                    raise ValueError(
+                        f"処理中の印を書けなかったので、本を閉じられませんでした（{cli.safe_message(exc)}）") from None
                 entry["closed"] = True
                 write_json(path / "reading.json", {"sessions": history})
                 for row in self.sessions:
                     if (row["book"], row["session"]) == (id, session):
                         row["closed"] = True
                 # finalize は処理中の印（processing-<pid>.lock）を同期的に書いてから戻る。
-                self.processor(id).finalize()
+                processor.finalize()
             finally:
+                # 仕事が無いまま印だけ残らないようにする（閉じている、または途中で失敗した場合）。
+                with processor.changed:
+                    processor._sync_mark()
                 if guard is not None:
                     guard.__exit__(None, None, None)
         return {"closed": True}
@@ -3610,6 +3799,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.register_start(data)
             elif path == "/api/register/retake":
                 result = app.register_retake(data)
+            elif path == "/api/register/shoot":
+                result = app.register_shoot()
             elif path == "/api/register/confirm":
                 result = app.register_confirm(data)
             elif path == "/api/register/cancel":

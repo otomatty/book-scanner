@@ -904,6 +904,7 @@ function updateReading(info) {
 // 表紙で本を登録する（8-62）。段はサーバーの状態（/api/register）から描き分ける。
 let reg = null;
 let registering = false;
+let openNewBookAfterShelf = false; // 登録の画面から手入力に移るとき、本棚を描いたあとにダイアログを開く
 
 const newReg = () => ({ info: null, signature: "", book: null, loading: null, edit: null, id: null, error: "", sawActive: false });
 
@@ -918,9 +919,15 @@ function registerThumb(label, url) {
     : `<figure class="thumb empty"><span class="cv ghost-cv"></span><figcaption>${label}</figcaption></figure>`;
 }
 
+const CAMERA_STAGES = ["mat", "front", "back"];
+
 function cameraTexts(info) {
   const front = info.stage === "front";
   const ready = info.camera === "ready";
+  if (info.stage === "mat") {
+    const tag = info.camera === "error" ? "カメラを使えません" : !ready ? "カメラを準備しています" : "マットを覚えています";
+    return { seen: false, tag, text: !ready ? tag : "カメラの下から本をどけて、何も置かずに待ってください。覚えないときは「今の画面を覚える」を押してください" };
+  }
   const seen = ready && Boolean(info.armed);
   const tag = info.camera === "error" ? "カメラを使えません" : !ready ? "カメラを準備しています"
     : seen ? "本を見つけました" : "本を探しています";
@@ -932,11 +939,16 @@ function cameraTexts(info) {
 function registerCamera(r) {
   const info = r.info;
   const cover = info.mode === "cover";
-  const front = info.stage === "front";
+  const mat = info.stage === "mat";
   const texts = cameraTexts(info);
   const title = cover ? "表紙を撮り直す" : "新しい本を登録する";
+  const lead = mat ? "最初に、何も置いていないマットを覚えます。"
+    : "置くだけで撮れます。撮れないときは「撮る」を押してください。";
+  const buttons = mat
+    ? `${button("register-shoot", "今の画面を覚える", "primary")}${button("register-cancel", "やめる", "plain")}`
+    : `${button("register-shoot", "撮る", "primary")}${button("register-retake", "撮り直す", "", "", `data-side="${info.stage}"`)}${button("register-retake", "マットを覚え直す", "plain", "", 'data-side="mat"')}${button("register-cancel", "やめる", "plain")}`;
   return `<section class="new">
-    <header class="heading"><div><h1>${title}</h1><p>置くだけで撮れます。ボタンは要りません。</p></div>${cover ? "" : steps(front ? 0 : 1)}</header>
+    <header class="heading"><div><h1>${title}</h1><p>${lead}</p></div>${cover ? "" : steps(info.stage === "back" ? 1 : 0)}</header>
     <div class="cam-layout">
       <div class="cam" data-state="${texts.seen ? "seen" : "wait"}">
         <img class="cam-feed" alt="カメラの映像" hidden>
@@ -949,7 +961,7 @@ function registerCamera(r) {
     </div>
     <p class="cam-msg" role="status">${escape(texts.text)}</p>
     <p class="form-error cam-error" role="status">${escape(info.error ?? "")}</p>
-    <div class="actions">${button("register-retake", "撮り直す", "", "", `data-side="${front ? "front" : "back"}"`)}${button("register-cancel", "やめる", "plain")}</div>
+    <div class="actions">${buttons}</div>
   </section>`;
 }
 
@@ -1028,26 +1040,28 @@ function registerDone(r) {
 
 function registerBody(r) {
   const stage = r.info?.stage;
-  if (stage === "front" || stage === "back") return registerCamera(r);
+  if (CAMERA_STAGES.includes(stage)) return registerCamera(r);
   if (stage === "lookup") return registerLookup(r);
   if (stage === "needs_input") return registerNeedsInput(r);
   if (stage === "done") return registerDone(r);
   return "";
 }
 
-function registerFallback() {
-  return `<p class="shelf-foot">${button("new", "カメラを使わずに書名を入れて登録する", "plain small")}</p>${newBookDialog()}`;
+function registerFallback(r) {
+  // 登録が済んだ（本がある）あとは、手入力のリンクを出さない。
+  if (r.info?.stage === "done") return "";
+  return `<p class="shelf-foot">${button("new", "カメラを使わずに書名を入れて登録する", "plain small")}</p>`;
 }
 
 function renderRegister() {
   if (!reg?.info) return;
-  const camera = ["front", "back"].includes(reg.info.stage);
-  app.innerHTML = frame(`${registerBody(reg)}${registerFallback()}`);
+  const camera = CAMERA_STAGES.includes(reg.info.stage);
+  app.innerHTML = frame(`${registerBody(reg)}${registerFallback(reg)}`);
   if (camera) updateCamera(reg.info);
 }
 
 function updateCamera(info) {
-  if (!["front", "back"].includes(info.stage)) return;
+  if (!CAMERA_STAGES.includes(info.stage)) return;
   const texts = cameraTexts(info);
   document.querySelector(".cam")?.setAttribute("data-state", texts.seen ? "seen" : "wait");
   setText(".cam-tag", texts.tag);
@@ -1068,9 +1082,7 @@ async function loadRegisteredBook(r, id) {
     if (reg !== r) return;
     r.book = book;
     r.id = id;
-    // 手入力のダイアログが開いている間は描画しない。r.signature は変えないので、
-    // 閉じたあと（close イベントか次のポーリング）に作り直される。
-    if (!document.querySelector("dialog[open]")) renderRegister();
+    renderRegister();
   } catch (error) {
     r.loading = null;
     if (reg === r) report(error);
@@ -1096,14 +1108,12 @@ function updateRegister(info) {
     const id = r.id ?? info.result?.id;
     if (id && !r.book) loadRegisteredBook(r, id);
   }
-  const camera = info.stage === "front" || info.stage === "back";
+  const camera = CAMERA_STAGES.includes(info.stage);
   const signature = JSON.stringify(camera ? [info.stage, info.mode, info.images]
     : [info.stage, info.message, info.images, info.error, info.meta, info.uncertain, info.isbn, info.source,
       info.no_process, r.book?.id]);
   if (signature !== r.signature) {
     if (r.edit && info.stage === "done") return;
-    // 手入力の登録などのダイアログが開いている間は作り直さない（閉じたあとの次のポーリングで作り直す）。
-    if (document.querySelector("dialog[open]")) return;
     r.signature = signature;
     renderRegister();
   } else if (camera) {
@@ -1111,14 +1121,34 @@ function updateRegister(info) {
   }
 }
 
+// 取り消せたら true。登録がもう終わっていた（取り消すものがない）ときは false。
 async function cancelRegistration() {
+  let cancelled = true;
   try {
     await request("/api/register/cancel", {});
   } catch (error) {
-    // 登録がもう終わっていた（取り消すものがない）ときは、そのまま離れてよい。
     if (!(error instanceof RequestError) || !error.message.includes("途中ではありません")) throw error;
+    cancelled = false;
   }
   registering = false;
+  return cancelled;
+}
+
+// 登録の画面から手入力へ移る。カメラでの登録を止めてから、本棚の手入力のダイアログを開く。
+async function openManualFromRegister() {
+  const r = reg;
+  if (!r?.info || r.info.stage === "done") return;
+  if (!(await cancelRegistration())) {
+    // 実は完了していた。状態を読み直し、完了していれば完了画面を出す。ダイアログは開かない。
+    const info = await request("/api/register");
+    if (reg !== r) return;
+    if (info.stage === "done") {
+      updateRegister(info);
+      return;
+    }
+  }
+  openNewBookAfterShelf = true;
+  go("shelf");
 }
 
 window.addEventListener("pagehide", () => {
@@ -1386,6 +1416,10 @@ function updatePage(result) {
   if (scene.name === "shelf") {
     preserveView(shelf);
     fitShelf();
+    if (openNewBookAfterShelf) {
+      openNewBookAfterShelf = false;
+      document.querySelector("#new-book")?.showModal();
+    }
   }
   if (scene.name === "detail" && !detailUi.editing) preserveView(detailView);
   if (scene.name === "close") preserveView(closeView);
@@ -1472,6 +1506,7 @@ function enter(next, begin = false) {
   dataKey = "";
   detailUi = { face: "front", editing: false };
   reg = next.name === "register" ? newReg() : null;
+  if (next.name !== "shelf") openNewBookAfterShelf = false;
   clearMessage();
   if (next.name === "reading") {
     mountReading(active);
@@ -1625,7 +1660,8 @@ app.addEventListener("click", event => {
   const id = control.dataset.book;
   switch (control.dataset.action) {
     case "new":
-      document.querySelector("#new-book").showModal();
+      if (reg) action(openManualFromRegister);
+      else document.querySelector("#new-book").showModal();
       break;
     case "register-new":
       action(() => startRegistration({}));
@@ -1635,6 +1671,14 @@ app.addEventListener("click", event => {
       break;
     case "register-retake":
       action(async () => updateRegister(await request("/api/register/retake", { side: control.dataset.side })));
+      break;
+    case "register-shoot":
+      // 次の撮影が終わるまで連打できないようにする（段が変わって描き直されると戻る）。
+      control.disabled = true;
+      action(async () => updateRegister(await request("/api/register/shoot", {})), (error) => {
+        control.disabled = false;
+        report(error);
+      });
       break;
     case "register-cancel":
       action(async () => {
@@ -1798,13 +1842,6 @@ app.addEventListener("change", event => {
   }
 });
 
-// 手入力のダイアログを閉じたら、開いている間に止めていた登録の画面の描画を行う。
-app.addEventListener("close", event => {
-  if (event.target.id === "new-book" && reg?.info) {
-    renderRegister();
-  }
-}, true);
-
 app.addEventListener("submit", event => {
   event.preventDefault();
   const form = event.target;
@@ -1827,18 +1864,6 @@ app.addEventListener("submit", event => {
         const id = values.get("id");
         const created = await request("/api/books", { title, ...(total ? { total_pages: Number(total) } : {}), ...(id ? { id } : {}) });
         form.closest("dialog").close();
-        if (reg && registering) {
-          // 登録の画面からの手入力。本は作れたので、カメラでの登録を取り消してから詳細へ移る。
-          // 取り消せなかったら、登録の状態を残して登録の画面にとどまり、「やめる」からやり直してもらう。
-          try {
-            await cancelRegistration();
-          } catch (error) {
-            const name = created.title ?? title;
-            message.textContent = `本「${name}」は作りました。カメラの登録を止められなかったので、「やめる」をもう一度押してください`;
-            message.hidden = false;
-            return;
-          }
-        }
         go("detail", created.id);
       }, fail);
       break;
