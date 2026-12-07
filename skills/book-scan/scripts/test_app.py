@@ -3130,6 +3130,36 @@ def test_register_cancel_keeps_state_when_scanner_does_not_stop(register_app, mo
     wait_stage(library, "back")
 
 
+@pytest.mark.parametrize("how", ["cancel", "retake"])
+def test_register_lookup_skips_haiku_after_cancel_or_retake(register_app, monkeypatch, how):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+
+    def lookup(isbn, **kw):
+        reg = library.registration
+        with reg.lock:
+            reg.generation += 1
+        if how == "cancel":
+            library.registration = None
+        return None
+
+    monkeypatch.setattr(bookinfo, "lookup_ndl", lookup)
+    haiku = []
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: haiku.append(1) or fail_call("Haiku"))
+    reg_seen = []
+    real = library._register_current
+    monkeypatch.setattr(library, "_register_current", lambda r, g: reg_seen.append(real(r, g)) or reg_seen[-1])
+    library.register_start({})
+    wait_until(lambda: len(reg_seen) >= 2)
+    time.sleep(0.3)
+    assert reg_seen == [True, False] and haiku == []
+    reg = library.registration or None
+    if reg is not None:
+        # 取り消されていない撮り直しでは、状態が書き換わらない（lookup のまま）。
+        assert reg.stage == "lookup" and reg.error is None
+
+
 def test_register_result_follows_book_rename_and_delete(register_app, monkeypatch):
     root, make = register_app
     library = make()

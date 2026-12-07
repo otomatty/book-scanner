@@ -2136,6 +2136,13 @@ class App:
             generation = reg.generation
         threading.Thread(target=self._register_lookup, args=(reg, generation), daemon=True).start()
 
+    def _register_current(self, reg, generation):
+        """この登録が取り消されも撮り直されもしていないか。self.mutations は取らない。"""
+        if self.registration is not reg:
+            return False
+        with reg.lock:
+            return reg.generation == generation
+
     def _register_lookup(self, reg, generation):
         """バーコード、NDL サーチ、必要なら Haiku の順に書誌を調べる。"""
         found, meta, confident, isbn, error = None, {}, {}, None, None
@@ -2146,8 +2153,14 @@ class App:
                 isbn = bookinfo.read_isbn(bookinfo.decode_image(images[side]))
                 if isbn:
                     break
-            found = bookinfo.lookup_ndl(isbn) if isbn else None
+            # 外へ出す呼び出しの直前ごとに、取り消されていないか確かめる。
+            if isbn:
+                if not self._register_current(reg, generation):
+                    return
+                found = bookinfo.lookup_ndl(isbn)
             if found is None and not self.no_process:
+                if not self._register_current(reg, generation):
+                    return
                 try:
                     read = bookinfo.read_cover(images["front"], images["back"],
                                                usage_path=reg.work / "usage.jsonl")
@@ -2158,6 +2171,8 @@ class App:
                     confident = read["confident"]
                     if isbn is None and bookinfo.is_book_isbn(read["isbn"]):
                         isbn = read["isbn"]
+                        if not self._register_current(reg, generation):
+                            return
                         found = bookinfo.lookup_ndl(isbn)
         except Exception as exc:
             error = f"書誌を調べられませんでした（{cli.safe_message(exc)}）"
