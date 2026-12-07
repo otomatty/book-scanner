@@ -2327,13 +2327,17 @@ class App:
             with reg.lock:
                 reg.generation += 1
             active = self.active
-            try:
-                if active is not None and active.kind == "register":
+            if active is not None and active.kind == "register":
+                try:
                     self._register_halt(active)
-            finally:
-                self._register_release(reg)
-                shutil.rmtree(reg.work, ignore_errors=True)
-                self.registration = None
+                except BaseException:
+                    # 止まらなかったので、撮影の続きに備えて登録の状態・ロック・作業フォルダは残す。
+                    # もう一度取り消せば、もう一度止めにいく。
+                    reg.error = _SAVE_UNFINISHED
+                    raise
+            self._register_release(reg)
+            shutil.rmtree(reg.work, ignore_errors=True)
+            self.registration = None
         finally:
             self.mutations.release()
         return {"active": False, "stage": None}

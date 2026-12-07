@@ -3084,6 +3084,37 @@ def test_register_cancel_removes_work(register_app):
     wait_stage(library, "back")
 
 
+def test_register_cancel_keeps_state_when_scanner_does_not_stop(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    real_halt = library._register_halt
+    blocked = [True]
+
+    def halt(reading):
+        if blocked[0]:
+            raise RuntimeError(app._SAVE_UNFINISHED)
+        return real_halt(reading)
+
+    monkeypatch.setattr(library, "_register_halt", halt)
+    library.register_start({})
+    work = next(root.glob(".register-*"))
+    reg = library.registration
+    with pytest.raises(RuntimeError, match=app._SAVE_UNFINISHED):
+        library.register_cancel()
+    # 止まらなかったので、登録の状態も作業フォルダもロックも残る。
+    assert library.registration is reg and work.exists() and (work / "scan.lock").exists()
+    assert library.active is not None and library.active.kind == "register"
+    with pytest.raises(RuntimeError):
+        library.register_cancel()
+    assert library.registration is reg and work.exists()
+    # 止まる状態に戻して取り消せば、片付いて、また始められる。
+    blocked[0] = False
+    assert library.register_cancel() == {"active": False, "stage": None}
+    assert not work.exists() and library.registration is None and library.active is None
+    library.register_start({})
+    wait_stage(library, "back")
+
+
 def test_register_result_follows_book_rename_and_delete(register_app, monkeypatch):
     root, make = register_app
     library = make()
