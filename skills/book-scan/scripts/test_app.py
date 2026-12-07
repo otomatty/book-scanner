@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+import cv2
 import numpy as np
 import pytest
 
@@ -1419,6 +1420,57 @@ def test_cover_detector_ignores_unchanged_scene():
     scenes = [cover_scene()] * 5 + [cover_scene(patch=x) for x in (0, 20, 40, 60)] + [cover_scene()] * 14
     decisions = run_cover(app.CoverDetector(config), scenes)
     assert not any(d.capture for d in decisions)
+
+
+def lift_scenes(base_cover, new_cover, small_motion=False):
+    # base_cover が最初から置かれている → 持ち上げ・裏返し（大きく変わる）→ new_cover が置かれて静止。
+    swing = [cover_scene((250, 250, 250))] * 2 + [cover_scene()] * 2
+    if small_motion:
+        swing = [cover_scene(base_cover, patch=x) for x in (0, 20)]
+    return [cover_scene(base_cover)] * 5 + swing + [cover_scene(new_cover)] * 14
+
+
+def back_cover_scene(color):
+    small = cover_scene(color)
+    small[20:24, 20:60] = (color[0] + 8, color[1] + 8, color[2] + 8)  # 模様だけ少し違う
+    return small
+
+
+def test_cover_detector_captures_similar_back_cover_after_lift():
+    config = detect.Config()
+    scenes = lift_scenes(NAVY, NAVY)
+    scenes[-14:] = [back_cover_scene(NAVY)] * 14
+    armed = app.ArmedDetector(app.CoverDetector(config))
+    decisions = run_cover(armed, scenes)
+    assert sum(d.capture for d in decisions) == 1
+    assert decisions[-1].features["cover_change"] < app.COVER_CHANGE_MIN
+
+
+def test_cover_detector_ignores_small_motion_on_same_cover():
+    config = detect.Config()
+    scenes = lift_scenes(NAVY, NAVY, small_motion=True)
+    decisions = run_cover(app.ArmedDetector(app.CoverDetector(config)), scenes)
+    assert any(d.state == "moving" for d in decisions)
+    assert not any(d.capture for d in decisions)
+
+
+def test_cover_detector_rebases_on_empty_mat_then_captures_next_cover():
+    config = detect.Config()
+    small_item = cover_scene()
+    small_item[0:10, 0:20] = (20, 20, 20)  # 画面の約 4% の小さな物（基準に写っている）
+    hand = cover_scene()
+    hand[40:50, 40:70] = (20, 20, 20)  # 手が少し触れる
+    mat = cover_scene()
+    scenes = [small_item] * 5 + [hand, mat, hand] + [mat] * 14  # 物を取り除いてマットで静止
+    cover = app.CoverDetector(config)
+    decisions = run_cover(cover, scenes)
+    assert not any(d.capture for d in decisions)
+    # 基準がマットに変わったので、静止の画面との差は 0 になっている。
+    assert decisions[-1].features["cover_change"] == 0.0
+    assert not np.array_equal(cover._base, cv2.GaussianBlur(cv2.cvtColor(small_item, cv2.COLOR_BGR2GRAY), (5, 5), 0))
+    more = [hand, mat, hand] + [cover_scene(NAVY)] * 14
+    decisions = [cover.update(10 + i * 0.1, scene) for i, scene in enumerate(more)]
+    assert sum(d.capture for d in decisions) == 1
 
 
 def test_cover_detector_defers_to_inner_capture():

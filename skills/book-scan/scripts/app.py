@@ -145,6 +145,7 @@ class ArmedDetector:
 
 COVER_CHANGE_PIXEL_DIFF = 20  # 基準の画面と比べて「変わった画素」とみなす灰色の差
 COVER_CHANGE_MIN = 0.08  # 変わった画素が画面のこの割合以上なら、何かが置かれたとみなす
+COVER_LIFT_MIN = 0.3  # 動いている間の差の最大がこの割合以上なら、本を持ち上げた・裏返したとみなす
 COVER_STATES = ("dark", "no_book")  # 白いページの判定が本を見つけられなかった状態
 
 
@@ -154,7 +155,9 @@ class CoverDetector:
     色の濃い表紙は白い紙の面積に数えられず、detect.Detector は no_book のままになる。
     内側の判定が撮るならそのまま返す。dark か no_book のときだけ、内側が求めた動き（motion）が
     config.motion_max を超えれば moving、超えない状態が config.still_s 続き、かつ場面に入ったときの
-    最初のフレーム（基準）と灰色で十分に違うなら、1 回だけ撮る。動きを見るまで次は撮らない。
+    最初のフレーム（基準）と灰色で十分に違うか、直前の動きの間に基準との差が COVER_LIFT_MIN 以上に
+    なった（持ち上げ・裏返しで似た色の本に替わった）なら、1 回だけ撮る。動きを見るまで次は撮らない。
+    撮らずに静止が続いた画面（空のマットなど）と、撮った画面は、新しい基準にする。
     """
 
     def __init__(self, config, inner=None):
@@ -163,6 +166,7 @@ class CoverDetector:
         self._base = None
         self._still_since = None
         self._fired = False
+        self._peak = 0.0  # 直前の動きの間の、基準との差の最大
         self._own_last = False  # 直前の撮影がこの検知器の判定か（内側は撮ったことを知らない）
 
     def update(self, t, small):
@@ -177,18 +181,23 @@ class CoverDetector:
             self._still_since = None
             return decision
         features = dict(decision.features)
+        change = float(np.count_nonzero(cv2.absdiff(gray, self._base) > COVER_CHANGE_PIXEL_DIFF)) / gray.size
         if features.get("motion", 0.0) > self.config.motion_max:
             self._still_since = None
             self._fired = False
+            self._peak = max(self._peak, change)
             return dataclasses.replace(decision, state="moving", features=features)
         if self._still_since is None:
             self._still_since = t
-        change = float(np.count_nonzero(cv2.absdiff(gray, self._base) > COVER_CHANGE_PIXEL_DIFF)) / gray.size
         features["cover_change"] = change
         if t < self._still_since + self.config.still_s or self._fired:
             return dataclasses.replace(decision, features=features)
-        if change < COVER_CHANGE_MIN:
+        if change < COVER_CHANGE_MIN and self._peak < COVER_LIFT_MIN:
+            self._base = gray
+            self._peak = 0.0
             return dataclasses.replace(decision, features=features)
+        self._base = gray
+        self._peak = 0.0
         self._fired = True
         self._own_last = True
         return dataclasses.replace(decision, state="captured", capture=True, features=features)
