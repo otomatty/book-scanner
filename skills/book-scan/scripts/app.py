@@ -38,6 +38,7 @@ import capture
 import cli
 import cv2
 import detect
+import katex_assets
 import ledger
 import numpy as np
 import pagenum
@@ -49,16 +50,16 @@ CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
-# 再現の HTML（rebuild.py）は KaTeX を cdn.jsdelivr.net から読み、../figures/ の画像を参照する。
+# 再現の HTML（rebuild.py）は同じ本の katex/ と figures/ のファイルを相対パスで読む。
 BOOK_HTML_CSP = (
-    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "font-src https://cdn.jsdelivr.net data:; script-src https://cdn.jsdelivr.net 'unsafe-inline'; "
+    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "font-src 'self' data:; script-src 'self' 'unsafe-inline'; "
     "frame-ancestors 'self'"
 )
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
 DECISIONS = ("ok", "later", "retake")
-BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw)/([^/]+)")
+BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw|katex/fonts|katex)/([^/]+)")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 CAPTURE_KINDS = ("retake", "fill")
 RAW_THUMB_WIDTH = 480
@@ -68,10 +69,13 @@ BOOK_FILE_NAMES = {
     "pages": re.compile(r"[0-9]{4}[LR]?\.png"),
     "html": re.compile(r"[0-9]{4}[LR]?(\.html|\.fallback\.jpg)"),
     "figures": re.compile(r"[0-9]{4}[LR]?-[A-Za-z0-9_.-]+\.(png|jpg|jpeg|svg)"),
+    "katex": re.compile(r"katex\.min\.(js|css)"),
+    "katex/fonts": re.compile(katex_assets.FONT_NAME),
 }
 BOOK_FILE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
     ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2",
 }
 ATTENTION = {
     "lost": ("カメラが本を見失いました", "本をマットの中央に戻してください"),
@@ -1783,7 +1787,7 @@ class App:
         if file is None:
             return None
         try:
-            return file.read_bytes(), BOOK_FILE_TYPES[file.suffix.lower()]
+            return file.read_bytes(), BOOK_FILE_TYPES[Path(name).suffix.lower()]
         except OSError:
             return None
 
@@ -2108,6 +2112,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                     return
                 body, content_type = found
                 headers = {"X-Content-Type-Options": "nosniff"}
+                if kind == "katex/fonts":
+                    headers["Access-Control-Allow-Origin"] = "*"
                 if content_type.startswith("text/html"):
                     headers["Content-Security-Policy"] = BOOK_HTML_CSP
                 elif content_type == "image/svg+xml":

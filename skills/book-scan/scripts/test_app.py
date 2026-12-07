@@ -1158,7 +1158,9 @@ def test_review_http_and_files(review_app, tmp_path, monkeypatch):
     assert status == 200 and content == "<p>再現</p>".encode()
     assert headers["Content-Type"] == "text/html; charset=utf-8" and headers["X-Content-Type-Options"] == "nosniff"
     policy = headers["Content-Security-Policy"]
-    assert policy == app.BOOK_HTML_CSP and "https://cdn.jsdelivr.net" in policy and "frame-ancestors 'self'" in policy
+    assert policy == app.BOOK_HTML_CSP and "cdn.jsdelivr.net" not in policy and "frame-ancestors 'self'" in policy
+    for directive in ("script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'", "font-src 'self' data:"):
+        assert directive in policy.split("; ")
     assert send("GET", "/book/rev/html/0001.fallback.jpg")[1]["Content-Type"] == "image/jpeg"
     assert send("GET", "/book/rev/figures/0001-fig1-abc123.jpg")[1]["Content-Type"] == "image/jpeg"
     status, headers, _ = send("GET", "/book/rev/figures/0001-fig2-abc123.svg")
@@ -1202,6 +1204,33 @@ def test_book_files_do_not_follow_links_out(review_app, tmp_path):
     (path / "pages").rmdir()
     (path / "pages").symlink_to(other, target_is_directory=True)
     assert review_app.book_file("rev", "pages", "0003.png") is None
+
+
+def test_book_katex_files(review_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(review_app, 8767).send
+    katex = tmp_path / "rev" / "katex"
+    (katex / "fonts").mkdir(parents=True)
+    for name, content_type in (
+        ("katex.min.js", "text/javascript; charset=utf-8"),
+        ("katex.min.css", "text/css; charset=utf-8"),
+        ("fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
+    ):
+        data = name.encode()
+        (katex / name).write_bytes(data)
+        status, headers, body = send("GET", f"/book/rev/katex/{name}")
+        assert status == 200 and body == data and headers["Content-Type"] == content_type
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        if content_type == "font/woff2":
+            assert headers["Access-Control-Allow-Origin"] == "*"
+        else:
+            assert "Access-Control-Allow-Origin" not in headers
+
+    for name in ("LICENSE", "other.js", "fonts/Other.woff2", "fonts/KaTeX_Main-Regular.woff"):
+        (katex / name).write_bytes(b"private")
+        assert send("GET", f"/book/rev/katex/{name}")[0] == 404
+    for name in ("fonts/../katex.min.js", "fonts/..%2Fkatex.min.js", "fonts%2FKaTeX_Main-Regular.woff2"):
+        assert send("GET", f"/book/rev/katex/{name}")[0] == 404
 
 
 # ---- 撮り直し・撮り足し（7-2、7-5 の画面） ----
