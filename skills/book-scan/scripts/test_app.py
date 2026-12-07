@@ -3363,3 +3363,30 @@ def test_sweep_stale_register_folders(tmp_path):
     app.App(tmp_path, record=False, camera_factory=camera_factory(FakeCamera()))
     left = sorted(path.name for path in tmp_path.glob(".register-*"))
     assert left == [".register-alive", ".register-broken"]
+
+
+def test_cover_retake_work_folder_survives_sweep(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    library.create({"title": "既存の本", "id": "old"})
+    path = root / "old"
+    # 撮り終えても先へ進めず、撮り直しの途中のままにする。
+    monkeypatch.setattr(library, "_register_ready", lambda reading: None)
+    library.register_start({"book": "old"})
+    work = next(root.glob(".register-*"))
+    assert (work / "scan.lock").exists() and (path / "scan.lock").exists()
+    # 別のインスタンスの起動時の片付けでも、撮り直し中の作業フォルダは消えない。
+    app.sweep_register_folders(root)
+    assert work.is_dir()
+    library.register_cancel()
+    assert not work.exists() and not (path / "scan.lock").exists()
+    # 終えた場合も、どちらの scan.lock も残らない。
+    library.register_start({"book": "old"})
+    work = next(root.glob(".register-*"))
+    reg = library.registration
+    (work / "cover").mkdir(exist_ok=True)
+    capture.save_jpeg(frame(120), work / "cover" / "front.jpg")
+    with library.mutations:
+        library._register_replace_cover(reg)
+    assert not work.exists() and not (path / "scan.lock").exists()
+    assert not list(root.glob(".register-*"))

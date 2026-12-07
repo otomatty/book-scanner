@@ -1202,6 +1202,7 @@ class Registration:
     work: Path
     book: str | None
     guard: object
+    work_guard: object = None
     stage: str = "front"
     message: str = ""
     reading: Reading | None = None
@@ -1264,6 +1265,7 @@ def _pid_alive(pid):
 
 def sweep_register_folders(root):
     """異常終了で残った登録の作業フォルダ（.register-*）を消す。
+    新しい本でも表紙の撮り直しでも、登録中は作業フォルダに scan.lock を置く。
     scan.lock がない、または scan.lock の pid のプロセスが生きていないものだけ。読めない lock や生きているものは残す。"""
     if not root.is_dir():
         return
@@ -1960,18 +1962,27 @@ class App:
             if self._registering():
                 raise ValueError("本の登録の途中です")
             work = self.root / f"{REGISTER_PREFIX}{secrets.token_hex(4)}"
+            work_guard = None
             if book is not None:
                 path = self.path(book)
                 work.mkdir(parents=True)
                 guard = capture.book_lock(path)
+                # 撮り直しでも作業フォルダに持ち主の印（scan.lock）を置き、起動時の片付けから守る。
+                work_guard = capture.book_lock(work)
             else:
                 guard = capture.book_lock(work)
+            entered = []
             try:
-                guard.__enter__()
+                for lock in (guard, work_guard):
+                    if lock is not None:
+                        lock.__enter__()
+                        entered.append(lock)
             except BaseException:
+                for lock in reversed(entered):
+                    lock.__exit__(None, None, None)
                 shutil.rmtree(work, ignore_errors=True)
                 raise
-            reg = Registration(secrets.token_hex(4), work, book, guard)
+            reg = Registration(secrets.token_hex(4), work, book, guard, work_guard)
             try:
                 self._register_capture(reg, "front")
             except BaseException:
@@ -2155,9 +2166,15 @@ class App:
                     reg.stage, reg.message = "needs_input", REGISTER_MESSAGES["needs_input"]
 
     def _register_release(self, reg):
+        # 作業フォルダのロックを先に返す（そのあと呼び出し側が作業フォルダを消す）。
+        work_guard, reg.work_guard = reg.work_guard, None
         guard, reg.guard = reg.guard, None
-        if guard is not None:
-            guard.__exit__(None, None, None)
+        try:
+            if work_guard is not None:
+                work_guard.__exit__(None, None, None)
+        finally:
+            if guard is not None:
+                guard.__exit__(None, None, None)
 
     def _register_finish(self, reg, meta, source, uncertain):
         """作業の表紙を新しい本のフォルダに置き、book.json を書く。self.mutations の中で呼ぶ。"""
