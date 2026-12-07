@@ -3027,6 +3027,21 @@ def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
     assert not list(root.glob(".register-*"))
 
 
+@pytest.mark.parametrize("sent, expected", [("読んだ出版社", ["publisher"]), ("直した出版社", [])])
+def test_register_confirm_keeps_unchecked_uncertain(register_app, monkeypatch, sent, expected):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: {
+        "title": "あやしい題", "author": "", "publisher": "読んだ出版社", "isbn": "",
+        "confident": {"title": False, "author": True, "publisher": False}})
+    library.register_start({})
+    status = wait_stage(library, "needs_input")
+    assert {"title", "publisher"} <= set(status["uncertain"])
+    done = library.register_confirm({"title": "確かめた題", "author": "著者", "publisher": sent})
+    meta = app.read_json(root / done["result"]["id"] / "book.json", {})
+    assert meta["uncertain"] == expected and meta["metadata_source"] == "manual"
+
+
 def test_register_haiku_confident_title_registers_with_uncertain(register_app, monkeypatch):
     root, make = register_app
     library = make()

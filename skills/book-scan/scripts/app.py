@@ -2308,9 +2308,16 @@ class App:
             reg = self._open_registration()
             if reg.stage != "needs_input":
                 raise ValueError("書名を入力する段ではありません")
+            with reg.lock:
+                read = dict(reg.meta)
+                flagged = list(reg.uncertain)
             if not meta["isbn"]:
-                meta["isbn"] = reg.meta.get("isbn") or ""
-            self._register_finish(reg, meta, "manual", [])
+                meta["isbn"] = read.get("isbn") or ""
+            # 書名・著者・総ページ数は利用者が確かめた。ほかは、読んだ値のまま送られたら確からしくないまま残す。
+            uncertain = [key for key in flagged
+                         if key not in ("title", "author", "total_pages")
+                         and str(meta.get(key) or "").strip() == str(read.get(key) or "").strip()]
+            self._register_finish(reg, meta, "manual", uncertain)
             return self._register_status()
 
     def register_cancel(self, *, quiet=False, timeout=None):
