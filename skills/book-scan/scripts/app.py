@@ -29,7 +29,7 @@ import webbrowser
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -303,6 +303,15 @@ def _forget_removed_decisions(book_dir, removed):
         write_json(decisions, data)
 
 
+def _iso_local(seconds):
+    """UNIX 秒を現地時刻の ISO 文字列にする。負の値や変換できない値でも例外にせず、UTC のまま返す。"""
+    utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+    try:
+        return utc.astimezone().isoformat()
+    except (OSError, OverflowError, ValueError):
+        return utc.isoformat()
+
+
 def _win_flag(name, default):
     return getattr(subprocess, name, default)
 
@@ -379,46 +388,56 @@ def _attach_job(proc):
         _JOBS[proc.pid] = job
 
 
-def _job_for(pid):
+def _terminate_job(pid):
+    """pid のジョブが登録されていれば、鍵の中で止める。止められたら True。
+
+    ハンドルの取得から止めるまでを、_release_job の CloseHandle と同じ鍵の中で行う
+    （閉じたあとのハンドルに操作が及ばないように）。TerminateJobObject は待たない。
+    """
     with _JOBS_LOCK:
-        return _JOBS.get(pid)
+        job = _JOBS.get(pid)
+        if job is None:
+            return False
+        try:
+            return bool(_kernel32().TerminateJobObject(job, 1))
+        except Exception:
+            return False
 
 
 def _release_job(pid, *, terminate=False):
     """ジョブのハンドルを閉じる。terminate なら、残った子孫も止める。止められたら True。"""
     with _JOBS_LOCK:
         job = _JOBS.pop(pid, None)
-    if job is None:
-        return False
-    done = False
-    with suppress(Exception):
-        k32 = _kernel32()
-        if terminate:
-            done = bool(k32.TerminateJobObject(job, 1))
-        k32.CloseHandle(job)
-    return done
+        if job is None:
+            return False
+        done = False
+        with suppress(Exception):
+            k32 = _kernel32()
+            if terminate:
+                done = bool(k32.TerminateJobObject(job, 1))
+            k32.CloseHandle(job)
+        return done
 
 
 def _stop_tree(proc, *, force):
     """裏の処理を、その子孫ごと止める（穏やかに、force なら強制で）。"""
     if os.name == "nt":
         # 窓のない処理は穏やかに止められないので、force に関わらず木ごと強制で止める。
-        # 親を先に止めると子孫をたどれなくなるので、proc.terminate() だけに頼らない。
-        job = _job_for(proc.pid)
-        if job is not None:
-            with suppress(Exception):
-                if _kernel32().TerminateJobObject(job, 1):
-                    return
+        # (a) 親が生きているうちに taskkill で木をたどる。ジョブに入る前に生まれた孫もここで止まる。
+        killed = False
         try:
             done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                                   capture_output=True, timeout=10,
                                   creationflags=_win_flag("CREATE_NO_WINDOW", 0x08000000))
-            if done.returncode == 0:
-                return
+            killed = done.returncode == 0
         except (OSError, subprocess.SubprocessError):
             pass
-        with suppress(OSError):
-            proc.kill()
+        # (b) 成否にかかわらずジョブも止める。親が先に死んでたどれなかった子孫もジョブにいれば止まる。
+        stopped = _terminate_job(proc.pid)
+        # (c) どちらも失敗したら親だけでも止める。
+        if not killed and not stopped:
+            with suppress(OSError):
+                proc.kill()
         return
     try:
         group = os.getpgid(proc.pid)
@@ -1031,7 +1050,7 @@ class Book:
         if last is None:
             modified = mtime(self.path / "ledger.json")
             last = modified / 1e9 if modified is not None else None
-        last_read = datetime.fromtimestamp(last, timezone.utc).astimezone().isoformat() if last is not None else None
+        last_read = _iso_local(last) if last is not None else None
         unclosed = next((row for row in reversed(self.reading)
                          if not row.get("closed") and row["session"] != active_session), None)
         skipped = self.derived["skipped"]
