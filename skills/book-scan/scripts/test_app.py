@@ -189,6 +189,25 @@ def test_close_range_splits_roman_and_arabic(tmp_path):
     assert app.label_range(1, 30) == "p.1–30"
 
 
+def test_iso_local_handles_negative_and_extreme_values():
+    for value in (-1.0, -86400.0 * 365, 1.7e9, 2e11):
+        text = app._iso_local(value)
+        assert isinstance(text, str) and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", text)
+
+
+def test_shelf_shows_book_with_pre_1970_ledger(tmp_path):
+    library = app.App(tmp_path, book="old")
+    library.create({"id": "second", "title": "二冊目"})
+    ledger_path = tmp_path / "second" / "ledger.json"
+    app.write_json(ledger_path, {"version": 1, "book": "second", "updated_at": "2020-01-01T00:00:00+00:00", "shots": {}})
+    try:
+        os.utime(ledger_path, (-86400, -86400))
+    except (OSError, OverflowError, ValueError):
+        pytest.skip("負の更新時刻を設定できない")
+    rows = {row["id"]: row for row in library.shelf()["books"]}
+    assert "second" in rows and isinstance(rows["second"]["last_read"], str)
+
+
 @pytest.mark.parametrize("contents", [b"{", b"\xff", b"[]"])
 def test_shelf_with_unreadable_json(tmp_path, contents):
     library = app.App(tmp_path, book="healthy")
@@ -901,7 +920,7 @@ def _alive(pid):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows のみ")
-def test_windows_job_stops_whole_tree(tmp_path):
+def test_windows_job_stops_whole_tree(tmp_path, monkeypatch):
     code = "\n".join([
         "import os, subprocess, sys, time",
         "depth, out = int(sys.argv[1]), sys.argv[2]",
@@ -919,20 +938,31 @@ def test_windows_job_stops_whole_tree(tmp_path):
     pids = []
     try:
         app._attach_job(proc)
-        assert app._job_for(proc.pid) is not None
+        assert app._JOBS.get(proc.pid) is not None
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and len(list(tmp_path.glob("*.pid"))) < 3:
             time.sleep(0.1)
         pids = [int((tmp_path / f"{i}.pid").read_text()) for i in range(3)]
+        # taskkill を失敗させ、ジョブの経路だけで木が止まることを確かめる。
+        real_run = subprocess.run
+        killed = []
+        monkeypatch.setattr(proc, "kill", lambda: killed.append(1))
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "taskkill":
+                return SimpleNamespace(returncode=1)
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
         app._stop_tree(proc, force=False)
-        time.sleep(1)
-        app._stop_tree(proc, force=True)
-        app._reap_tree(proc.pid)
+        monkeypatch.setattr(subprocess, "run", real_run)
+        assert killed == []
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and any(_alive(pid) for pid in pids):
             time.sleep(0.2)
         assert not any(_alive(pid) for pid in pids)
     finally:
+        monkeypatch.undo()
         app._release_job(proc.pid, terminate=True)
         for pid in pids:
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
