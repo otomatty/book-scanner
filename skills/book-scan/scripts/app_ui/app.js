@@ -1100,6 +1100,8 @@ function updateRegister(info) {
       info.no_process, r.book?.id]);
   if (signature !== r.signature) {
     if (r.edit && info.stage === "done") return;
+    // 手入力の登録などのダイアログが開いている間は作り直さない（閉じたあとの次のポーリングで作り直す）。
+    if (document.querySelector("dialog[open]")) return;
     r.signature = signature;
     renderRegister();
   } else if (camera) {
@@ -1816,6 +1818,15 @@ app.addEventListener("submit", event => {
         const id = values.get("id");
         const created = await request("/api/books", { title, ...(total ? { total_pages: Number(total) } : {}), ...(id ? { id } : {}) });
         form.closest("dialog").close();
+        if (reg && registering) {
+          // 登録の画面からの手入力。本は作れたので、カメラでの登録を取り消してから詳細へ移る。
+          // 失敗しても詳細へ移れるよう、go() が取り消しをやり直して止まらないようにする。
+          try {
+            await cancelRegistration();
+          } catch (error) {
+            registering = false;
+          }
+        }
         go("detail", created.id);
       }, fail);
       break;
