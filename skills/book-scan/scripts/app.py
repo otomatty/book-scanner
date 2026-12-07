@@ -1555,6 +1555,7 @@ class App:
         self.registration = None
         self.known_mat = None  # 分かった空のマットの画面。次の登録の mat の初期値にする（カメラは動かない前提）
         self.trashed = {}
+        self.trashed_sessions = {}  # 元に戻す札 -> ごみ箱に移した本の読書の要約の行
         self.error = None
         if book is not None:
             path = self.path(book, must_exist=False)
@@ -2091,6 +2092,18 @@ class App:
         history = self.history(path)
         return history[-1]["session"] if history else None
 
+    def _lock_existing_book(self, path):
+        """本のフォルダの lock を取り、まだ本が残っているか確かめる。なければ lock を返して ValueError を上げる。"""
+        guard = capture.book_lock(path)
+        guard.__enter__()
+        if not self.is_book(path):
+            # lock を取る前に別のインスタンスが改名・削除した。book_lock が作り直した空のフォルダを残さない。
+            guard.__exit__(None, None, None)
+            with suppress(OSError):
+                path.rmdir()
+            raise ValueError("その本は見つかりません（改名または削除されました）")
+        return guard
+
     def _begin(self, id, kind, target=None):
         capturing = kind in CAPTURE_KINDS
         with self.mutations:
@@ -2104,14 +2117,7 @@ class App:
                 raise ValueError("本の登録の途中です")
             path = self.path(id)
             book = self.book(id)
-            guard = capture.book_lock(path)
-            guard.__enter__()
-            if not self.is_book(path):
-                # lock を取る前に別のインスタンスが改名・削除した。book_lock が作り直した空のフォルダを残さない。
-                guard.__exit__(None, None, None)
-                with suppress(OSError):
-                    path.rmdir()
-                raise ValueError("その本は見つかりません（改名または削除されました）")
+            guard = self._lock_existing_book(path)
             try:
                 config = detect.load_config(self.config)
                 detector = detect.Detector(config)
@@ -2235,9 +2241,8 @@ class App:
             work, work_guard = self._open_work_folder()
             if book is not None:
                 # 撮り直しでも作業フォルダに持ち主の印（scan.lock）を置き、起動時の片付けから守る。
-                guard = capture.book_lock(path)
                 try:
-                    guard.__enter__()
+                    guard = self._lock_existing_book(path)
                 except BaseException:
                     work_guard.__exit__(None, None, None)
                     shutil.rmtree(work, ignore_errors=True)
@@ -2844,6 +2849,11 @@ class App:
             self.preferred = new
         if new is not None and session is not None:
             self.current_sessions[new] = session
+        # 読書の要約の行（呼び出し側は self.mutations を持っている）。改名なら新しい ID に、削除なら外す。
+        if new is not None:
+            for row in self.sessions:
+                if row["book"] == id:
+                    row["book"] = new
         with self.raw_cache_lock:
             for key in [key for key in self.raw_cache if id in key]:
                 del self.raw_cache[key]
@@ -2917,6 +2927,10 @@ class App:
             finally:
                 guard.__exit__(None, None, None)
             self._forget_book(id)
+            removed = [row for row in self.sessions if row["book"] == id]
+            self.sessions[:] = [row for row in self.sessions if row["book"] != id]
+            if undo is not None and removed:
+                self.trashed_sessions[undo] = removed
         return {"book": id, "mode": mode, "undo": undo}
 
     def book_restore(self, data):
@@ -2936,6 +2950,7 @@ class App:
             with suppress(OSError):
                 (target / "scan.lock").unlink(missing_ok=True)
             del self.trashed[token]
+            self.sessions.extend(self.trashed_sessions.pop(token, []))
         return {"id": id}
 
     def _empty_trash(self):
@@ -2976,6 +2991,7 @@ class App:
                 with suppress(OSError):
                     _trash_owner_path(entry).unlink(missing_ok=True)
         self.trashed = {token: row for token, row in self.trashed.items() if row[1].exists()}
+        self.trashed_sessions = {token: rows for token, rows in self.trashed_sessions.items() if token in self.trashed}
         if failed:
             self.warnings.append(f"削除した本 {failed} 冊を OS のごみ箱に送れませんでした。"
                                  f"本棚の {TRASH_DIR} フォルダに残っています")

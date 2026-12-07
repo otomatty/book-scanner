@@ -4192,6 +4192,49 @@ def test_begin_refuses_book_renamed_before_lock_and_leaves_no_empty_folder(regis
     assert not (root / "alpha").exists() and library.active is None
 
 
+def test_register_retake_refuses_book_renamed_before_lock_and_leaves_no_folders(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    real = capture.book_lock
+
+    def lock(path):
+        if path.name == "alpha":
+            # 本のフォルダへの lock の直前に、別のインスタンスが改名する。
+            (root / "alpha").rename(root / "beta")
+        return real(path)
+
+    monkeypatch.setattr(capture, "book_lock", lock)
+    with pytest.raises(ValueError, match="見つかりません"):
+        library.register_start({"book": "alpha"})
+    assert not (root / "alpha").exists() and library.registration is None
+    assert not [p for p in root.iterdir() if p.name.startswith((".register-", ".registering-"))]
+
+
+def session_row(book, session=TODAY):
+    return {"book": book, "session": session, "pages": 1, "first_label": "1", "last_label": "1", "skipped": 0,
+            "closed": False, "processing_left": 0, "shots": 1, "attention_counts": {}, "improvements": 0,
+            "missing": []}
+
+
+def test_sessions_follow_book_rename_delete_and_restore(register_app):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    make_book(root, "other", "他の本")
+    library.sessions.extend([session_row("alpha"), session_row("other")])
+    library.book_rename({"book": "alpha", "new_id": "renamed"})
+    assert [row["book"] for row in library.sessions] == ["renamed", "other"]
+    result = library.book_delete({"book": "renamed", "mode": "trash"})
+    assert [row["book"] for row in library.sessions] == ["other"]
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "renamed"}
+    assert sorted(row["book"] for row in library.sessions) == ["other", "renamed"]
+    assert library.trashed_sessions == {}
+    # 完全に削除すると、行は消えて戻らない。
+    assert library.book_delete({"book": "renamed", "mode": "permanent", "confirm_title": "アルファ"})["undo"] is None
+    assert [row["book"] for row in library.sessions] == ["other"] and library.trashed_sessions == {}
+
+
 def test_processor_busy_reads_running_queue_and_full_together(tmp_path, fake_process):
     processor, _ = make_processor(tmp_path, fake_process)
     assert processor.busy() is False
