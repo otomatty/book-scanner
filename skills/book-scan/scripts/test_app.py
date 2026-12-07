@@ -1360,6 +1360,36 @@ def test_armed_detector_waits_for_motion():
     assert hand.update(0, None).capture is True and hand.armed
 
 
+def test_armed_detector_forget_suppressed():
+    def decisions():
+        return [FakeDecision("stable", capture=True), FakeDecision("stable", capture=True),
+                FakeDecision("moving"), FakeDecision("stable", capture=True)]
+
+    inner = StubDetector(decisions())
+    armed = app.ArmedDetector(inner, forget_suppressed=True)
+    armed.update(0, None)
+    armed.update(0, None)
+    assert inner.undos == 0  # 取り下げた直後には消さない
+    armed.update(0, None)
+    assert inner.undos == 2
+    assert armed.update(0, None).capture is True and inner.undos == 2
+    inner = StubDetector(decisions())
+    plain = app.ArmedDetector(inner)
+    for _ in range(4):
+        plain.update(0, None)
+    assert inner.undos == 0
+
+
+def test_cover_registration_captures_cover_present_from_start():
+    config = detect.Config()
+    white = (235, 235, 235)
+    scenes = [cover_scene(white)] * 20 + [cover_scene(patch=x) for x in (0, 20, 40, 60)] + [cover_scene(white)] * 20
+    plain = run_cover(app.ArmedDetector(app.CoverDetector(config)), scenes)
+    forget = run_cover(app.ArmedDetector(app.CoverDetector(config), forget_suppressed=True), scenes)
+    assert sum(d.capture for d in forget) == 1
+    assert sum(d.capture for d in plain) <= sum(d.capture for d in forget)
+
+
 MAT = (100, 100, 100)
 NAVY = (90, 20, 10)
 
@@ -1524,6 +1554,58 @@ def test_cover_detector_without_mat_does_not_capture_empty_mat_after_lift():
     # 最初の画面が空のマットなら、置かれた表紙をそのまま撮る。
     first = app.CoverDetector(config)
     assert sum(d.capture for d in run_cover(first, placed_cover_scenes())) == 1
+
+
+def test_cover_detector_without_mat_does_not_capture_still_empty_mat_after_small_lift():
+    config = detect.Config()
+    small = cover_scene()
+    small[15:45, 30:50] = NAVY  # 画面の約 12% の小さな表紙。持ち上げても差の最大は COVER_LIFT_MIN に届かない
+    detector = app.ArmedDetector(app.CoverDetector(config))
+    decisions = run_cover(detector, [small] * 5 + [cover_scene()] * 14)
+    assert any(d.state == "moving" for d in decisions)
+    assert not any(d.capture for d in decisions)
+    # 続けて裏表紙が置かれて静止すれば、1 回撮る。
+    placed = [cover_scene(patch=x) for x in (0, 20, 40, 60)] + [cover_scene((20, 20, 200))] * 14
+    more = [detector.update(10 + i * 0.1, scene) for i, scene in enumerate(placed)]
+    assert sum(d.capture for d in more) == 1
+
+
+def test_register_work_folder_name_has_pid_and_sweep_goes_by_pid(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    long_ago = time.time() - 3600
+    live, dead, legacy = (root / name for name in (".registering-111-aa", ".registering-222-bb", ".registering-cc"))
+    for folder in (live, dead, legacy):
+        folder.mkdir()
+        os.utime(folder, (long_ago, long_ago))
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: pid == 111)
+    app.sweep_register_folders(root)
+    # 生きている pid は lock がなく古くても残す。死んだ pid は消す。古い形式は mtime で消す。
+    assert live.is_dir() and not dead.exists() and not legacy.exists()
+    seen = []
+    real = capture.book_lock
+    monkeypatch.setattr(capture, "book_lock", lambda path: (seen.append(path.name), real(path))[1])
+    library.register_start({})
+    assert seen and seen[0].startswith(f".registering-{os.getpid()}-")
+    library.register_cancel()
+
+
+def test_trash_owner_mark_is_published_atomically_and_temp_swept(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    library.book_delete({"book": "alpha", "mode": "trash"})
+    trash = root / ".trash"
+    assert not [p for p in trash.iterdir() if p.name.endswith(".tmp")]
+    assert [p for p in trash.iterdir() if p.suffix == ".owner"]
+    live = trash / ".alpha-x.owner-111.tmp"
+    dead = trash / ".alpha-y.owner-222.tmp"
+    for tmp in (live, dead):
+        tmp.write_text("", encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: pid == 111)
+    monkeypatch.setattr(app, "_send_to_trash", lambda path: None)
+    library._empty_trash()
+    assert live.is_file() and not dead.exists()
 
 
 def test_register_remembers_mat_across_registrations(register_app, monkeypatch):
@@ -4072,6 +4154,42 @@ def test_book_rename_takes_scan_lock_and_does_not_carry_it(register_app, monkeyp
     with pytest.raises(ValueError, match="使用中"):
         library.book_rename({"book": "beta", "new_id": "gamma"})
     assert (root / "beta").is_dir() and not (root / "gamma").exists()
+
+
+def test_book_rename_does_not_remove_lock_made_at_old_path_after_rename(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    real_rename = Path.rename
+
+    def rename(self, target):
+        result = real_rename(self, target)
+        if self == root / "alpha":
+            # 改名の直後に、別のインスタンスが元のパスを作り直して lock を取る。
+            self.mkdir()
+            (self / "scan.lock").write_text("{}", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(Path, "rename", rename)
+    assert library.book_rename({"book": "alpha", "new_id": "beta"}) == {"id": "beta"}
+    assert (root / "alpha" / "scan.lock").is_file() and not (root / "beta" / "scan.lock").exists()
+
+
+def test_begin_refuses_book_renamed_before_lock_and_leaves_no_empty_folder(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    real = capture.book_lock
+
+    def lock(path):
+        # lock を取る直前に、別のインスタンスが改名する。
+        (root / "alpha").rename(root / "beta")
+        return real(path)
+
+    monkeypatch.setattr(capture, "book_lock", lock)
+    with pytest.raises(ValueError, match="見つかりません"):
+        library.start("alpha", "reading")
+    assert not (root / "alpha").exists() and library.active is None
 
 
 def test_processor_busy_reads_running_queue_and_full_together(tmp_path, fake_process):

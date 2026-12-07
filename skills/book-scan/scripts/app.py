@@ -127,17 +127,26 @@ class ArmedDetector:
 
     場面に入ったときに開いているページを撮らないための包み。中の検知器は撮ったつもりで
     同じページの記録を持つので、開いていたページを後で二重に撮らない。
+    forget_suppressed を付けると（表紙の登録）、取り下げた撮影を armed になった時点で内側の記録から消す。
+    置き直した同じ表紙を、記録との照合で撮れなくならないようにするため。
     """
 
-    def __init__(self, inner):
+    def __init__(self, inner, forget_suppressed=False):
         self.inner = inner
         self.armed = False
+        self._forget = forget_suppressed
+        self._suppressed = 0
 
     def update(self, t, small):
         decision = self.inner.update(t, small)
-        if decision.state in ("moving", "hand"):
+        if decision.state in ("moving", "hand") and not self.armed:
             self.armed = True
+            while self._suppressed > 0:
+                self._suppressed -= 1
+                self.inner.undo_last()
         if not self.armed and decision.capture:
+            if self._forget:
+                self._suppressed += 1
             return dataclasses.replace(decision, capture=False)
         return decision
 
@@ -168,7 +177,8 @@ class CoverDetector:
     とみなして撮らない。mat_found には、撮れた時点でマットだと分かった画面が入る。
     mat を渡されていないときは、動きの間に差が COVER_LIFT_MIN 以上になった（持ち上げた）あとの最初の静止を
     撮らず、空のマットの候補（_mat_candidate）にして基準にする（最初の画面がほぼ一様なら、それを最初から
-    候補にする）。次に動いて止まったとき、候補と
+    候補にする）。持ち上げの大きさが足りなくても、静止した画面がほぼ一様（_looks_empty）なら同じく撮らず候補にする。
+    次に動いて止まったとき、候補と
     COVER_CHANGE_MIN 以上違えば撮り（候補を mat_found にする）、近ければ撮らない。
     """
 
@@ -184,6 +194,9 @@ class CoverDetector:
         self._fired = False
         self._peak = 0.0  # 直前の動きの間の、基準との差の最大
         self._own_last = False  # 直前の撮影がこの検知器の判定か（内側は撮ったことを知らない）
+        self._mat_before = self._NO_NOTE  # 直前の撮影の直前の mat_found（取り消しで戻す）
+
+    _NO_NOTE = object()
 
     @staticmethod
     def _diff(a, b):
@@ -215,6 +228,7 @@ class CoverDetector:
                 self._mat_candidate = gray
         if decision.capture:
             self._own_last = False
+            self._mat_before = self.mat_found
             self._note_capture(gray)
             return decision
         if self._base is None or self._base.shape != gray.shape:
@@ -241,8 +255,8 @@ class CoverDetector:
             self._base = gray
             self._peak = 0.0
             return dataclasses.replace(decision, state=state, features=features)
-        if reference is None and self._peak >= COVER_LIFT_MIN:
-            # マットが分からないまま持ち上げた。空のマットかもしれないので撮らず、候補にして基準にする。
+        if reference is None and (self._peak >= COVER_LIFT_MIN or self._looks_empty(gray)):
+            # マットが分からないまま持ち上げた、または静止した画面がほぼ一様。空のマットかもしれないので撮らず、候補にして基準にする。
             self._mat_candidate = gray
             self._base = gray
             self._peak = 0.0
@@ -251,6 +265,7 @@ class CoverDetector:
         self._peak = 0.0
         self._fired = True
         self._own_last = True
+        self._mat_before = self.mat_found
         self._note_capture(gray)
         return dataclasses.replace(decision, state="captured", capture=True, features=features)
 
@@ -259,6 +274,9 @@ class CoverDetector:
             self.inner.bind_last(name)
 
     def undo_last(self):
+        if self._mat_before is not self._NO_NOTE:
+            self.mat_found = self._mat_before
+            self._mat_before = self._NO_NOTE
         if self._own_last:
             # 内側には取り消す撮影がない。次に動きを見るまで撮らない。
             self._own_last = False
@@ -1470,7 +1488,8 @@ def sweep_register_folders(root):
     """異常終了で残った登録の作業フォルダ（.register-*、公開前の .registering-*）を消す。
     新しい本でも表紙の撮り直しでも、登録中は作業フォルダに scan.lock を置く。
     scan.lock がない、または scan.lock の pid のプロセスが生きていないものだけ。読めない lock や生きているものは残す。
-    一時名（.registering-*）は、lock を取る前の短い間があるので、lock がなく古いものだけ消す。"""
+    一時名（.registering-<pid>-<乱数>）は、名前の pid が生きていれば消さず、死んでいれば lock の有無に関わらず消す。
+    pid が読めない古い形式は、lock の持ち主で決め、lock がなければ mtime が古いものだけ消す。"""
     if not root.is_dir():
         return
     for work in root.glob(f"{REGISTER_PREFIX}*"):
@@ -1481,6 +1500,12 @@ def sweep_register_folders(root):
         shutil.rmtree(work, ignore_errors=True)
     for work in root.glob(f"{REGISTERING_PREFIX}*"):
         if not work.is_dir() or work.is_symlink():
+            continue
+        named = re.fullmatch(r"(\d+)-[^-]+", work.name[len(REGISTERING_PREFIX):])
+        if named:
+            if _pid_alive(int(named.group(1))):
+                continue
+            shutil.rmtree(work, ignore_errors=True)
             continue
         alive = _lock_owner_alive(work)
         if alive is None:
@@ -2081,6 +2106,12 @@ class App:
             book = self.book(id)
             guard = capture.book_lock(path)
             guard.__enter__()
+            if not self.is_book(path):
+                # lock を取る前に別のインスタンスが改名・削除した。book_lock が作り直した空のフォルダを残さない。
+                guard.__exit__(None, None, None)
+                with suppress(OSError):
+                    path.rmdir()
+                raise ValueError("その本は見つかりません（改名または削除されました）")
             try:
                 config = detect.load_config(self.config)
                 detector = detect.Detector(config)
@@ -2226,9 +2257,10 @@ class App:
     def _open_work_folder(self):
         """登録の作業フォルダ（.register-<乱数>）を作り、中に scan.lock を取って返す。
 
-        先に掃除の対象にならない一時名で作って lock を取り、改名して公開する。"""
+        先に一時名（.registering-<pid>-<乱数>）で作って lock を取り、改名して公開する。
+        掃除は一時名の pid が生きている間は消さない。"""
         token = secrets.token_hex(4)
-        temp = self.root / f"{REGISTERING_PREFIX}{token}"
+        temp = self.root / f"{REGISTERING_PREFIX}{os.getpid()}-{token}"
         work = self.root / f"{REGISTER_PREFIX}{token}"
         lock = capture.book_lock(temp)
         try:
@@ -2251,7 +2283,7 @@ class App:
         shutil.rmtree(shot_dir, ignore_errors=True)
         config = detect.load_config(self.config)
         # 場面に入ったときに置かれているものは撮らず、動きを見てから止まったものを撮る（8-57）。
-        detector = ArmedDetector(CoverDetector(config, mat=reg.mat))
+        detector = ArmedDetector(CoverDetector(config, mat=reg.mat), forget_suppressed=True)
         scanner = scan.Scanner(shot_dir, record=False, sound=False, mode="batch", pagenum=False)
         reading = Reading(reg.work.name, "", "batch", scanner, nullcontext(), kind="register",
                           detector=detector, side=side)
@@ -2776,20 +2808,26 @@ class App:
 
             check()
             # 別のインスタンスが撮影を始められないよう、scan.lock を取ってから確かめ直して改名する。
-            guard = capture.book_lock(path)
+            # capture.book_lock は返すとき元のパスの lock を消す。改名のあとに別の誰かが作った lock を消さないよう、自前で作る。
+            lock = path / "scan.lock"
             try:
-                guard.__enter__()
-            except RuntimeError as exc:
-                raise ValueError(str(exc)) from None
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                raise ValueError("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）") from None
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
+                }) + "\n")
             try:
                 check(own_lock=True)
                 path.rename(target)
-                # 移した先に scan.lock を持ち越さない（返すときは元のパスを消そうとするだけ）。
+            except BaseException:
                 with suppress(OSError):
-                    (target / "scan.lock").unlink(missing_ok=True)
-            finally:
-                with suppress(OSError):
-                    guard.__exit__(None, None, None)
+                    lock.unlink(missing_ok=True)
+                raise
+            # 移した先の lock だけを消す（元のパスには触らない）。
+            with suppress(OSError):
+                (target / "scan.lock").unlink(missing_ok=True)
             self._forget_book(id, new)
         return {"id": new}
 
@@ -2852,9 +2890,14 @@ class App:
                     destination = trash / f"{id}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
                     # 別のインスタンスが送ってしまわないよう、移す前に持ち主の印を隣に置く。書けなければ本は動かさない。
                     owner = _trash_owner_path(destination)
+                    # 書き終えてから公開する（書き込み途中の空の印を、別のインスタンスが孤児として消さないように）。
+                    owner_tmp = owner.with_name(f".{owner.name}-{os.getpid()}.tmp")
                     try:
-                        owner.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                        owner_tmp.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                        os.replace(owner_tmp, owner)
                     except OSError as exc:
+                        with suppress(OSError):
+                            owner_tmp.unlink(missing_ok=True)
                         with suppress(OSError):
                             owner.unlink(missing_ok=True)
                         raise ValueError(f"ごみ箱の印を書けなかったので、削除を中止しました（{cli.safe_message(exc)}）") from None
@@ -2904,6 +2947,13 @@ class App:
         entries = sorted(trash.iterdir())
         for entry in entries:
             if not entry.is_dir():
+                tmp = re.fullmatch(r"\..+\.owner-(\d+)\.tmp", entry.name)
+                if tmp:
+                    # 印の書き込み途中の一時ファイル。書いたインスタンスが生きていれば残す。
+                    if not _pid_alive(int(tmp.group(1))):
+                        with suppress(OSError):
+                            entry.unlink()
+                    continue
                 if entry.suffix == ".owner" and not entry.with_suffix("").is_dir():
                     # フォルダのない印。持ち主が生きていれば、移す前かもしれないので残す。
                     try:
