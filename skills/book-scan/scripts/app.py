@@ -108,6 +108,7 @@ SHUTDOWN_STOP_TIMEOUT = 30
 PAGENUM_JOIN_TIMEOUT = 20
 PENDING_FILE = "app_pending.json"
 ISSUED_FILE = "app_issues.json"
+NDL_UNREACHABLE_MESSAGE = "国立国会図書館サーチにつながらなかったので、書誌を入れてください"
 PROCESSING_LOCK = "processing.lock"  # 古い名前（読むだけ）。今は持ち主ごとの processing-<pid>.lock
 PROCESSING_MARKS = "processing-*.lock"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
@@ -216,7 +217,8 @@ class CoverDetector:
         if self._mat_candidate is not None:
             if self._diff(gray, self._mat_candidate) >= COVER_CHANGE_MIN:
                 self.mat_found = self._mat_candidate
-        elif self._first is not None and self._diff(gray, self._first) >= COVER_CHANGE_MIN:
+        elif (self._first is not None and self._looks_empty(self._first)
+              and self._diff(gray, self._first) >= COVER_CHANGE_MIN):
             self.mat_found = self._first
 
     def update(self, t, small):
@@ -1320,7 +1322,7 @@ class Book:
             return {"numbering": kind, "title": title,
                     "cells": [cell(kind, number) for number in range(first, last + 1)]}
 
-        arabic = min(MAX_TOTAL_PAGES, max(self.total or 0, max((n for kind, n in by_number if kind == "arabic"), default=0)))
+        arabic = max(min(self.total or 0, MAX_TOTAL_PAGES), max((n for kind, n in by_number if kind == "arabic"), default=0))
         roman = max((n for kind, n in by_number if kind == "roman"), default=0)
         bands = [band("roman", 1, roman, "前付け")] if roman else []
         for first in range(1, arabic + 1, 30):
@@ -1397,6 +1399,37 @@ class Registration:
     mat: object = None  # 何も置かれていないマットの灰色の縮小画面（表紙の段で最初に何も無かったときだけ）
     lock: object = field(default_factory=threading.RLock)
     calling: int | None = None  # 外部呼び出し（NDL、Haiku）を最後に始めた世代
+    created: str | None = None  # book.json を保存できた本の ID（後片付けの失敗のあとで、同じ登録が別の本を作らないため）
+    created_meta: dict | None = None
+    created_source: str | None = None
+    created_uncertain: list | None = None
+
+
+def _take_book_lock(path):
+    """本のフォルダに scan.lock を自前で作って、そのパスを返す（作れなければ「使用中」の ValueError）。
+
+    capture.book_lock と違い、返すときに何も消さない。本を動かしたあとに元のパスの lock を消すと、
+    別のインスタンスが同じ ID で取った新しい lock を消してしまうため。初期化に失敗したら lock を消す。"""
+    lock = path / "scan.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise ValueError("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）") from None
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(json.dumps({
+                "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
+            }) + "\n")
+    except BaseException:
+        with suppress(OSError):
+            lock.unlink(missing_ok=True)
+        raise
+    return lock
 
 
 def _send_to_trash(path):
@@ -2430,11 +2463,17 @@ class App:
                 if isbn:
                     break
             # 外へ出す呼び出しの直前ごとに、取り消されていないか確かめる。
+            lookup_failed = False
             if isbn:
                 if not self._register_current(reg, generation):
                     return
-                found = bookinfo.lookup_ndl(isbn)
-            if found is None and not self.no_process:
+                try:
+                    found = bookinfo.lookup_ndl(isbn)
+                except bookinfo.LookupFailed:
+                    # 通信障害は「見つからなければ Haiku で読む」の範囲に入らない。画像は送らず、手入力にする。
+                    lookup_failed = True
+                    error = NDL_UNREACHABLE_MESSAGE
+            if found is None and not lookup_failed and not self.no_process:
                 if not self._register_current(reg, generation):
                     return
                 try:
@@ -2449,7 +2488,10 @@ class App:
                         isbn = read["isbn"]
                         if not self._register_current(reg, generation):
                             return
-                        found = bookinfo.lookup_ndl(isbn)
+                        try:
+                            found = bookinfo.lookup_ndl(isbn)
+                        except bookinfo.LookupFailed:
+                            found = None  # 読んだ書名で続ける
         except Exception as exc:
             error = f"書誌を調べられませんでした（{cli.safe_message(exc)}）"
         with self.mutations:
@@ -2493,6 +2535,12 @@ class App:
 
     def _register_finish(self, reg, meta, source, uncertain):
         """作業の表紙を新しい本のフォルダに置き、book.json を書く。self.mutations の中で呼ぶ。"""
+        if reg.created is not None:
+            # 本は作ってあり、後片付けだけが残っている（再送）。新しい本は作らず、後片付けをやり直して完了にする。
+            self._register_cleanup(reg)
+            self._register_done(reg, reg.created_meta or meta, reg.created_source or source,
+                                reg.created_uncertain if reg.created_uncertain is not None else uncertain)
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         path = self._mkdir_dated()
         try:
@@ -2511,13 +2559,26 @@ class App:
         except BaseException:
             shutil.rmtree(path, ignore_errors=True)
             raise
-        # 作業フォルダの scan.lock を外してから、フォルダごと消す。
-        self._register_release(reg)
-        shutil.rmtree(reg.work, ignore_errors=True)
+        # 本を作った印を残す。以降の後片付けの失敗で、同じ登録がもう一冊作らないように。
+        with reg.lock:
+            reg.created, reg.created_meta, reg.created_source = path.name, dict(meta), source
+            reg.created_uncertain = list(uncertain)
+        self._register_cleanup(reg)
+        self._register_done(reg, meta, source, uncertain)
+
+    def _register_cleanup(self, reg):
+        """作業フォルダの scan.lock を外してから、フォルダごと消す。失敗しても本は作ってあるので、警告にとどめる。"""
+        try:
+            self._register_release(reg)
+            shutil.rmtree(reg.work, ignore_errors=True)
+        except Exception as exc:
+            self.warnings.append(f"登録の作業フォルダを片付けられませんでした（{cli.safe_message(exc)}）")
+
+    def _register_done(self, reg, meta, source, uncertain):
         with reg.lock:
             reg.meta = {key: meta.get(key) for key in ("title", "author", "publisher", "isbn", "total_pages")}
             reg.uncertain, reg.source = list(uncertain), source
-            reg.result = {"id": path.name}
+            reg.result = {"id": reg.created}
             reg.stage, reg.message, reg.error = "done", REGISTER_MESSAGES["done"], None
 
     def _register_replace_cover(self, reg):
@@ -2528,6 +2589,7 @@ class App:
         old = cover / "front.jpg"
         # 新しい画像を一時ファイルに書き、前の画像はコピーで残し、最後に置き換える（途中で失敗しても前の表紙が残る）。
         temporary = None
+        kept = None  # 控えた前の表紙（なければ None）
         try:
             with tempfile.NamedTemporaryFile(dir=cover, prefix=".front-", suffix=".tmp", delete=False) as out:
                 temporary = Path(out.name)
@@ -2535,19 +2597,30 @@ class App:
             if old.is_file():
                 archive = cover / "_replaced"
                 archive.mkdir(exist_ok=True)
-                shutil.copyfile(old, archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg")
+                kept = archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg"
+                shutil.copyfile(old, kept)
             os.replace(temporary, old)
         except BaseException:
             if temporary is not None:
                 with suppress(OSError):
                     temporary.unlink()
             raise
-        meta = read_json(path / "book.json", {})
-        row = meta.get("cover") if isinstance(meta.get("cover"), dict) else {}
-        row = {**row, "front": "cover/front.jpg", "taken_at": timestamp()}
-        if (cover / "back.jpg").is_file():
-            row["back"] = "cover/back.jpg"
-        write_json(path / "book.json", {**meta, "cover": row})
+        try:
+            meta = read_json(path / "book.json", {})
+            row = meta.get("cover") if isinstance(meta.get("cover"), dict) else {}
+            row = {**row, "front": "cover/front.jpg", "taken_at": timestamp()}
+            if (cover / "back.jpg").is_file():
+                row["back"] = "cover/back.jpg"
+            write_json(path / "book.json", {**meta, "cover": row})
+        except BaseException:
+            # 書誌を保存できなかったので、表紙だけが新しくならないよう前の表紙に戻す。
+            with suppress(OSError):
+                if kept is not None:
+                    shutil.copyfile(kept, temporary)
+                    os.replace(temporary, old)
+                else:
+                    old.unlink(missing_ok=True)
+            raise
         self._register_release(reg)
         shutil.rmtree(reg.work, ignore_errors=True)
         with reg.lock:
@@ -2814,15 +2887,7 @@ class App:
             check()
             # 別のインスタンスが撮影を始められないよう、scan.lock を取ってから確かめ直して改名する。
             # capture.book_lock は返すとき元のパスの lock を消す。改名のあとに別の誰かが作った lock を消さないよう、自前で作る。
-            lock = path / "scan.lock"
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                raise ValueError("この本は別の撮影（scan.py または capture.py）で使用中です（scan.lock）") from None
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({
-                    "pid": os.getpid(), "started_at": datetime.now().astimezone().isoformat(),
-                }) + "\n")
+            lock = _take_book_lock(path)
             try:
                 check(own_lock=True)
                 path.rename(target)
@@ -2887,13 +2952,14 @@ class App:
             with self.retake_lock:
                 for key in [key for key in self.retake_generation if key[0] == id]:
                     self.retake_generation[key] += 1
-            guard = capture.book_lock(path)
-            try:
-                guard.__enter__()
-            except RuntimeError as exc:
-                raise ValueError(str(exc)) from None
+            lock = _take_book_lock(path)
+            moved = False
             undo = None
             try:
+                # lock を取ったあとに、処理中でないかを確かめ直す（別のインスタンスの仕上げの開始との競合）。
+                reason = self._busy_reason(id, own_lock=True)
+                if reason is not None:
+                    raise ValueError(reason)
                 if mode == "trash":
                     trash = self.root / TRASH_DIR
                     trash.mkdir(exist_ok=True)
@@ -2917,6 +2983,7 @@ class App:
                         with suppress(OSError):
                             owner.unlink(missing_ok=True)
                         raise
+                    moved = True
                     # 移した先に撮影のロックを持ち越さない（元に戻したとき使用中に見えないように）。消せなくても続ける。
                     with suppress(OSError):
                         (destination / "scan.lock").unlink(missing_ok=True)
@@ -2924,8 +2991,13 @@ class App:
                     self.trashed[undo] = (id, destination)
                 else:
                     shutil.rmtree(path)
-            finally:
-                guard.__exit__(None, None, None)
+                    moved = True
+            except BaseException:
+                # 移せなかったときだけ、元のパスの自分の lock を消す。移したあとの元のパスには触らない。
+                if not moved:
+                    with suppress(OSError):
+                        lock.unlink(missing_ok=True)
+                raise
             self._forget_book(id)
             removed = [row for row in self.sessions if row["book"] == id]
             self.sessions[:] = [row for row in self.sessions if row["book"] != id]
@@ -2943,12 +3015,15 @@ class App:
             target = self.path(id, must_exist=False)
             if target.exists():
                 raise ValueError("同じ ID の本が既にあるので、元に戻せません")
+            # 消せなかった古い scan.lock が残っていれば、公開の前に消す（公開後に消すと、別のインスタンスが
+            # 取った新しい lock を消しうる）。消せなければ、トークンを残して中止する。
+            try:
+                (source / "scan.lock").unlink(missing_ok=True)
+            except OSError as exc:
+                raise ValueError(f"元に戻す準備ができませんでした。もう一度お試しください（{cli.safe_message(exc)}）") from None
             source.rename(target)
             with suppress(OSError):
                 _trash_owner_path(source).unlink(missing_ok=True)
-            # 消せなかった古い scan.lock が残っていれば消す（失敗しても戻すのは成功にする）。
-            with suppress(OSError):
-                (target / "scan.lock").unlink(missing_ok=True)
             del self.trashed[token]
             self.sessions.extend(self.trashed_sessions.pop(token, []))
         return {"id": id}
@@ -3146,12 +3221,25 @@ class App:
             history, entry = self._history_entry(path, session)
             if self.active and self.active.id == id and self.active.scanner.session == session:
                 raise ValueError("読書を停止してから本を閉じてください")
-            entry["closed"] = True
-            write_json(path / "reading.json", {"sessions": history})
-            for row in self.sessions:
-                if (row["book"], row["session"]) == (id, session):
-                    row["closed"] = True
-            self.processor(id).finalize()
+            # 仕上げを始める間だけ scan.lock を取り、削除・改名と排他にする（取れなければ使用中）。
+            # 読書中・登録中の本は自分が lock を持っているので取らない。
+            held = (self.active is not None and self.active.id == id) or \
+                (self.registration is not None and self.registration.stage != "done" and self.registration.book == id)
+            try:
+                guard = None if held else self._lock_existing_book(path)
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from None
+            try:
+                entry["closed"] = True
+                write_json(path / "reading.json", {"sessions": history})
+                for row in self.sessions:
+                    if (row["book"], row["session"]) == (id, session):
+                        row["closed"] = True
+                # finalize は処理中の印（processing-<pid>.lock）を同期的に書いてから戻る。
+                self.processor(id).finalize()
+            finally:
+                if guard is not None:
+                    guard.__exit__(None, None, None)
         return {"closed": True}
 
     def stop(self, reason="button", *, allow_idle=False, timeout=None, expected=None):

@@ -1068,7 +1068,9 @@ async function loadRegisteredBook(r, id) {
     if (reg !== r) return;
     r.book = book;
     r.id = id;
-    renderRegister();
+    // 手入力のダイアログが開いている間は描画しない。r.signature は変えないので、
+    // 閉じたあと（close イベントか次のポーリング）に作り直される。
+    if (!document.querySelector("dialog[open]")) renderRegister();
   } catch (error) {
     r.loading = null;
     if (reg === r) report(error);
@@ -1796,6 +1798,13 @@ app.addEventListener("change", event => {
   }
 });
 
+// 手入力のダイアログを閉じたら、開いている間に止めていた登録の画面の描画を行う。
+app.addEventListener("close", event => {
+  if (event.target.id === "new-book" && reg?.info) {
+    renderRegister();
+  }
+}, true);
+
 app.addEventListener("submit", event => {
   event.preventDefault();
   const form = event.target;
@@ -1820,11 +1829,14 @@ app.addEventListener("submit", event => {
         form.closest("dialog").close();
         if (reg && registering) {
           // 登録の画面からの手入力。本は作れたので、カメラでの登録を取り消してから詳細へ移る。
-          // 失敗しても詳細へ移れるよう、go() が取り消しをやり直して止まらないようにする。
+          // 取り消せなかったら、登録の状態を残して登録の画面にとどまり、「やめる」からやり直してもらう。
           try {
             await cancelRegistration();
           } catch (error) {
-            registering = false;
+            const name = created.title ?? title;
+            message.textContent = `本「${name}」は作りました。カメラの登録を止められなかったので、「やめる」をもう一度押してください`;
+            message.hidden = false;
+            return;
           }
         }
         go("detail", created.id);

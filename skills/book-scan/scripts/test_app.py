@@ -1593,11 +1593,38 @@ def test_register_work_folder_name_has_pid_and_sweep_goes_by_pid(register_app, m
 def test_trash_owner_mark_is_published_atomically_and_temp_swept(register_app, monkeypatch):
     root, make = register_app
     library = make()
-    make_book(root, "alpha", "アルファ")
-    library.book_delete({"book": "alpha", "mode": "trash"})
+    other = make()
+    path = make_book(root, "alpha", "アルファ")
     trash = root / ".trash"
+    monkeypatch.setattr(app, "_send_to_trash", lambda p: None)
+    real_write = Path.write_text
+    seen = []
+
+    def write_text(self, *args, **kwargs):
+        result = real_write(self, *args, **kwargs)
+        if self.name.endswith(".tmp") and ".owner-" in self.name:
+            # 一時ファイルを書いた直後に、別のインスタンスが掃除する。印はまだ公開されておらず、一時ファイルは残る。
+            monkeypatch.setattr(app, "_pid_alive", lambda pid: pid == os.getpid())
+            other._empty_trash()
+            seen.append((self.is_file(), [p.name for p in trash.iterdir() if p.name.endswith(".owner")]))
+        return result
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    real_rename = Path.rename
+
+    def rename(self, target):
+        if self == path:
+            marks = [p for p in trash.iterdir() if p.name.endswith(".owner")]
+            assert marks and json.loads(marks[0].read_text(encoding="utf-8"))["pid"] == os.getpid()
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    monkeypatch.undo()
+    assert seen == [(True, [])]
     assert not [p for p in trash.iterdir() if p.name.endswith(".tmp")]
     assert [p for p in trash.iterdir() if p.suffix == ".owner"]
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
     live = trash / ".alpha-x.owner-111.tmp"
     dead = trash / ".alpha-y.owner-222.tmp"
     for tmp in (live, dead):
@@ -3326,6 +3353,8 @@ def test_register_keeps_mat_found_in_front_stage(register_app, monkeypatch):
     library = make()
     seen = []
     marker = np.zeros((4, 5), dtype=np.uint8)
+    gate = threading.Event()  # 裏表紙の撮影を止めて、back の状態でマットを確かめる
+    monkeypatch.setattr(detect, "Detector", gated_back_detector(gate))
 
     class MatDetector(app.CoverDetector):
         def __init__(self, config, inner=None, mat=None):
@@ -3340,9 +3369,12 @@ def test_register_keeps_mat_found_in_front_stage(register_app, monkeypatch):
 
     monkeypatch.setattr(app, "CoverDetector", MatDetector)
     library.register_start({})
-    wait_stage(library, "back")
-    assert library.registration.mat is marker and library.known_mat is marker
-    assert seen[0] is None and seen[1] is marker and len(seen) == 2
+    try:
+        wait_stage(library, "back")
+        assert library.registration.mat is marker and library.known_mat is marker
+        assert seen[0] is None and seen[1] is marker and len(seen) == 2
+    finally:
+        gate.set()
     library.register_cancel()
 
 
@@ -4043,6 +4075,32 @@ def test_register_work_folder_is_published_with_lock_and_temp_is_swept(register_
     assert not dead.exists() and not old.exists() and alive.is_dir() and fresh.is_dir()
 
 
+def test_register_temp_folder_survives_sweep_between_mkdir_and_lock(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    real = capture.book_lock
+    seen = []
+
+    def lock(path):
+        if path.name.startswith(".registering-"):
+            # 一時フォルダを作ったあと、scan.lock を取る前に、別のインスタンスの掃除が走る。
+            path.mkdir(parents=True, exist_ok=True)
+            long_ago = time.time() - 3600
+            os.utime(path, (long_ago, long_ago))
+            app.sweep_register_folders(root)
+            seen.append(path.is_dir())
+        return real(path)
+
+    monkeypatch.setattr(capture, "book_lock", lock)
+    library.register_start({})
+    assert seen == [True]
+    work = next(root.glob(".register-*"))
+    assert (work / "scan.lock").is_file() and not list(root.glob(".registering-*"))
+    assert library.registration is not None
+    library.register_cancel()
+    assert not list(root.glob(".register-*")) and not list(root.glob(".registering-*"))
+
+
 def test_register_start_failure_leaves_no_work_folder(register_app, monkeypatch):
     root, make = register_app
     library = make()
@@ -4304,3 +4362,225 @@ def test_total_pages_has_an_upper_limit(register_app):
     app.write_json(root / "alpha" / "book.json", {"title": "アルファ", "total_pages": 10000000, "created_at": TODAY})
     cells = sum(len(band["cells"]) for band in library.book("alpha").page_map(TODAY)["bands"])
     assert cells == app.MAX_TOTAL_PAGES
+
+
+def test_cover_detector_does_not_remember_placed_cover_as_mat():
+    config = detect.Config()
+    # 最初から表紙が置かれた画面で始まり、別の表紙が撮れても、最初の画面は空のマットではないので覚えない。
+    cover = app.CoverDetector(config)
+    cover.update(0, cover_scene(NAVY, patch=30))
+    cover._note_capture(gray_of(cover_scene((20, 20, 200))))
+    assert cover.mat_found is None
+    # 最初の画面が空のマットなら、別の表紙が撮れたときに覚える。
+    empty = app.CoverDetector(config)
+    empty.update(0, cover_scene())
+    empty._note_capture(gray_of(cover_scene(NAVY)))
+    assert empty.mat_found is not None
+
+
+def test_page_map_keeps_shot_pages_above_total_limit(register_app):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    app.write_json(path / "book.json", {"title": "アルファ", "total_pages": 10000000, "created_at": TODAY})
+    seed_shot(path, "0001", 50, "5001")
+    cells = [cell["number"] for band in library.book("alpha").page_map(TODAY)["bands"] for cell in band["cells"]]
+    assert max(cells) == 5001 and len(cells) == 5001
+
+
+def test_book_delete_does_not_touch_lock_made_at_old_path_after_move(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    real_rename = Path.rename
+
+    def rename(self, target):
+        result = real_rename(self, target)
+        if self == path:
+            self.mkdir()
+            (self / "scan.lock").write_text("{}", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(Path, "rename", rename)
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    assert result["undo"] and (root / "alpha" / "scan.lock").is_file()
+    monkeypatch.undo()
+    shutil_rmtree(root / "alpha")
+    library.book_restore({"undo": result["undo"]})
+    # 完全に削除したあとも、元のパスに別のインスタンスが作った lock には触らない。
+    real_rmtree = app.shutil.rmtree
+
+    def rmtree(target, *args, **kwargs):
+        real_rmtree(target, *args, **kwargs)
+        if Path(target) == path:
+            path.mkdir()
+            (path / "scan.lock").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(app.shutil, "rmtree", rmtree)
+    library.book_delete({"book": "alpha", "mode": "permanent", "confirm_title": "アルファ"})
+    assert (path / "scan.lock").is_file()
+
+
+def test_book_delete_rechecks_busy_after_taking_lock_and_frees_lock(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    real_busy = library._busy_reason
+    monkeypatch.setattr(library, "_busy_reason",
+                        lambda id, own_lock=False: "裏の処理が動いている" if own_lock else real_busy(id, own_lock=own_lock))
+    with pytest.raises(ValueError, match="裏の処理"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    assert path.is_dir() and not (path / "scan.lock").exists() and not list((root / ".trash").glob("alpha-*"))
+
+
+def test_scan_lock_is_removed_when_initialising_it_fails(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    monkeypatch.setattr(app.json, "dumps", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        library.book_rename({"book": "alpha", "new_id": "beta"})
+    with pytest.raises(OSError):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    assert path.is_dir() and not (path / "scan.lock").exists()
+
+
+def test_close_done_takes_scan_lock_and_marks_processing_before_returning(register_app, fake_process, monkeypatch):
+    root, make = register_app
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    library = make(process_command=fake_process.command)
+    path = make_book(root, "alpha", "アルファ")
+    app.write_json(path / "reading.json", {"sessions": [{"session": TODAY, "closed": False}]})
+    # 別のインスタンスが lock を持っていれば、閉じない。
+    (path / "scan.lock").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="使用中"):
+        library.close_done("alpha", TODAY)
+    assert app.read_json(path / "reading.json", {})["sessions"][0]["closed"] is False
+    (path / "scan.lock").unlink()
+    real_processor = library.processor
+    seen = []
+
+    def processor(id):
+        inner = real_processor(id)
+
+        class Spy:
+            def finalize(self):
+                seen.append((path / "scan.lock").is_file())
+                inner.finalize()
+
+        return Spy()
+
+    monkeypatch.setattr(library, "processor", processor)
+    assert library.close_done("alpha", TODAY) == {"closed": True}
+    assert seen == [True] and not (path / "scan.lock").exists()
+    # 戻ったときには処理中の印があり、削除は止まる。
+    assert list(path.glob("processing-*.lock"))
+    with pytest.raises(ValueError, match="裏の処理"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    fake_process.gate.touch()
+
+
+def test_book_restore_removes_stale_lock_before_publishing(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    folder = library.trashed[result["undo"]][1]
+    (folder / "scan.lock").write_text("{}", encoding="utf-8")
+    real_unlink = Path.unlink
+    monkeypatch.setattr(Path, "unlink", lambda self, missing_ok=False: (_ for _ in ()).throw(PermissionError("busy"))
+                        if self.name == "scan.lock" else real_unlink(self, missing_ok=missing_ok))
+    with pytest.raises(ValueError, match="もう一度"):
+        library.book_restore({"undo": result["undo"]})
+    assert result["undo"] in library.trashed and folder.is_dir() and not (root / "alpha").exists()
+    monkeypatch.undo()
+    real_rename = Path.rename
+    seen = []
+
+    def rename(self, target):
+        seen.append((self / "scan.lock").exists())
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
+    assert seen == [False]
+
+
+def test_register_cleanup_failure_after_saving_book_completes_registration(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    real_release = library._register_release
+
+    def release(reg):
+        real_release(reg)
+        raise OSError("sharing violation")
+
+    monkeypatch.setattr(library, "_register_release", release)
+    first = library.register_confirm({"title": "手で入れた"})
+    assert first["stage"] == "done" and library.warnings
+    books = [p for p in root.iterdir() if (p / "book.json").is_file()]
+    assert len(books) == 1 and first["result"]["id"] == books[0].name
+
+
+def test_register_finish_resend_returns_recorded_book(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    reg = library.registration
+    library._register_finish(reg, {"title": "一冊目"}, "manual", [])
+    first = reg.result["id"]
+    # 後片付けのやり直しの再送では、新しい本を作らない。
+    reg.stage = "needs_input"
+    library._register_finish(reg, {"title": "一冊目"}, "manual", [])
+    assert reg.result == {"id": first} and reg.stage == "done"
+    assert len([p for p in root.iterdir() if (p / "book.json").is_file()]) == 1
+
+
+def test_register_replace_cover_restores_cover_when_book_json_fails(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    (path / "cover").mkdir()
+    old_bytes = b"old-front"
+    (path / "cover" / "front.jpg").write_bytes(old_bytes)
+    real_write = app.write_json
+
+    def write_json(target, data):
+        if Path(target).name == "book.json":
+            raise OSError("disk full")
+        return real_write(target, data)
+
+    monkeypatch.setattr(app, "write_json", write_json)
+    library.register_start({"book": "alpha"})
+    reg = library.registration
+    wait_until(lambda: reg.error is not None)
+    assert (path / "cover" / "front.jpg").read_bytes() == old_bytes
+    assert not list((path / "cover").glob(".front-*")) and reg.stage != "done"
+    library.register_cancel()
+    # 前の表紙がなかったときは、新しく置いた画像を消す。
+    (path / "cover" / "front.jpg").unlink()
+    library.register_start({"book": "alpha"})
+    reg = library.registration
+    wait_until(lambda: reg.error is not None)
+    assert not (path / "cover" / "front.jpg").exists()
+    library.register_cancel()
+
+
+def test_register_ndl_outage_does_not_send_images_to_haiku(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+
+    def down(isbn, **kw):
+        raise bookinfo.LookupFailed("OSError")
+
+    monkeypatch.setattr(bookinfo, "lookup_ndl", down)
+    library.register_start({})
+    status = wait_stage(library, "needs_input")
+    assert "国立国会図書館サーチにつながらなかった" in status["error"]
+    assert status["isbn"] == ISBN_FOR_TEST and status["source"] == "manual"
+    done = library.register_confirm({"title": "手で入れた"})
+    assert app.read_json(root / done["result"]["id"] / "book.json", {})["isbn"] == ISBN_FOR_TEST

@@ -165,8 +165,14 @@ def parse_ndl(body: bytes, isbn: str) -> dict | None:
     return None
 
 
+class LookupFailed(Exception):
+    """NDL サーチにつながらなかった（通信障害）。書誌が見つからなかったこと（None）とは区別する。"""
+
+
 def lookup_ndl(isbn: str, *, timeout: float = 10) -> dict | None:
-    """ISBN で NDL サーチを引く。見つからないとき、通信に失敗したときは None。"""
+    """ISBN で NDL サーチを引く。見つからないとき、応答を受け付けないときは None。
+
+    通信に失敗したとき（接続・読み取りの失敗）は LookupFailed を上げる。"""
     if not is_book_isbn(isbn):
         return None
     url = f"{NDL_URL}?{urllib.parse.urlencode({'isbn': isbn})}"
@@ -174,8 +180,8 @@ def lookup_ndl(isbn: str, *, timeout: float = 10) -> dict | None:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(NDL_MAX_BYTES + 1)
-    except (OSError, ValueError, http.client.HTTPException):
-        return None
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise LookupFailed(type(exc).__name__) from None
     if len(body) > NDL_MAX_BYTES:
         return None
     return parse_ndl(body, isbn)

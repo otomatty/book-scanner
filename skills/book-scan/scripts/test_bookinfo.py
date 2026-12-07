@@ -99,6 +99,10 @@ def test_parse_ndl():
     declaration = b'<!DOCTYPE rss [<!ENTITY a "b">]>\n'
     with_dtd = NDL_XML.replace(b"<rss ", declaration + b"<rss ", 1)
     assert bookinfo.parse_ndl(with_dtd, ISBN) is None
+    # ENTITY を含まない DTD（<!DOCTYPE rss>）だけでも拒否する。
+    plain_dtd = NDL_XML.replace(b"<rss ", b"<!DOCTYPE rss>\n<rss ", 1)
+    assert plain_dtd != NDL_XML
+    assert bookinfo.parse_ndl(plain_dtd, ISBN) is None
     # 総ページ数の上限を超える値は使わない。
     huge = NDL_XML.replace(b"466p", b"10000000p")
     assert bookinfo.parse_ndl(huge, ISBN)["total_pages"] is None
@@ -139,9 +143,11 @@ def test_lookup_ndl_failures(monkeypatch):
         raise OSError("down")
 
     monkeypatch.setattr(urllib.request, "urlopen", broken)
-    assert bookinfo.lookup_ndl(ISBN) is None
+    # 通信障害は「書誌なし」（None）と区別できるよう LookupFailed にする（Haiku には送らない）。
+    with pytest.raises(bookinfo.LookupFailed):
+        bookinfo.lookup_ndl(ISBN)
 
-    # 応答の途中で切れても、例外にせず None を返す（Haiku の読み取りに進む）。
+    # 応答の途中で切れても、LookupFailed にする。
     class Truncated:
         def __enter__(self):
             return self
@@ -153,7 +159,8 @@ def test_lookup_ndl_failures(monkeypatch):
             raise http.client.IncompleteRead(b"<rss>", 100)
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout=None: Truncated())
-    assert bookinfo.lookup_ndl(ISBN) is None
+    with pytest.raises(bookinfo.LookupFailed):
+        bookinfo.lookup_ndl(ISBN)
     monkeypatch.setattr(urllib.request, "urlopen",
                         lambda request, timeout=None: io.BytesIO(b"x" * (bookinfo.NDL_MAX_BYTES + 10)))
     assert bookinfo.lookup_ndl(ISBN) is None
