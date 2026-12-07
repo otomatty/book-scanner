@@ -29,7 +29,7 @@ import webbrowser
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -307,28 +307,129 @@ def _win_flag(name, default):
     return getattr(subprocess, name, default)
 
 
+_JOBS = {}  # Windows のみ: 親の pid -> Job Object のハンドル
+_JOBS_LOCK = threading.Lock()
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _attach_job(proc):
+    """Windows で、起動した親を Job Object に入れる。子孫はジョブを引き継ぐ。失敗しても起動は続ける。"""
+    if os.name != "nt":
+        return
+    handle = getattr(proc, "_handle", None)
+    if handle is None:
+        return
+    job = None
+    k32 = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in
+                        ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                         "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = _kernel32()
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError
+        if not k32.AssignProcessToJobObject(job, int(handle)):
+            raise OSError
+    except Exception:
+        # ctypes の引数の不一致なども含め、何があってもジョブなしで続ける（起動は失敗させない）。
+        if job and k32 is not None:
+            with suppress(Exception):
+                k32.CloseHandle(job)
+        return
+    with _JOBS_LOCK:
+        _JOBS[proc.pid] = job
+
+
+def _job_for(pid):
+    with _JOBS_LOCK:
+        return _JOBS.get(pid)
+
+
+def _release_job(pid, *, terminate=False):
+    """ジョブのハンドルを閉じる。terminate なら、残った子孫も止める。止められたら True。"""
+    with _JOBS_LOCK:
+        job = _JOBS.pop(pid, None)
+    if job is None:
+        return False
+    done = False
+    with suppress(Exception):
+        k32 = _kernel32()
+        if terminate:
+            done = bool(k32.TerminateJobObject(job, 1))
+        k32.CloseHandle(job)
+    return done
+
+
 def _stop_tree(proc, *, force):
     """裏の処理を、その子孫ごと止める（穏やかに、force なら強制で）。"""
     if os.name == "nt":
-        command = ["taskkill", "/PID", str(proc.pid), "/T"] + (["/F"] if force else [])
+        # 窓のない処理は穏やかに止められないので、force に関わらず木ごと強制で止める。
+        # 親を先に止めると子孫をたどれなくなるので、proc.terminate() だけに頼らない。
+        job = _job_for(proc.pid)
+        if job is not None:
+            with suppress(Exception):
+                if _kernel32().TerminateJobObject(job, 1):
+                    return
         try:
-            done = subprocess.run(command, capture_output=True, timeout=10,
+            done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                  capture_output=True, timeout=10,
                                   creationflags=_win_flag("CREATE_NO_WINDOW", 0x08000000))
             if done.returncode == 0:
                 return
         except (OSError, subprocess.SubprocessError):
             pass
-    else:
+        with suppress(OSError):
+            proc.kill()
+        return
+    try:
+        group = os.getpgid(proc.pid)
+    except OSError:
+        group = None
+    if group is not None:
         try:
-            group = os.getpgid(proc.pid)
-        except OSError:
-            group = None
-        if group is not None:
-            try:
-                os.killpg(group, signal.SIGKILL if force else signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-            return
+            os.killpg(group, signal.SIGKILL if force else signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        return
     with suppress(OSError):
         proc.kill() if force else proc.terminate()
 
@@ -348,7 +449,10 @@ def _reap_tree(pid, grace=5.0):
     if pid is None:
         return
     if os.name == "nt":
-        # 親が終わると子孫を引けないので、親の終了だけで省かず /F を送る。
+        # ジョブがあれば、残った子孫ごと止める。
+        if _release_job(pid, terminate=True):
+            return
+        # ジョブがないときは、親の終了だけで省かず /F を送る。
         with suppress(OSError, subprocess.SubprocessError):
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10,
                            creationflags=_win_flag("CREATE_NO_WINDOW", 0x08000000))
@@ -639,6 +743,7 @@ class Processor:
             with self.changed:
                 self.proc = proc
                 self.tree_pid = proc.pid
+                _attach_job(proc)
                 if self.terminated:
                     _stop_tree(proc, force=False)
             errors = threading.Thread(target=self._read_errors, args=(proc, order), daemon=True)
@@ -649,6 +754,7 @@ class Processor:
             summary = _last_json(output)
             if self.terminated:
                 return
+            _release_job(proc.pid)
             if summary is None:
                 reason = f"処理の要約を読めませんでした（終了コード {code}）"
             elif summary.get("ok") is not True:
@@ -925,7 +1031,7 @@ class Book:
         if last is None:
             modified = mtime(self.path / "ledger.json")
             last = modified / 1e9 if modified is not None else None
-        last_read = datetime.fromtimestamp(last).astimezone().isoformat() if last is not None else None
+        last_read = datetime.fromtimestamp(last, timezone.utc).astimezone().isoformat() if last is not None else None
         unclosed = next((row for row in reversed(self.reading)
                          if not row.get("closed") and row["session"] != active_session), None)
         skipped = self.derived["skipped"]

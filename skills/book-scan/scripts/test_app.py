@@ -862,8 +862,8 @@ def test_stop_tree_windows_uses_taskkill(monkeypatch, force):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append((cmd, kw)) or SimpleNamespace(returncode=0))
     proc = FakeProc()
     app._stop_tree(proc, force=force)
-    expected = ["taskkill", "/PID", "4321", "/T"] + (["/F"] if force else [])
-    assert seen[0][0] == expected and seen[0][1]["capture_output"] and seen[0][1]["timeout"] == 10
+    assert seen[0][0] == ["taskkill", "/PID", "4321", "/T", "/F"]
+    assert seen[0][1]["capture_output"] and seen[0][1]["timeout"] == 10
     assert seen[0][1]["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     assert proc.calls == []
 
@@ -883,7 +883,63 @@ def test_stop_tree_windows_falls_back(monkeypatch, force, failure):
     monkeypatch.setattr(subprocess, "run", run)
     proc = FakeProc()
     app._stop_tree(proc, force=force)
-    assert proc.calls == ["kill" if force else "terminate"]
+    # 親だけを先に止める terminate には落とさない。
+    assert proc.calls == ["kill"]
+
+
+def test_reap_tree_windows_without_job_uses_taskkill(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append(cmd) or SimpleNamespace(returncode=0))
+    app._reap_tree(777)
+    assert seen == [["taskkill", "/PID", "777", "/T", "/F"]]
+
+
+def _alive(pid):
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+    return str(pid) in out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows のみ")
+def test_windows_job_stops_whole_tree(tmp_path):
+    code = "\n".join([
+        "import os, subprocess, sys, time",
+        "depth, out = int(sys.argv[1]), sys.argv[2]",
+        "open(os.path.join(out, f'{depth}.pid'), 'w').write(str(os.getpid()))",
+        "if depth < 2:",
+        "    subprocess.Popen([sys.executable, '-c', sys.argv[3], str(depth + 1), out, sys.argv[3]]).wait()",
+        "else:",
+        "    time.sleep(120)",
+    ])
+    flags = (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000)
+             | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200))
+    proc = subprocess.Popen([sys.executable, "-c", code, "0", str(tmp_path), code], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+    pids = []
+    try:
+        app._attach_job(proc)
+        assert app._job_for(proc.pid) is not None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and len(list(tmp_path.glob("*.pid"))) < 3:
+            time.sleep(0.1)
+        pids = [int((tmp_path / f"{i}.pid").read_text()) for i in range(3)]
+        app._stop_tree(proc, force=False)
+        time.sleep(1)
+        app._stop_tree(proc, force=True)
+        app._reap_tree(proc.pid)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(_alive(pid) for pid in pids):
+            time.sleep(0.2)
+        assert not any(_alive(pid) for pid in pids)
+    finally:
+        app._release_job(proc.pid, terminate=True)
+        for pid in pids:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 def test_run_windows_creationflags(tmp_path, monkeypatch):
