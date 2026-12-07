@@ -228,30 +228,47 @@ def cost_usd(input_tokens: int, output_tokens: int) -> float:
 
 
 def valid_blocks(data: object) -> bool:
+    return blocks_mismatch(data) is None
+
+
+def blocks_mismatch(data: object) -> str | None:
     if not isinstance(data, dict) or data.keys() != {"blocks"} or not isinstance(data["blocks"], list):
-        return False
-    for block in data["blocks"]:
+        return "$: blocks だけを持つ辞書ではない"
+    for index, block in enumerate(data["blocks"]):
+        path = f"$.blocks[{index}]"
         if not isinstance(block, dict) or block.keys() != BLOCK_PROPERTIES.keys():
-            return False
+            return f"{path}: 項目が決められた組と合わない"
         kind = block["kind"]
-        if kind not in KINDS or not _array_of(block["line_ids"], str):
-            return False
+        if kind not in KINDS:
+            return f"{path}.kind: 決められた種類に無い値"
+        if not _array_of(block["line_ids"], str):
+            return f"{path}.line_ids: 文字列の配列ではない"
         text = block["text"]
-        if not isinstance(text, str) or (kind not in TRANSCRIBED_KINDS and text):
-            return False
+        if not isinstance(text, str):
+            return f"{path}.text: 文字列ではない"
+        if kind not in TRANSCRIBED_KINDS and text:
+            return f"{path}.text: kind が書き起こす種類以外なのに空でない"
         level = block["heading_level"]
         if type(level) is not int or level not in (range(1, 5) if kind == "heading" else (0,)):
-            return False
+            if kind == "heading":
+                return f"{path}.heading_level: kind が heading なのに 1 から 4 ではない"
+            return f"{path}.heading_level: kind が heading 以外なのに 0 でない"
         latex, rows, box = block["latex"], block["table_rows"], block["box"]
-        if not isinstance(latex, str) or (kind != "equation" and latex):
-            return False
-        if not isinstance(rows, list) or (kind != "table" and rows):
-            return False
+        if not isinstance(latex, str):
+            return f"{path}.latex: 文字列ではない"
+        if kind != "equation" and latex:
+            return f"{path}.latex: kind が equation 以外なのに空でない"
+        if not isinstance(rows, list):
+            return f"{path}.table_rows: 配列ではない"
+        if kind != "table" and rows:
+            return f"{path}.table_rows: kind が table 以外なのに空でない"
         if not all(_array_of(row, str) for row in rows):
-            return False
-        if not _array_of(box, int) or len(box) not in ((4,) if kind in ("figure", "table") else (0, 4)):
-            return False
-    return True
+            return f"{path}.table_rows: 文字列の配列の配列ではない"
+        if not _array_of(box, int):
+            return f"{path}.box: 整数の配列ではない"
+        if len(box) not in ((4,) if kind in ("figure", "table") else (0, 4)):
+            return f"{path}.box: 長さが kind に合わない"
+    return None
 
 
 def _array_of(value: object, item_type: type) -> bool:
@@ -290,7 +307,7 @@ def request_haiku(
     return llm.call_json(
         prompt=prompt, images=[jpeg], schema=SCHEMA, system=SYSTEM_PROMPT, purpose="rebuild",
         backend=args.llm, model=args.model, effort=args.effort, max_output_tokens=16000,
-        timeout_s=600.0, usage_path=book / "usage.jsonl", page=page_id,
+        timeout_s=600.0, usage_path=book / "usage.jsonl", page=page_id, validate=blocks_mismatch,
     )
 
 

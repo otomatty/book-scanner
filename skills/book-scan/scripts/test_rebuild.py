@@ -51,6 +51,10 @@ def test_transcribed_block_validation() -> None:
     assert not rebuild.valid_blocks({"blocks": [old_block]})
     assert not rebuild.valid_blocks({"blocks": [block("paragraph", "l0", text="本文")]})
     assert not rebuild.valid_blocks({"blocks": [block("code", "l0", text=1)]})
+    assert rebuild.blocks_mismatch({"blocks": [block("paragraph", "l0"), block("code", heading_level=1)]}) == (
+        "$.blocks[1].heading_level: kind が heading 以外なのに 0 でない"
+    )
+    assert rebuild.blocks_mismatch({"other": []}) is not None
     assert rebuild.valid_blocks({"blocks": [
         block("code", "l0", text="src/"),
         block("running_head", box=[10, 10, 100, 30], text="章の名前"),
@@ -840,10 +844,59 @@ def test_haiku_response() -> None:
             json.loads(entry) for entry in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         assert [entry["stop_reason"] for entry in usage] == [
-            "refusal", "max_tokens", "end_turn", "max_tokens", "end_turn", "end_turn",
+            "refusal", "max_tokens", "end_turn", "max_tokens", "end_turn", "end_turn", "end_turn",
         ]
+        # スキーマに合わない応答だけが 1 回再試行される（最後の 2 行）。
+        assert [entry["attempt"] for entry in usage] == [1, 1, 1, 1, 1, 1, 2]
+        assert [("rejected" in entry) for entry in usage] == [False] * 4 + [True, True, True]
         assert all(entry["stage"] == "rebuild" and entry["page"] == "0001L" for entry in usage)
         assert all(entry["cost_usd"] == 0.00003 for entry in usage)
+
+
+def _blocks_response(blocks: list[dict]) -> SimpleNamespace:
+    return SimpleNamespace(
+        content=[{"type": "text", "text": json.dumps({"blocks": blocks})}], stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=40),
+    )
+
+
+def test_haiku_schema_retry() -> None:
+    # JSON スキーマには合うが blocks_mismatch で弾かれる応答（paragraph に text が入っている）。
+    bad = _blocks_response([block("paragraph", "l0", text="本文")])
+    good = _blocks_response([block("paragraph", "l0")])
+    replies = []
+    client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: replies.pop(0)))
+    with tempfile.TemporaryDirectory() as tmp:
+        book = _make_book(tmp)
+        html_path = book / "html" / "0001L.html"
+        with (
+            patch.object(cli, "load_dotenv", return_value=None),
+            patch.object(llm.os, "environ", {"ANTHROPIC_API_KEY": "unused-fake"}),
+            patch.object(llm.anthropic, "Anthropic", return_value=contextlib.nullcontext(client)),
+        ):
+            replies[:] = [bad, good]
+            summary = _run(book, "--force")
+            assert summary["rebuilt"] == ["0001L"] and summary["fallback"] == []
+            assert summary["input_tokens"] == 200 and summary["output_tokens"] == 80
+            assert summary["cost_usd"] == 0.00006
+            assert '<meta name="rebuild" content="haiku">' in html_path.read_text(encoding="utf-8")
+            rejected = sorted((book / "rejected").iterdir())
+            assert len(rejected) == 1
+            saved = json.loads(rejected[0].read_text(encoding="utf-8"))
+            assert saved["page"] == "0001L" and saved["stage"] == "rebuild" and saved["attempt"] == 1
+            assert saved["mismatch"].startswith("$.blocks[0].text: ")
+            usage = [json.loads(entry) for entry in (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert [entry["attempt"] for entry in usage] == [1, 2]
+            assert usage[0]["rejected"] == rejected[0].name and "rejected" not in usage[1]
+
+            replies[:] = [bad, bad]
+            summary = _run(book, "--force")
+            assert summary["fallback"] == [{"page": "0001L", "reason": llm.INVALID_SCHEMA}]
+            assert summary["input_tokens"] == 200
+            assert '<meta name="rebuild" content="fallback">' in html_path.read_text(encoding="utf-8")
+            assert len(list((book / "rejected").iterdir())) == 3
+        usage = (book / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(usage) == 4
 
 
 def test_no_haiku_cli() -> None:

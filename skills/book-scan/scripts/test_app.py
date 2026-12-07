@@ -3633,6 +3633,25 @@ def test_register_retake_mat_rejected_after_lookup(register_app, monkeypatch):
         library.register_retake({"side": "mat"})
 
 
+def test_register_keeps_rejected_replies(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+
+    def read_cover(front, back, **kwargs):
+        folder = kwargs["usage_path"].parent / "rejected"
+        folder.mkdir(exist_ok=True)
+        (folder / "a.json").write_text("{}", encoding="utf-8")
+        return {"title": "あやしい題", "author": "", "publisher": "", "isbn": "",
+                "confident": {"title": False, "author": False, "publisher": False}}
+
+    monkeypatch.setattr(bookinfo, "read_cover", read_cover)
+    library.register_start({})
+    wait_stage(library, "needs_input")
+    done = library.register_confirm({"title": "確かめた題"})
+    assert done["stage"] == "done"
+    assert (root / done["result"]["id"] / "rejected" / "a.json").read_text(encoding="utf-8") == "{}"
+
+
 def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
     root, make = register_app
     library = make()
