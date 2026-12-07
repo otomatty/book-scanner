@@ -3084,6 +3084,33 @@ def test_register_cancel_removes_work(register_app):
     wait_stage(library, "back")
 
 
+def test_register_result_follows_book_rename_and_delete(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+    monkeypatch.setattr(bookinfo, "lookup_ndl", lambda isbn, **kw: dict(NDL_BOOK))
+    library.register_start({})
+    first = wait_stage(library, "done")["result"]["id"]
+    assert library.book_rename({"book": first, "new_id": "renamed"}) == {"id": "renamed"}
+    assert library.register_status()["result"]["id"] == "renamed"
+    # 削除したら、存在しない本を指す完了画面を残さない。
+    library.book_delete({"book": "renamed", "mode": "trash"})
+    assert library.register_status() == {"active": False, "stage": None}
+
+
+def test_register_cover_result_follows_book_rename(register_app):
+    root, make = register_app
+    library = make()
+    library.create({"title": "既存の本", "id": "old"})
+    (root / "old" / "cover").mkdir()
+    capture.save_jpeg(frame(30), root / "old" / "cover" / "front.jpg")
+    library.register_start({"book": "old"})
+    assert wait_stage(library, "done")["result"] == {"id": "old"}
+    library.book_rename({"book": "old", "new_id": "new"})
+    status = library.register_status()
+    assert status["book"] == "new" and status["result"] == {"id": "new"}
+
+
 def test_register_cover_retake_for_existing_book(register_app):
     root, make = register_app
     library = make()

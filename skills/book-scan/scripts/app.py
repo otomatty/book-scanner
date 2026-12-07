@@ -2509,6 +2509,18 @@ class App:
         with self.raw_cache_lock:
             for key in [key for key in self.raw_cache if id in key]:
                 del self.raw_cache[key]
+        # 登録の完了画面が持つ本の ID も合わせる（呼び出し側は self.mutations を持っている）。
+        reg = self.registration
+        if reg is not None and reg.stage == "done" and (reg.book == id or (reg.result or {}).get("id") == id):
+            if new is None:
+                # 削除された本を指したまま残すと、再読み込みで存在しない本を読み続けて止まる。
+                self.registration = None
+            else:
+                with reg.lock:
+                    if reg.book == id:
+                        reg.book = new
+                    if (reg.result or {}).get("id") == id:
+                        reg.result = {**reg.result, "id": new}
 
     def book_delete(self, data):
         id, mode = data.get("book"), data.get("mode")
