@@ -1311,6 +1311,8 @@ class App:
         # 撮り直しの世代（本, 撮影）。古い読み取りが新しい画像の結果を上書きしないための番号。
         self.retake_generation = {}
         self.retake_lock = threading.Lock()
+        # ページ番号の読み取りが残っている本（ID → 件数）。retake_lock で守る。
+        self.pagenum_active = {}
         self.raw_cache = {}
         self.raw_cache_lock = threading.Lock()
         # 表紙で本を登録している途中の状態（Registration）と、ごみ箱に移した本（元に戻す札 -> 移した先）。
@@ -1657,8 +1659,16 @@ class App:
             self.warnings.append("裏の処理をしない起動のため、撮り直した見開きのページ番号は読んでいません。処理のあとで確かめます")
         else:
             thread = threading.Thread(target=self._read_page_numbers, args=(path, old, generation), daemon=True)
-            self.pagenum_threads.append(thread)
-            thread.start()
+            with self.retake_lock:
+                self.pagenum_active[path.name] = self.pagenum_active.get(path.name, 0) + 1
+            try:
+                self.pagenum_threads.append(thread)
+                thread.start()
+            except BaseException:
+                self._pagenum_done(path.name)
+                if thread in self.pagenum_threads:
+                    self.pagenum_threads.remove(thread)
+                raise
         with reading.result_lock:
             result.update(pages=pages or [old], done=True)
         return {f"{new}.jpg": f"{old}.jpg"}
@@ -1674,7 +1684,21 @@ class App:
             if len(kept) != len(pages):
                 write_json(file, {"version": 1, "pages": kept})
 
+    def _pagenum_done(self, id):
+        with self.retake_lock:
+            count = self.pagenum_active.get(id, 0) - 1
+            if count > 0:
+                self.pagenum_active[id] = count
+            else:
+                self.pagenum_active.pop(id, None)
+
     def _read_page_numbers(self, path, shot, generation):
+        try:
+            self._read_page_numbers_body(path, shot, generation)
+        finally:
+            self._pagenum_done(path.name)
+
+    def _read_page_numbers_body(self, path, shot, generation):
         try:
             reader = pagenum.LlmReader(usage_path=path / "usage.jsonl")
             sides, readings, unavailable = pagenum._read_capture(path, shot, reader)
@@ -2399,6 +2423,10 @@ class App:
             status = processor.status()
             if status["running"] or status["queued"] or processor.full:
                 return "裏の処理が動いているか待っている本は変えられません"
+        with self.retake_lock:
+            reading_numbers = self.pagenum_active.get(id, 0) > 0
+        if reading_numbers:
+            return "撮り直した見開きのページ番号を読んでいる本は変えられません"
         if (self.root / id / "scan.lock").exists():
             return "撮影の途中の本は変えられません（scan.lock）"
         return None
@@ -2495,6 +2523,10 @@ class App:
                 confirm = data.get("confirm_title")
                 if not isinstance(confirm, str) or confirm.strip() != self.book(id).title:
                     raise ValueError("書名が一致しないので、完全には削除しません")
+            # 念のため、まだ書いていないページ番号の読み取りの結果を捨てる（鍵の順序は mutations → retake_lock）。
+            with self.retake_lock:
+                for key in [key for key in self.retake_generation if key[0] == id]:
+                    self.retake_generation[key] += 1
             guard = capture.book_lock(path)
             try:
                 guard.__enter__()

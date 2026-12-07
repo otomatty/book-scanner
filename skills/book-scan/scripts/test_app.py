@@ -3244,6 +3244,58 @@ def test_book_delete_refuses_busy_books(register_app, monkeypatch):
     assert library.preferred is None and "alpha" not in library.processors
 
 
+def _start_pagenum_reader(library, path, monkeypatch, generation=1):
+    """_finish_retake と同じ手順で、ページ番号の読み取りのスレッドを始める（読み取りは止めてある）。"""
+    started, release = threading.Event(), threading.Event()
+
+    def slow(book, shot, reader):
+        started.set()
+        release.wait(10)
+        return [], {}, None
+
+    monkeypatch.setattr(pagenum, "_read_capture", slow)
+    library.retake_generation[(path.name, "0001")] = generation
+    library.pagenum_active[path.name] = 1
+    thread = threading.Thread(target=library._read_page_numbers, args=(path, "0001", generation), daemon=True)
+    library.pagenum_threads.append(thread)
+    thread.start()
+    assert started.wait(5)
+    return release, thread
+
+
+def test_book_delete_refuses_while_page_numbers_are_read(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    release, thread = _start_pagenum_reader(library, Path(path), monkeypatch)
+    reason = "撮り直した見開きのページ番号を読んでいる本は変えられません"
+    assert library.book_info("alpha")["delete_reason"] == reason
+    assert not library.book_info("alpha")["deletable"]
+    with pytest.raises(ValueError, match="ページ番号を読んでいる"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    release.set()
+    thread.join(5)
+    assert "alpha" not in library.pagenum_active
+    assert library.book_info("alpha")["deletable"]
+    library.book_delete({"book": "alpha", "mode": "trash"})
+
+
+def test_book_delete_invalidates_pending_page_number_result(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = Path(make_book(root, "alpha", "アルファ"))
+    release, thread = _start_pagenum_reader(library, path, monkeypatch)
+    # 件数の判定を通した状態にして削除し、そのあとで読み取りを進める。
+    library.pagenum_active.clear()
+    recorded = []
+    monkeypatch.setattr(pagenum, "_record_capture", lambda *args, **kwargs: recorded.append(args))
+    library.book_delete({"book": "alpha", "mode": "permanent", "confirm_title": "アルファ"})
+    assert not path.exists()
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive() and recorded == [] and not path.exists()
+
+
 def test_shutdown_sends_trash_to_os(register_app, monkeypatch):
     root, make = register_app
     sent = []
