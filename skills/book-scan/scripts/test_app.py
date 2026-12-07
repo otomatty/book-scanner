@@ -1359,6 +1359,79 @@ def test_armed_detector_waits_for_motion():
     assert hand.update(0, None).capture is True and hand.armed
 
 
+MAT = (100, 100, 100)
+NAVY = (90, 20, 10)
+
+
+def cover_scene(cover=None, patch=None):
+    small = np.full((60, 80, 3), MAT, dtype=np.uint8)
+    if cover is not None:
+        small[10:50, 15:65] = cover
+    if patch is not None:
+        small[:, patch:patch + 20] = (20, 20, 20)
+    return small
+
+
+def run_cover(detector, scenes, step=0.1):
+    return [detector.update(i * step, scene) for i, scene in enumerate(scenes)]
+
+
+def placed_cover_scenes(cover=NAVY):
+    # 何もない地 → 手が動く → 表紙が置かれて静止。
+    return ([cover_scene()] * 5 + [cover_scene(patch=x) for x in (0, 20, 40, 60)]
+            + [cover_scene(cover)] * 14)
+
+
+def test_cover_detector_captures_dark_cover_once():
+    config = detect.Config()
+    scenes = placed_cover_scenes()
+    # 指摘の再現: 白いページの検知器だけでは、色の濃い表紙を撮らない。
+    plain = run_cover(detect.Detector(config), scenes)
+    assert not any(d.capture for d in plain) and plain[-1].state == "no_book"
+    cover = app.CoverDetector(config)
+    decisions = run_cover(cover, scenes)
+    captures = [i for i, d in enumerate(decisions) if d.capture]
+    assert len(captures) == 1
+    first_still = next(i for i in range(9, len(scenes)) if decisions[i].features["motion"] <= config.motion_max)
+    assert (captures[0] - first_still) * 0.1 >= config.still_s - 1e-9
+    assert any(d.state == "moving" for d in decisions[5:9])
+    assert decisions[captures[0]].features["cover_change"] > app.COVER_CHANGE_MIN
+    # Scanner が求めるキーと、撮影の取り消し・番号付けが内側を壊さない。
+    assert {"motion", "hand_frac", "book_fill", "book_sides"} <= set(decisions[captures[0]].features)
+    cover.bind_last("0001")
+    cover.undo_last()
+    # 取り消した後は、動きを見るまで同じ静止で撮り直さない。
+    assert not run_cover(cover, [cover_scene(NAVY)] * 10)[-1].capture
+
+
+def test_cover_detector_through_armed_wrapper_and_red_cover():
+    config = detect.Config()
+    armed = app.ArmedDetector(app.CoverDetector(config))
+    decisions = run_cover(armed, placed_cover_scenes((20, 20, 200)))
+    assert sum(d.capture for d in decisions) == 1
+    # 場面に入ったときから置かれているものは、動きを見るまで撮らない。
+    armed = app.ArmedDetector(app.CoverDetector(config))
+    assert not any(d.capture for d in run_cover(armed, [cover_scene(NAVY)] * 20))
+
+
+def test_cover_detector_ignores_unchanged_scene():
+    config = detect.Config()
+    scenes = [cover_scene()] * 5 + [cover_scene(patch=x) for x in (0, 20, 40, 60)] + [cover_scene()] * 14
+    decisions = run_cover(app.CoverDetector(config), scenes)
+    assert not any(d.capture for d in decisions)
+
+
+def test_cover_detector_defers_to_inner_capture():
+    inner = FakeDetector(iter([FakeDecision("captured", capture=True), FakeDecision("ready")]))
+    cover = app.CoverDetector(FakeConfig(), inner)
+    small = cover_scene()[::8, ::8][:8, :10]
+    inner.small_shape = small.shape
+    assert cover.update(0, small).capture
+    cover.bind_last("0001")
+    cover.undo_last()
+    assert inner.bindings == ["0001"] and inner.undos == 1
+
+
 def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
