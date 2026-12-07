@@ -4,6 +4,8 @@
 #   "opencv-python",
 #   "numpy",
 #   "cv2-enumerate-cameras",
+#   "send2trash",
+#   "anthropic",
 # ]
 # ///
 """本棚から読書を始め、撮影とページの台帳をローカル画面で見る。"""
@@ -34,8 +36,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import bookinfo
 import capture
 import cli
+import correct
 import cv2
 import detect
 import katex_assets
@@ -81,6 +85,19 @@ ATTENTION = {
     "lost": ("カメラが本を見失いました", "本をマットの中央に戻してください"),
     "edge": ("本が画面の端にかかっています", "本をマットの中央に寄せてください"),
     "dark": ("照明が暗い", "本に照明を当ててください"),
+}
+COVER_SIDES = ("front", "back")
+COVER_THUMB_WIDTH = 240
+COVER_MAX_WIDTH = 1600
+REGISTER_PREFIX = ".register-"
+TRASH_DIR = ".trash"
+META_FIELD_MAX = 200
+REGISTER_MESSAGES = {
+    "front": "表紙をカメラに見せてください",
+    "back": "本を裏返して、裏表紙をカメラに見せてください",
+    "lookup": "書誌を調べています",
+    "needs_input": "書名を確かめてください",
+    "done": "登録しました",
 }
 SHUTDOWN_STOP_TIMEOUT = 30
 PAGENUM_JOIN_TIMEOUT = 20
@@ -1022,6 +1039,15 @@ class Book:
         total = self.meta.get("total_pages")
         return total if type(total) is int and total >= 1 else None
 
+    def text(self, key):
+        value = self.meta.get(key)
+        return value if isinstance(value, str) and value else None
+
+    def cover_url(self, side):
+        """表紙・裏表紙の URL（画像がなければ None）。画像が変わると URL も変わる。"""
+        stamp = mtime(self.path / "cover" / f"{side}.jpg")
+        return f"/api/cover?book={self.path.name}&side={side}&v={stamp}" if stamp is not None else None
+
     def shelf_item(self, active_session):
         numbers = {(page["numbering"], page["number"]) for page in self.derived["pages"]
                    if page["label"] is not None}
@@ -1042,6 +1068,8 @@ class Book:
         )
         return {
             "id": self.path.name, "title": self.title, "total_pages": self.total,
+            "author": self.text("author"), "isbn": self.text("isbn"), "created_at": self.meta.get("created_at"),
+            "cover": self.cover_url("front"),
             "bookmark": self.derived["bookmark"], "last_read": last_read, "pages": pages,
             "percent": min(100, round(100 * pages / self.total)) if self.total else None,
             "has_shots": has_shots, "unread": unread,
@@ -1147,6 +1175,7 @@ class Reading:
     hold_failure: str | None = None
     final: dict | None = None
     unplaced: list = field(default_factory=list)
+    side: str | None = None
 
     def __post_init__(self):
         if self.kind is None:
@@ -1162,6 +1191,34 @@ class Reading:
         with self.status_lock:
             status = self.scanner.status()
             return status, attention_notice(status)
+
+
+@dataclass
+class Registration:
+    """表紙で本を登録している途中の状態。作業は books/.register-<乱数>/ に置く。"""
+    token: str
+    work: Path
+    book: str | None
+    guard: object
+    stage: str = "front"
+    message: str = ""
+    reading: Reading | None = None
+    meta: dict = field(default_factory=dict)
+    confident: dict = field(default_factory=dict)
+    uncertain: list = field(default_factory=list)
+    source: str | None = None
+    error: str | None = None
+    result: dict | None = None
+    generation: int = 0
+    version: dict = field(default_factory=lambda: {"front": 0, "back": 0})
+    lock: object = field(default_factory=threading.RLock)
+
+
+def _send_to_trash(path):
+    """OS のごみ箱へ送る（テストでは差し替える）。"""
+    import send2trash
+
+    send2trash.send2trash(str(path))
 
 
 NO_SEND_REASON = "裏の処理をしない設定（--no-process）なので、ページ番号は読みません"
@@ -1206,12 +1263,17 @@ class App:
         self.retake_lock = threading.Lock()
         self.raw_cache = {}
         self.raw_cache_lock = threading.Lock()
+        # 表紙で本を登録している途中の状態（Registration）と、ごみ箱に移した本（元に戻す札 -> 移した先）。
+        self.registration = None
+        self.trashed = {}
         self.error = None
         if book is not None:
             path = self.path(book, must_exist=False)
             path.mkdir(parents=True, exist_ok=True)
             if not self.is_book(path):
                 write_json(path / "book.json", {"title": book, "total_pages": None, "created_at": timestamp()})
+        # 前の回で .trash に残ったものは、起動のときに OS のごみ箱へ送る。
+        self._empty_trash()
 
     def path(self, book, *, must_exist=True):
         if not isinstance(book, str) or not cli.BOOK_ID_RE.fullmatch(book):
@@ -1320,6 +1382,8 @@ class App:
         elif reading.kind == "retake":
             self._requeue_changes(reading)
             self._retake_ready(reading)
+        elif reading.kind == "register":
+            self._register_ready(reading)
         else:
             self.feed(reading)
 
@@ -1615,13 +1679,42 @@ class App:
         ))
         return {"books": books, "default_id": date_id()}
 
-    def create(self, data):
-        title = data.get("title")
+    def _mkdir_dated(self):
+        """book-YYYYMMDD の本のフォルダを作る（重なれば -2, -3…）。self.mutations の中で呼ぶ。"""
+        stem = date_id()
+        suffix = 1
+        while True:
+            path = self.root / (stem if suffix == 1 else f"{stem}-{suffix}")
+            try:
+                path.mkdir()
+                return path
+            except FileExistsError:
+                suffix += 1
+
+    @staticmethod
+    def _clean_title(title):
         if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
             raise ValueError("書名は 1〜200 文字で入力してください")
-        total = data.get("total_pages")
+        return title.strip()
+
+    @staticmethod
+    def _clean_total(total):
         if total is not None and (type(total) is not int or total < 1):
             raise ValueError("総ページ数は 1 以上の整数で入力してください")
+        return total
+
+    @staticmethod
+    def _clean_field(value, label):
+        if value is None:
+            return ""
+        if not isinstance(value, str) or len(value.strip()) > META_FIELD_MAX:
+            raise ValueError(f"{label}は {META_FIELD_MAX} 文字以内で入力してください")
+        return value.strip()
+
+    def create(self, data):
+        title = data.get("title")
+        self._clean_title(title)
+        total = self._clean_total(data.get("total_pages"))
         with self.mutations:
             self.root.mkdir(parents=True, exist_ok=True)
             if "id" in data:
@@ -1631,16 +1724,7 @@ class App:
                 except FileExistsError:
                     raise ValueError("その ID は既に使われています") from None
             else:
-                stem = date_id()
-                suffix = 1
-                while True:
-                    name = stem if suffix == 1 else f"{stem}-{suffix}"
-                    path = self.root / name
-                    try:
-                        path.mkdir()
-                        break
-                    except FileExistsError:
-                        suffix += 1
+                path = self._mkdir_dated()
             try:
                 write_json(path / "book.json", {"title": title.strip(), "total_pages": total,
                                                "created_at": timestamp()})
@@ -1702,6 +1786,8 @@ class App:
                 raise ValueError("前の読書を止めています")
             if self.active is not None:
                 raise ValueError("読書中の本があります")
+            if self._registering():
+                raise ValueError("本の登録の途中です")
             path = self.path(id)
             book = self.book(id)
             guard = capture.book_lock(path)
@@ -1775,11 +1861,12 @@ class App:
 
     def reading_status(self):
         active = self.active
-        if active is None:
-            return {"phase": "shelf", "book": None, "session": None, "mode": None, "scanner": None,
+        if active is None or active.kind == "register":
+            return {"phase": "shelf" if active is None else "register", "book": None, "session": None, "mode": None, "scanner": None,
                     "attention": None, "today_pages": 0, "state": None, "count": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
-                    "processing": None, "kind": None, "target": None, "armed": None,
+                    "processing": None, "kind": None if active is None else "register", "target": None,
+                    "armed": None if active is None else getattr(active.detector, "armed", None),
                     "result": self.last_capture}
         status, attention = active.status()
         session = active.scanner.session
@@ -1798,6 +1885,603 @@ class App:
             "result": active.snapshot() or None,
             "armed": getattr(active.detector, "armed", None) if active.kind in CAPTURE_KINDS else None,
         }
+
+    # ---- 表紙で本を登録する ----
+
+    def _registering(self):
+        """登録の途中（done 以外）か。"""
+        reg = self.registration
+        return reg is not None and reg.stage != "done"
+
+    def _open_registration(self):
+        if not self._registering():
+            raise ValueError("本の登録の途中ではありません")
+        return self.registration
+
+    def register_start(self, data):
+        """表紙（と裏表紙）を撮って本を登録し始める。book を渡すと、その本の表紙だけを撮り直す。"""
+        book = data.get("book")
+        with self.mutations:
+            if self.finished.is_set():
+                raise ValueError("画面を終了しています")
+            if self.stopping:
+                raise ValueError("前の読書を止めています")
+            if self.active is not None:
+                raise ValueError("読書中の本があります")
+            if self._registering():
+                raise ValueError("本の登録の途中です")
+            work = self.root / f"{REGISTER_PREFIX}{secrets.token_hex(4)}"
+            if book is not None:
+                path = self.path(book)
+                work.mkdir(parents=True)
+                guard = capture.book_lock(path)
+            else:
+                guard = capture.book_lock(work)
+            try:
+                guard.__enter__()
+            except BaseException:
+                shutil.rmtree(work, ignore_errors=True)
+                raise
+            reg = Registration(secrets.token_hex(4), work, book, guard)
+            try:
+                self._register_capture(reg, "front")
+            except BaseException:
+                self._register_release(reg)
+                shutil.rmtree(work, ignore_errors=True)
+                raise
+            self.registration = reg
+            return self._register_status()
+
+    def _register_capture(self, reg, side):
+        """side の画像を 1 枚撮るスキャナーを始める。self.mutations の中で呼ぶ。"""
+        shot_dir = reg.work / f"shot-{side}"
+        shutil.rmtree(shot_dir, ignore_errors=True)
+        config = detect.load_config(self.config)
+        # 場面に入ったときに置かれているものは撮らず、動きを見てから止まったものを撮る（8-57）。
+        detector = ArmedDetector(detect.Detector(config))
+        scanner = scan.Scanner(shot_dir, record=False, sound=False, mode="batch", pagenum=False)
+        reading = Reading(reg.work.name, "", "batch", scanner, nullcontext(), kind="register",
+                          detector=detector, side=side)
+        self.active = reading
+        try:
+            self.camera.open(self.finished)
+            reading.thread = threading.Thread(target=self._run_scanner, args=(reading, detector, config))
+            reading.reading_started = time.perf_counter()
+            reading.thread.start()
+        except BaseException:
+            self.active = None
+            raise
+        with reg.lock:
+            reg.reading = reading
+            reg.stage = side
+            reg.message = REGISTER_MESSAGES[side]
+
+    def _register_ready(self, reading):
+        scanner = reading.scanner
+        if reading.finishing:
+            return
+        with scanner.changed:
+            ready = len(scanner.shots) >= 1 and not scanner.pending
+        if not ready:
+            return
+        reading.finishing = True
+        threading.Thread(target=self._register_shot_done, args=(reading,), daemon=True).start()
+
+    def _register_halt(self, reading):
+        """登録の撮影のスキャナーを止め、カメラを空ける。self.mutations の中で呼ぶ。"""
+        scanner = reading.scanner
+        self.stopping = True
+        try:
+            scanner.stop("register")
+            if not scanner.done.wait(60):
+                raise RuntimeError(_SAVE_UNFINISHED)
+            if reading.thread is not None:
+                reading.thread.join()
+            scanner._close_pagenum()
+        finally:
+            thread = reading.thread
+            if scanner.done.is_set() and thread is not None and not thread.is_alive():
+                if self.active is reading:
+                    self.active = None
+                self.stopping = False
+
+    def _register_shot_done(self, reading):
+        """1 枚撮れたら、別のスレッドで止め、切り出して、次の段へ進む。"""
+        reg = self.registration
+        try:
+            if not self.mutations.acquire(timeout=60):
+                self.warnings.append("本の登録の撮影を止められませんでした")
+                return
+            try:
+                if reg is None or self.active is not reading or reg.reading is not reading:
+                    return
+                self._register_halt(reading)
+                self._register_store(reg, reading)
+            finally:
+                self.mutations.release()
+        except Exception as exc:
+            if reg is not None:
+                reg.error = f"撮影を完了できませんでした（{cli.safe_message(exc)}）"
+
+    @staticmethod
+    def _crop_cover(image):
+        """紙の範囲が見つかり、表紙らしい大きさと形のときだけ切り出す。"""
+        try:
+            x0, y0, x1, y1 = correct.find_page_regions(image)["paper"]
+        except Exception:
+            return image
+        height, width = image.shape[:2]
+        w, h = x1 - x0, y1 - y0
+        if w <= 0 or h <= 0 or w * h < 0.35 * width * height or not 0.4 <= w / h <= 1.3:
+            return image
+        return image[y0:y1, x0:x1]
+
+    def _register_store(self, reg, reading):
+        """撮れた画像を cover/<side>.jpg に置き、次の段（裏表紙、書誌の検索、表紙の差し替え）へ進む。"""
+        side = reading.side
+        shot = next(iter(sorted(reading.scanner.raw_dir.glob("[0-9][0-9][0-9][0-9].jpg"))), None)
+        image = None
+        if shot is not None:
+            data = np.fromfile(shot, dtype=np.uint8)
+            image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        if image is None:
+            reg.error = "撮影画像を読めませんでした。もう一度撮ります"
+            self._register_capture(reg, side)
+            return
+        cover = reg.work / "cover"
+        cover.mkdir(exist_ok=True)
+        (cover / f"{side}.jpg").write_bytes(scan.jpeg_bytes(self._crop_cover(image), 92))
+        shutil.rmtree(reg.work / f"shot-{side}", ignore_errors=True)
+        with reg.lock:
+            reg.version[side] += 1
+            reg.error = None
+        if reg.book is not None:
+            self._register_replace_cover(reg)
+        elif not (cover / "front.jpg").is_file():
+            self._register_capture(reg, "front")
+        elif not (cover / "back.jpg").is_file():
+            self._register_capture(reg, "back")
+        else:
+            self._register_start_lookup(reg)
+
+    def _register_start_lookup(self, reg):
+        with reg.lock:
+            reg.stage = "lookup"
+            reg.message = REGISTER_MESSAGES["lookup"]
+            reg.reading = None
+            generation = reg.generation
+        threading.Thread(target=self._register_lookup, args=(reg, generation), daemon=True).start()
+
+    def _register_lookup(self, reg, generation):
+        """バーコード、NDL サーチ、必要なら Haiku の順に書誌を調べる。"""
+        found, meta, confident, isbn, error = None, {}, {}, None, None
+        try:
+            images = {side: (reg.work / "cover" / f"{side}.jpg").read_bytes() for side in COVER_SIDES}
+            # 外へ出す前に、まず手元（OpenCV）でバーコードを読む。
+            for side in ("back", "front"):
+                isbn = bookinfo.read_isbn(bookinfo.decode_image(images[side]))
+                if isbn:
+                    break
+            found = bookinfo.lookup_ndl(isbn) if isbn else None
+            if found is None and not self.no_process:
+                try:
+                    read = bookinfo.read_cover(images["front"], images["back"],
+                                               usage_path=reg.work / "usage.jsonl")
+                except Exception as exc:
+                    error = f"表紙の文字を読み取れませんでした（{cli.safe_message(exc)}）"
+                else:
+                    meta = {key: read[key] for key in ("title", "author", "publisher")}
+                    confident = read["confident"]
+                    if isbn is None and bookinfo.is_book_isbn(read["isbn"]):
+                        isbn = read["isbn"]
+                        found = bookinfo.lookup_ndl(isbn)
+        except Exception as exc:
+            error = f"書誌を調べられませんでした（{cli.safe_message(exc)}）"
+        with self.mutations:
+            if self.registration is not reg or reg.generation != generation:
+                return
+            try:
+                if found is not None:
+                    self._register_finish(reg, found, "ndl", [])
+                    return
+                meta = {"title": meta.get("title", ""), "author": meta.get("author", ""),
+                        "publisher": meta.get("publisher", ""), "isbn": isbn or "", "total_pages": None}
+                uncertain = [key for key in ("title", "author", "publisher")
+                             if not meta[key] or not confident.get(key)]
+                if meta["title"] and "title" not in uncertain:
+                    self._register_finish(reg, meta, "haiku", uncertain)
+                    return
+                if error is None:
+                    if self.no_process:
+                        error = "画像を送らない設定（--no-process）なので、書名を入力してください"
+                    elif isbn:
+                        error = "国立国会図書館サーチに見つかりませんでした。書名を入力してください"
+                with reg.lock:
+                    reg.meta, reg.confident, reg.error = meta, confident, error
+                    reg.uncertain, reg.source = uncertain, "haiku" if meta["title"] else "manual"
+                    reg.stage, reg.message = "needs_input", REGISTER_MESSAGES["needs_input"]
+            except Exception as exc:
+                with reg.lock:
+                    reg.error = f"本を登録できませんでした（{cli.safe_message(exc)}）"
+                    reg.stage, reg.message = "needs_input", REGISTER_MESSAGES["needs_input"]
+
+    def _register_release(self, reg):
+        guard, reg.guard = reg.guard, None
+        if guard is not None:
+            guard.__exit__(None, None, None)
+
+    def _register_finish(self, reg, meta, source, uncertain):
+        """作業の表紙を新しい本のフォルダに置き、book.json を書く。self.mutations の中で呼ぶ。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self._mkdir_dated()
+        try:
+            shutil.copytree(reg.work / "cover", path / "cover")
+            usage = reg.work / "usage.jsonl"
+            if usage.is_file():
+                shutil.copyfile(usage, path / "usage.jsonl")
+            taken = timestamp()
+            write_json(path / "book.json", {
+                "title": meta["title"].strip(), "author": meta.get("author") or "",
+                "publisher": meta.get("publisher") or "", "isbn": meta.get("isbn") or "",
+                "total_pages": meta.get("total_pages"), "created_at": taken,
+                "cover": {"front": "cover/front.jpg", "back": "cover/back.jpg", "taken_at": taken},
+                "metadata_source": source, "uncertain": list(uncertain),
+            })
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        # 作業フォルダの scan.lock を外してから、フォルダごと消す。
+        self._register_release(reg)
+        shutil.rmtree(reg.work, ignore_errors=True)
+        with reg.lock:
+            reg.meta = {key: meta.get(key) for key in ("title", "author", "publisher", "isbn", "total_pages")}
+            reg.uncertain, reg.source = list(uncertain), source
+            reg.result = {"id": path.name}
+            reg.stage, reg.message, reg.error = "done", REGISTER_MESSAGES["done"], None
+
+    def _register_replace_cover(self, reg):
+        """既存の本の表紙を撮り直した画像で置き換える（前の画像は cover/_replaced/ に残す）。"""
+        path = self.path(reg.book)
+        cover = path / "cover"
+        cover.mkdir(exist_ok=True)
+        old = cover / "front.jpg"
+        if old.is_file():
+            archive = cover / "_replaced"
+            archive.mkdir(exist_ok=True)
+            old.replace(archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg")
+        shutil.copyfile(reg.work / "cover" / "front.jpg", old)
+        meta = read_json(path / "book.json", {})
+        row = meta.get("cover") if isinstance(meta.get("cover"), dict) else {}
+        row = {**row, "front": "cover/front.jpg", "taken_at": timestamp()}
+        if (cover / "back.jpg").is_file():
+            row["back"] = "cover/back.jpg"
+        write_json(path / "book.json", {**meta, "cover": row})
+        self._register_release(reg)
+        shutil.rmtree(reg.work, ignore_errors=True)
+        with reg.lock:
+            reg.result = {"id": reg.book}
+            reg.stage, reg.message = "done", REGISTER_MESSAGES["done"]
+
+    def _register_status(self):
+        reg = self.registration
+        if reg is None:
+            return {"active": False, "stage": None}
+        with reg.lock:
+            images = {side: (f"/api/register/image?side={side}&v={reg.version[side]}"
+                             if reg.version[side] and reg.stage != "done" else None) for side in COVER_SIDES}
+            reading = reg.reading
+            scanner_error = reading.scanner.error if reading is not None else None
+            return {
+                "active": reg.stage != "done", "stage": reg.stage, "message": reg.message,
+                "mode": "cover" if reg.book else "new", "book": reg.book, "images": images,
+                "isbn": reg.meta.get("isbn") or None, "meta": dict(reg.meta),
+                "confident": dict(reg.confident), "uncertain": list(reg.uncertain), "source": reg.source,
+                "error": (cli.safe_message(scanner_error) if scanner_error is not None else reg.error),
+                "result": reg.result, "camera": self.camera.state, "no_process": self.no_process,
+                "armed": getattr(reading.detector, "armed", None) if reading is not None else None,
+            }
+
+    def register_status(self):
+        return self._register_status()
+
+    def register_retake(self, data):
+        side = data.get("side")
+        if side not in COVER_SIDES:
+            raise ValueError("side は front か back にしてください")
+        with self.mutations:
+            reg = self._open_registration()
+            if reg.book is not None and side != "front":
+                raise ValueError("既存の本では表紙だけ撮り直せます")
+            with reg.lock:
+                # 書誌を調べている途中なら、その結果は捨てる。
+                reg.generation += 1
+                reg.error = None
+                reg.meta, reg.confident, reg.uncertain = {}, {}, []
+                reg.version[side] += 1
+            active = self.active
+            if active is not None and active.kind == "register":
+                self._register_halt(active)
+            (reg.work / "cover" / f"{side}.jpg").unlink(missing_ok=True)
+            self._register_capture(reg, side)
+            return self._register_status()
+
+    def register_confirm(self, data):
+        """書名が分からなかった本を、利用者が入れた書誌で登録する。"""
+        title = self._clean_title(data.get("title"))
+        meta = {
+            "title": title, "author": self._clean_field(data.get("author"), "著者"),
+            "publisher": self._clean_field(data.get("publisher"), "出版社"),
+            "isbn": self._clean_field(data.get("isbn"), "ISBN"),
+            "total_pages": self._clean_total(data.get("total_pages")),
+        }
+        with self.mutations:
+            reg = self._open_registration()
+            if reg.stage != "needs_input":
+                raise ValueError("書名を入力する段ではありません")
+            if not meta["isbn"]:
+                meta["isbn"] = reg.meta.get("isbn") or ""
+            self._register_finish(reg, meta, "manual", [])
+            return self._register_status()
+
+    def register_cancel(self, *, quiet=False, timeout=None):
+        """登録を取り消す（作業のフォルダを消し、撮影を止める）。"""
+        if not self.mutations.acquire(timeout=-1 if timeout is None else timeout):
+            raise RuntimeError(_SAVE_UNFINISHED)
+        try:
+            reg = self.registration
+            if reg is None or reg.stage == "done":
+                self.registration = None
+                if quiet:
+                    return {"active": False, "stage": None}
+                raise ValueError("本の登録の途中ではありません")
+            with reg.lock:
+                reg.generation += 1
+            active = self.active
+            try:
+                if active is not None and active.kind == "register":
+                    self._register_halt(active)
+            finally:
+                self._register_release(reg)
+                shutil.rmtree(reg.work, ignore_errors=True)
+                self.registration = None
+        finally:
+            self.mutations.release()
+        return {"active": False, "stage": None}
+
+    def register_image(self, side, size=None):
+        """作業中の表紙の縮小画像（JPEG）。なければ None。"""
+        reg = self.registration
+        if reg is None or side not in COVER_SIDES or reg.stage == "done":
+            return None
+        return self._scaled_jpeg(reg.work / "cover" / f"{side}.jpg", size or RAW_THUMB_WIDTH, None)
+
+    def _scaled_jpeg(self, file, width, key):
+        """画像を幅 width 以下の JPEG にする（拡大はしない）。key があれば、ファイルが変わるまで覚える。"""
+        try:
+            stat = file.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+            if key is not None:
+                with self.raw_cache_lock:
+                    cached = self.raw_cache.get(key)
+                if cached is not None and cached[0] == signature:
+                    return cached[1]
+            data = np.fromfile(file, dtype=np.uint8)
+            image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+            if image is None:
+                return None
+            height, original = image.shape[:2]
+            if width < original:
+                image = cv2.resize(image, (width, max(1, round(width * height / original))),
+                                   interpolation=cv2.INTER_AREA)
+            body = scan.jpeg_bytes(image, 85)
+        except (OSError, cv2.error):
+            return None
+        if key is not None:
+            with self.raw_cache_lock:
+                self.raw_cache.pop(key, None)
+                self.raw_cache[key] = (signature, body)
+                while len(self.raw_cache) > RAW_THUMB_CACHE_SIZE:
+                    del self.raw_cache[next(iter(self.raw_cache))]
+        return body
+
+    def cover_image(self, id, side, size=None):
+        """本の表紙・裏表紙の縮小画像（JPEG）。なければ None。パスは本のフォルダの中だけ読む。"""
+        if side not in COVER_SIDES:
+            return None
+        try:
+            book = self.path(id)
+            root = book.resolve(strict=True)
+            file = (root / "cover" / f"{side}.jpg").resolve(strict=True)
+        except (ValueError, OSError, RuntimeError):
+            return None
+        if not file.is_relative_to(root) or not file.is_file():
+            return None
+        width = COVER_THUMB_WIDTH if size is None else size
+        return self._scaled_jpeg(file, width, ("cover", id, side, width))
+
+    # ---- 本の詳細、修正、削除 ----
+
+    @staticmethod
+    def _folder_bytes(path):
+        total = 0
+        for base, _dirs, files in os.walk(path):
+            for name in files:
+                with suppress(OSError):
+                    file = Path(base) / name
+                    if not file.is_symlink():
+                        total += file.stat().st_size
+        return total
+
+    @staticmethod
+    def _shot_count(path):
+        raw = path / "raw"
+        if not raw.is_dir():
+            return 0
+        return sum(1 for file in raw.glob("*.jpg") if scan.SHOT_NAME.fullmatch(file.name))
+
+    def _busy_reason(self, id):
+        """その本を削除・改名できない理由。できるなら None。"""
+        active = self.active
+        if active is not None and active.id == id:
+            return "読書中・撮影中の本は変えられません"
+        reg = self.registration
+        if reg is not None and reg.stage != "done" and reg.book == id:
+            return "表紙を撮り直している本は変えられません"
+        with self.processors_lock:
+            processor = self.processors.get(id)
+        if processor is not None:
+            status = processor.status()
+            if status["running"] or status["queued"] or processor.full:
+                return "裏の処理が動いているか待っている本は変えられません"
+        if (self.root / id / "scan.lock").exists():
+            return "撮影の途中の本は変えられません（scan.lock）"
+        return None
+
+    def book_info(self, id):
+        path = self.path(id)
+        book = self.book(id)
+        active = self.active
+        session = active.scanner.session if active and active.id == id else None
+        item = book.shelf_item(session)
+        item["processing"] = self.processing(id)
+        shots = self._shot_count(path)
+        reason = self._busy_reason(id)
+        uncertain = book.meta.get("uncertain")
+        return {
+            **item,
+            "publisher": book.text("publisher"),
+            "metadata_source": book.meta.get("metadata_source"),
+            "uncertain": [name for name in uncertain if isinstance(name, str)] if isinstance(uncertain, list) else [],
+            "covers": {side: book.cover_url(side) for side in COVER_SIDES},
+            "has_pdf": (path / "pdf" / "book.pdf").is_file(),
+            "has_markdown": (path / "md" / "book.md").is_file(),
+            "shot_count": shots,
+            "size_bytes": self._folder_bytes(path),
+            "deletable": reason is None, "delete_reason": reason,
+            "renamable": reason is None and shots == 0,
+        }
+
+    def book_update(self, data):
+        id = data.get("book")
+        changes = {}
+        if "title" in data:
+            changes["title"] = self._clean_title(data["title"])
+        for key, label in (("author", "著者"), ("publisher", "出版社")):
+            if key in data:
+                changes[key] = self._clean_field(data[key], label)
+        if "total_pages" in data:
+            changes["total_pages"] = self._clean_total(data["total_pages"])
+        with self.mutations:
+            path = self.path(id)
+            meta = read_json(path / "book.json", {})
+            uncertain = meta.get("uncertain")
+            uncertain = ([name for name in uncertain if isinstance(name, str) and name not in changes]
+                         if isinstance(uncertain, list) else [])
+            meta = {**meta, **changes, "uncertain": uncertain}
+            write_json(path / "book.json", meta)
+        return {"book": id, "uncertain": uncertain, **{key: meta.get(key) for key in changes}}
+
+    def book_rename(self, data):
+        id, new = data.get("book"), data.get("new_id")
+        with self.mutations:
+            path = self.path(id)
+            target = self.path(new, must_exist=False)
+            reason = self._busy_reason(id)
+            if reason is not None:
+                raise ValueError(reason)
+            if self._shot_count(path):
+                raise ValueError("撮影画像のある本の ID は変えられません")
+            if target.exists():
+                raise ValueError("その ID は既に使われています")
+            path.rename(target)
+            self._forget_book(id, new)
+        return {"id": new}
+
+    def _forget_book(self, id, new=None):
+        """本の ID が消えた（または変わった）ので、覚えている参照を片付ける。"""
+        with self.processors_lock:
+            processor = self.processors.pop(id, None)
+        if processor is not None:
+            processor.close(5)
+        session = self.current_sessions.pop(id, None)
+        if self.last_book == id:
+            self.last_book = new
+        if self.preferred == id:
+            self.preferred = new
+        if new is not None and session is not None:
+            self.current_sessions[new] = session
+        with self.raw_cache_lock:
+            for key in [key for key in self.raw_cache if id in key]:
+                del self.raw_cache[key]
+
+    def book_delete(self, data):
+        id, mode = data.get("book"), data.get("mode")
+        if mode not in ("trash", "permanent"):
+            raise ValueError("mode は trash か permanent にしてください")
+        with self.mutations:
+            path = self.path(id)
+            reason = self._busy_reason(id)
+            if reason is not None:
+                raise ValueError(reason)
+            if mode == "permanent":
+                confirm = data.get("confirm_title")
+                if not isinstance(confirm, str) or confirm.strip() != self.book(id).title:
+                    raise ValueError("書名が一致しないので、完全には削除しません")
+            guard = capture.book_lock(path)
+            try:
+                guard.__enter__()
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from None
+            undo = None
+            try:
+                if mode == "trash":
+                    trash = self.root / TRASH_DIR
+                    trash.mkdir(exist_ok=True)
+                    destination = trash / f"{id}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+                    path.rename(destination)
+                    # 移した先に撮影のロックを持ち越さない（元に戻したとき使用中に見えないように）。
+                    (destination / "scan.lock").unlink(missing_ok=True)
+                    undo = secrets.token_urlsafe(8)
+                    self.trashed[undo] = (id, destination)
+                else:
+                    shutil.rmtree(path)
+            finally:
+                guard.__exit__(None, None, None)
+            self._forget_book(id)
+        return {"book": id, "mode": mode, "undo": undo}
+
+    def book_restore(self, data):
+        token = data.get("undo")
+        with self.mutations:
+            entry = self.trashed.get(token) if isinstance(token, str) else None
+            if entry is None or not entry[1].is_dir():
+                raise ValueError("元に戻せる本がありません")
+            id, source = entry
+            target = self.path(id, must_exist=False)
+            if target.exists():
+                raise ValueError("同じ ID の本が既にあるので、元に戻せません")
+            source.rename(target)
+            del self.trashed[token]
+        return {"id": id}
+
+    def _empty_trash(self):
+        """.trash に移した本を OS のごみ箱に送る。送れなければ .trash に残し、警告に出す。"""
+        trash = self.root / TRASH_DIR
+        if not trash.is_dir():
+            return
+        failed = 0
+        for entry in sorted(trash.iterdir()):
+            try:
+                _send_to_trash(entry)
+            except Exception:
+                failed += 1
+        self.trashed = {token: row for token, row in self.trashed.items() if row[1].exists()}
+        if failed:
+            self.warnings.append(f"削除した本 {failed} 冊を OS のごみ箱に送れませんでした。"
+                                 f"本棚の {TRASH_DIR} フォルダに残っています")
+        else:
+            with suppress(OSError):
+                trash.rmdir()
 
     def review(self, id):
         data = self.book(id).review_data()
@@ -1979,6 +2663,11 @@ class App:
             if allow_idle:
                 return None
             raise ValueError("読書中の本がありません")
+        if reading.kind == "register":
+            if allow_idle:
+                self._register_halt(reading)
+                return None
+            raise ValueError("本の登録の途中です。登録を取り消してください")
         scanner = reading.scanner
         path = scanner.book_dir
         self.stopping = True
@@ -2062,6 +2751,11 @@ class App:
         # 開きかけのセッションは quit を見てロックを解放する。保存が戻らなければロックは残す。
         capturing = self.active is not None and self.active.kind in CAPTURE_KINDS
         try:
+            if self.registration is not None:
+                self.register_cancel(quiet=True, timeout=SHUTDOWN_STOP_TIMEOUT)
+        except Exception as exc:
+            self.warnings.append(f"本の登録を取り消せませんでした（{cli.safe_message(exc)}）")
+        try:
             self.stop(self.stopped_by, allow_idle=True, timeout=SHUTDOWN_STOP_TIMEOUT)
         except RuntimeError as exc:
             if str(exc) != _SAVE_UNFINISHED:
@@ -2075,6 +2769,7 @@ class App:
                 self.close_processors()
             finally:
                 self.camera.close()
+                self._empty_trash()
 
     def _wait_pagenum(self, timeout=None):
         """撮り直した見開きのページ番号の読み取り（llm の CLI の子プロセス）を、期限つきで待つ。"""
@@ -2199,6 +2894,25 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 item = app.book(book)
                 self._json(200, {**item.page_map(app.current_sessions.get(book)),
                                  "processing": app.processing(book)})
+            elif path == "/api/book/info":
+                self._json(200, app.book_info(book))
+            elif path == "/api/register":
+                self._json(200, app.register_status())
+            elif path in {"/api/register/image", "/api/cover"}:
+                side = query.get("side", [None])[0]
+                text = query.get("size", [None])[0]
+                try:
+                    size = None if text is None else int(text)
+                    if size is not None and not 16 <= size <= COVER_MAX_WIDTH:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"size は 16 以上 {COVER_MAX_WIDTH} 以下の整数にしてください") from None
+                image = (app.register_image(side, size) if path == "/api/register/image"
+                         else app.cover_image(book, side, size))
+                if image is None:
+                    self.send_error(404)
+                else:
+                    self._send(200, "image/jpeg", image, {"X-Content-Type-Options": "nosniff"})
             elif path == "/api/close":
                 self._json(200, app.close_data(book, query.get("session", [None])[0]))
             elif path == "/api/review":
@@ -2288,6 +3002,22 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.start_capture(data)
             elif path == "/api/capture/stop":
                 result = app.capture_stop()
+            elif path == "/api/register/start":
+                result = app.register_start(data)
+            elif path == "/api/register/retake":
+                result = app.register_retake(data)
+            elif path == "/api/register/confirm":
+                result = app.register_confirm(data)
+            elif path == "/api/register/cancel":
+                result = app.register_cancel()
+            elif path == "/api/book/update":
+                result = app.book_update(data)
+            elif path == "/api/book/rename":
+                result = app.book_rename(data)
+            elif path == "/api/book/delete":
+                result = app.book_delete(data)
+            elif path == "/api/book/restore":
+                result = app.book_restore(data)
             elif path == "/api/close/done":
                 result = app.close_done(data.get("book"), data.get("session"))
             elif path == "/api/review/decide":

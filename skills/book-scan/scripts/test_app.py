@@ -2910,3 +2910,417 @@ def test_no_process_sends_no_page_bands(tmp_path, monkeypatch):
     assert calls == [] and all(isinstance(r, app.NoSendReader) for r in reads)
     assert reads and not any(w == app.SCANNER_UNAVAILABLE_WARNING for w in library.warnings)
     library.quit("test")
+
+
+# ---- 表紙で本を登録する、本の詳細、削除 ----
+
+import bookinfo  # noqa: E402
+
+ISBN_FOR_TEST = "9784297130596"
+NDL_BOOK = {"title": "入門 Python", "author": "山田 太郎", "publisher": "技術出版", "total_pages": 245,
+            "isbn": ISBN_FOR_TEST, "source": "ndl"}
+COVER_SCRIPT = (FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True))
+
+
+def plain_detector(*decisions):
+    # 登録の撮影は、この検知器を ArmedDetector で包んで使う。
+    return lambda config: FakeDetector(itertools.chain(decisions, itertools.repeat(FakeDecision("ready"))))
+
+
+def fail_call(name):
+    raise AssertionError(f"{name} を呼ぶはずがない")
+
+
+@pytest.fixture
+def register_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(detect, "load_config", lambda p: FakeConfig())
+    monkeypatch.setattr(detect, "downscale", downscale)
+    monkeypatch.setattr(detect, "Detector", plain_detector(*COVER_SCRIPT))
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: None)
+    monkeypatch.setattr(bookinfo, "lookup_ndl", lambda isbn, **kw: fail_call("NDL"))
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: fail_call("Haiku"))
+    libraries = []
+
+    def make(**kwargs):
+        library = app.App(tmp_path, record=False, camera_factory=camera_factory(FakeCamera()), **kwargs)
+        libraries.append(library)
+        return library
+
+    yield tmp_path, make
+    for library in libraries:
+        library.quit("test")
+        library.shutdown()
+
+
+def stage(library):
+    return library.register_status()["stage"]
+
+
+def wait_stage(library, name):
+    wait_until(lambda: stage(library) == name)
+    return library.register_status()
+
+
+def test_register_with_barcode_and_ndl(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+    looked = []
+    monkeypatch.setattr(bookinfo, "lookup_ndl", lambda isbn, **kw: looked.append(isbn) or dict(NDL_BOOK))
+    started = library.register_start({})
+    assert started["stage"] == "front" and started["mode"] == "new"
+    work = next(root.glob(".register-*"))
+    assert (work / "scan.lock").exists()
+    # 撮影中は、読書も 2 つ目の登録も始められず、映像は /preview.jpg の元（scanner.preview）にある。
+    with pytest.raises(ValueError, match="読書中|登録"):
+        library.register_start({})
+    wait_stage(library, "back")
+    assert library.register_image("front") and library.register_image("back") is None
+    status = wait_stage(library, "done")
+    assert status["result"]["id"] == date_id_today() and not list(root.glob(".register-*"))
+    assert looked == [ISBN_FOR_TEST]
+    path = root / status["result"]["id"]
+    meta = app.read_json(path / "book.json", {})
+    assert meta["title"] == "入門 Python" and meta["isbn"] == ISBN_FOR_TEST and meta["total_pages"] == 245
+    assert meta["metadata_source"] == "ndl" and meta["uncertain"] == [] and meta["cover"]["front"] == "cover/front.jpg"
+    assert capture_image(path / "cover" / "front.jpg") is not None and (path / "cover" / "back.jpg").is_file()
+    assert library.active is None and not (path / "scan.lock").exists()
+    item = library.shelf()["books"][0]
+    assert item["id"] == path.name and item["author"] == "山田 太郎" and item["isbn"] == ISBN_FOR_TEST
+    assert item["cover"].startswith(f"/api/cover?book={path.name}&side=front")
+    assert library.book(path.name).total == 245
+    assert library.cover_image(path.name, "front") and library.cover_image(path.name, "back", 32)
+    # 同じ日にもう 1 冊登録すると -2 になる。
+    library.register_start({})
+    assert wait_stage(library, "done")["result"]["id"] == date_id_today() + "-2"
+
+
+def date_id_today():
+    return app.date_id()
+
+
+def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    calls = []
+
+    def read_cover(front, back, **kwargs):
+        calls.append((front[:2], back[:2], kwargs["usage_path"].name))
+        return {"title": "あやしい題", "author": "", "publisher": "", "isbn": "",
+                "confident": {"title": False, "author": False, "publisher": False}}
+
+    monkeypatch.setattr(bookinfo, "read_cover", read_cover)
+    library.register_start({})
+    status = wait_stage(library, "needs_input")
+    assert calls == [(b"\xff\xd8", b"\xff\xd8", "usage.jsonl")] and status["meta"]["title"] == "あやしい題"
+    assert "title" in status["uncertain"] and status["source"] == "haiku"
+    # 裏表紙を撮り直すと、書誌をもう一度調べる。
+    library.register_retake({"side": "back"})
+    wait_until(lambda: library.registration.version["back"] == 3 and stage(library) == "needs_input")
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="書名"):
+        library.register_confirm({"title": "  "})
+    done = library.register_confirm({"title": " 確かめた題 ", "author": "著者", "total_pages": 100})
+    assert done["stage"] == "done"
+    meta = app.read_json(root / done["result"]["id"] / "book.json", {})
+    assert meta["title"] == "確かめた題" and meta["metadata_source"] == "manual" and meta["total_pages"] == 100
+    assert not list(root.glob(".register-*"))
+
+
+def test_register_haiku_confident_title_registers_with_uncertain(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: {
+        "title": "読めた題", "author": "著者？", "publisher": "", "isbn": "",
+        "confident": {"title": True, "author": False, "publisher": False}})
+    library.register_start({})
+    status = wait_stage(library, "done")
+    meta = app.read_json(root / status["result"]["id"] / "book.json", {})
+    assert meta["metadata_source"] == "haiku" and meta["uncertain"] == ["author", "publisher"]
+
+
+def test_register_ndl_miss_falls_back_to_haiku(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+    monkeypatch.setattr(bookinfo, "lookup_ndl", lambda isbn, **kw: None)
+    monkeypatch.setattr(bookinfo, "read_cover", lambda *a, **kw: {
+        "title": "", "author": "", "publisher": "", "isbn": "",
+        "confident": {"title": False, "author": False, "publisher": False}})
+    library.register_start({})
+    status = wait_stage(library, "needs_input")
+    # 読めたバーコードの ISBN は、書名が空でも残る。
+    assert status["isbn"] == ISBN_FOR_TEST and status["source"] == "manual"
+    done = library.register_confirm({"title": "手で入れた"})
+    assert app.read_json(root / done["result"]["id"] / "book.json", {})["isbn"] == ISBN_FOR_TEST
+
+
+def test_register_no_process_never_calls_haiku(register_app):
+    root, make = register_app
+    library = make(no_process=True)
+    library.register_start({})
+    status = wait_stage(library, "needs_input")
+    assert "--no-process" in status["error"] and status["no_process"]
+    assert library.register_confirm({"title": "手で入れた"})["stage"] == "done"
+
+
+def test_register_cancel_removes_work(register_app):
+    root, make = register_app
+    library = make()
+    library.register_start({})
+    work = next(root.glob(".register-*"))
+    assert library.register_cancel() == {"active": False, "stage": None}
+    assert not work.exists() and library.active is None and library.registration is None
+    with pytest.raises(ValueError, match="途中ではありません"):
+        library.register_cancel()
+    # 裏表紙の段でも取り消せる。
+    library.register_start({})
+    wait_stage(library, "back")
+    library.register_cancel()
+    assert not list(root.glob(".register-*")) and library.active is None
+    assert library.register_status() == {"active": False, "stage": None}
+    # 取り消したあとは、また始められる。
+    library.register_start({})
+    wait_stage(library, "back")
+
+
+def test_register_cover_retake_for_existing_book(register_app):
+    root, make = register_app
+    library = make()
+    library.create({"title": "既存の本", "id": "old"})
+    path = root / "old"
+    (path / "cover").mkdir()
+    capture.save_jpeg(frame(30), path / "cover" / "front.jpg")
+    app.write_json(path / "book.json", {**app.read_json(path / "book.json", {}), "author": "元の著者"})
+    library.register_start({"book": "old"})
+    assert (path / "scan.lock").exists()
+    with pytest.raises(ValueError, match="表紙だけ"):
+        library.register_retake({"side": "back"})
+    status = wait_stage(library, "done")
+    assert status["result"] == {"id": "old"} and status["mode"] == "cover"
+    assert jpeg_level(path / "cover" / "front.jpg") == 120
+    old = list((path / "cover" / "_replaced").glob("front-*.jpg"))
+    assert len(old) == 1 and jpeg_level(old[0]) == 30
+    meta = app.read_json(path / "book.json", {})
+    assert meta["title"] == "既存の本" and meta["author"] == "元の著者" and meta["cover"]["front"] == "cover/front.jpg"
+    assert not (path / "scan.lock").exists() and not list(root.glob(".register-*"))
+    # 読書中の本があるときは始められない。
+    library.start("old", "batch")
+    with pytest.raises(ValueError, match="読書中"):
+        library.register_start({})
+    library.stop()
+    # 登録の途中は読書を始められない。
+    library.register_start({})
+    with pytest.raises(ValueError, match="読書中|登録"):
+        library.start("old", "batch")
+    library.register_cancel()
+
+
+def make_book(root, id, title="本"):
+    path = root / id
+    path.mkdir()
+    app.write_json(path / "book.json", {"title": title, "total_pages": None, "created_at": TODAY,
+                                        "uncertain": ["author", "publisher"]})
+    return path
+
+
+def test_book_info_update_and_rename(register_app):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    info = library.book_info("alpha")
+    assert info["title"] == "アルファ" and info["covers"] == {"front": None, "back": None}
+    assert info["deletable"] and info["delete_reason"] is None and info["renamable"]
+    assert info["shot_count"] == 0 and info["size_bytes"] > 0 and not info["has_pdf"] and not info["has_markdown"]
+    assert info["uncertain"] == ["author", "publisher"] and info["id"] == "alpha"
+    updated = library.book_update({"book": "alpha", "title": " 新題 ", "author": "著者", "total_pages": 120})
+    assert updated["uncertain"] == ["publisher"] and updated["title"] == "新題"
+    meta = app.read_json(path / "book.json", {})
+    assert meta["title"] == "新題" and meta["author"] == "著者" and meta["total_pages"] == 120
+    assert meta["created_at"] == TODAY
+    for bad in ({"title": ""}, {"total_pages": 0}, {"total_pages": True}, {"author": "あ" * 201}, {"book": "../x"}):
+        with pytest.raises(ValueError):
+            library.book_update({"book": "alpha", **bad} if "book" not in bad else bad)
+    library.book_update({"book": "alpha", "total_pages": None})
+    assert library.book("alpha").total is None
+    # 改名: 撮影画像がなければできる。重複と不正な ID は拒む。
+    make_book(root, "beta")
+    with pytest.raises(ValueError, match="既に"):
+        library.book_rename({"book": "alpha", "new_id": "beta"})
+    with pytest.raises(ValueError):
+        library.book_rename({"book": "alpha", "new_id": "../gamma"})
+    assert library.book_rename({"book": "alpha", "new_id": "gamma"}) == {"id": "gamma"}
+    assert (root / "gamma").is_dir() and not path.exists()
+    seed_shot(root / "beta", "0001", 50, "1")
+    assert not library.book_info("beta")["renamable"] and library.book_info("beta")["shot_count"] == 1
+    with pytest.raises(ValueError, match="撮影画像"):
+        library.book_rename({"book": "beta", "new_id": "delta"})
+
+
+def test_book_delete_trash_restore_and_permanent(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha", "アルファ")
+    seed_shot(path, "0001", 50, "1")
+    library.preferred = "alpha"
+    library.current_sessions["alpha"] = TODAY
+    with pytest.raises(ValueError, match="mode"):
+        library.book_delete({"book": "alpha", "mode": "x"})
+    # 書名が違えば完全には消さない。
+    with pytest.raises(ValueError, match="書名が一致"):
+        library.book_delete({"book": "alpha", "mode": "permanent", "confirm_title": "アルフ"})
+    with pytest.raises(ValueError, match="書名が一致"):
+        library.book_delete({"book": "alpha", "mode": "permanent"})
+    assert path.is_dir()
+    # 撮影のロックが取れない本は消さない。
+    with capture.book_lock(path):
+        assert "scan.lock" in library.book_info("alpha")["delete_reason"]
+        with pytest.raises(ValueError, match="scan.lock"):
+            library.book_delete({"book": "alpha", "mode": "trash"})
+    result = library.book_delete({"book": "alpha", "mode": "trash"})
+    assert not path.exists() and result["undo"] and library.preferred is None
+    assert "alpha" not in library.current_sessions and library.shelf()["books"] == []
+    trashed = list((root / ".trash").iterdir())
+    assert len(trashed) == 1 and trashed[0].name.startswith("alpha-") and (trashed[0] / "raw" / "0001.jpg").is_file()
+    assert not (trashed[0] / "scan.lock").exists()
+    with pytest.raises(ValueError, match="元に戻せる"):
+        library.book_restore({"undo": "nope"})
+    make_book(root, "alpha", "同じ ID")
+    with pytest.raises(ValueError, match="既にある"):
+        library.book_restore({"undo": result["undo"]})
+    shutil_rmtree(root / "alpha")
+    assert library.book_restore({"undo": result["undo"]}) == {"id": "alpha"}
+    assert (root / "alpha" / "raw" / "0001.jpg").is_file() and not any((root / ".trash").iterdir())
+    with pytest.raises(ValueError, match="元に戻せる"):
+        library.book_restore({"undo": result["undo"]})
+    # 書名が合えば完全に削除する。
+    assert library.book_delete({"book": "alpha", "mode": "permanent", "confirm_title": "アルファ"})["undo"] is None
+    assert not (root / "alpha").exists()
+
+
+def shutil_rmtree(path):
+    import shutil
+    shutil.rmtree(path)
+
+
+def test_book_delete_refuses_busy_books(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    monkeypatch.setattr(detect, "Detector", plain_detector(FakeDecision("ready")))
+    library.start("alpha", "batch")
+    assert "読書中" in library.book_info("alpha")["delete_reason"]
+    with pytest.raises(ValueError, match="読書中"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    library.stop()
+    # 裏の処理が待っている本。
+    processor = library.processor("alpha")
+    processor.queue.append("0001")
+    with pytest.raises(ValueError, match="裏の処理"):
+        library.book_delete({"book": "alpha", "mode": "trash"})
+    processor.queue.clear()
+    # --book で先頭に出す本でも削除できる。
+    library.preferred = "alpha"
+    library.book_delete({"book": "alpha", "mode": "trash"})
+    assert library.preferred is None and "alpha" not in library.processors
+
+
+def test_shutdown_sends_trash_to_os(register_app, monkeypatch):
+    root, make = register_app
+    sent = []
+    def send(path):
+        sent.append(Path(path).name)
+        shutil_rmtree(path)
+
+    monkeypatch.setattr(app, "_send_to_trash", send)
+    library = make()
+    make_book(root, "alpha", "アルファ")
+    library.book_delete({"book": "alpha", "mode": "trash"})
+    library.quit("test")
+    library.shutdown()
+    assert len(sent) == 1 and sent[0].startswith("alpha-")
+    # 失敗したら .trash に残り、警告に出る。次の起動のときに送り直す。
+    def broken(path):
+        raise OSError("busy")
+
+    monkeypatch.setattr(app, "_send_to_trash", broken)
+    again = make()
+    make_book(root, "beta", "ベータ")
+    again.book_delete({"book": "beta", "mode": "trash"})
+    again.quit("test")
+    again.shutdown()
+    assert any("ごみ箱に送れませんでした" in text for text in again.warnings)
+    assert len(list((root / ".trash").iterdir())) == 1
+    monkeypatch.setattr(app, "_send_to_trash", send)
+    make()
+    assert len(sent) == 2 and sent[1].startswith("beta-") and not (root / ".trash").exists()
+
+
+def test_cover_route_and_path_checks(register_app, monkeypatch, tmp_path):
+    import cv2
+    root, make = register_app
+    library = make()
+    path = make_book(root, "alpha")
+    (path / "cover").mkdir()
+    capture.save_jpeg(np.full((900, 600, 3), 90, dtype=np.uint8), path / "cover" / "front.jpg")
+    jpeg = library.cover_image("alpha", "front")
+    assert cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR).shape[1] == app.COVER_THUMB_WIDTH
+    wide = cv2.imdecode(np.frombuffer(library.cover_image("alpha", "front", 1200), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert wide.shape[1] == 600
+    assert library.cover_image("alpha", "front") is library.cover_image("alpha", "front")
+    for id, side in [("alpha", "back"), ("alpha", "../front"), ("alpha", "front.jpg"), ("../alpha", "front"),
+                     ("none", "front"), (None, "front"), ("alpha", None), (".trash", "front")]:
+        assert library.cover_image(id, side) is None, (id, side)
+    (path / "cover" / "back.jpg").write_bytes(b"broken")
+    assert library.cover_image("alpha", "back") is None
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    capture.save_jpeg(np.full((10, 10, 3), 1, dtype=np.uint8), outside / "front.jpg")
+    make_book(root, "linked")
+    try:
+        (root / "linked" / "cover").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        assert library.cover_image("linked", "front") is None
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    status, headers, body = send("GET", "/api/cover?book=alpha&side=front&size=100")
+    assert status == 200 and headers["Content-Type"] == "image/jpeg" and headers["X-Content-Type-Options"] == "nosniff"
+    for url in ("/api/cover?book=alpha&side=front&size=0", "/api/cover?book=alpha&side=front&size=x",
+                "/api/cover?book=alpha&side=front&size=99999"):
+        assert send("GET", url)[0] == 400, url
+    for url in ("/api/cover?book=alpha&side=back", "/api/cover?book=../alpha&side=front",
+                "/api/cover?book=alpha&side=x", "/api/cover", "/api/register/image?side=front"):
+        assert send("GET", url)[0] in (400, 404), url
+    assert json.loads(send("GET", "/api/book/info?book=alpha")[2])["covers"]["front"].startswith("/api/cover?")
+    assert json.loads(send("GET", "/api/register")[2]) == {"active": False, "stage": None}
+    assert library.shelf()["books"][0]["cover"].startswith("/api/cover?book=alpha")
+
+
+def test_register_and_delete_http(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+
+    def post(path, **body):
+        status, _, content = send("POST", path, headers=headers, body=json.dumps(body))
+        return status, json.loads(content)
+
+    assert send("POST", "/api/register/start", body="{}", headers={"Content-Type": "application/json"})[0] == 403
+    assert post("/api/register/cancel")[0] == 400
+    assert post("/api/register/start")[0] == 200
+    assert post("/api/register/retake", side="x")[0] == 400
+    wait_until(lambda: json.loads(send("GET", "/api/register")[2])["stage"] in ("back", "lookup", "needs_input"))
+    status, headers_out, body = send("GET", "/api/register/image?side=front")
+    assert status == 200 and headers_out["Content-Type"] == "image/jpeg"
+    assert post("/api/register/cancel") == (200, {"active": False, "stage": None})
+    make_book(root, "alpha", "アルファ")
+    assert post("/api/book/update", book="alpha", title="ベータ")[0] == 200
+    assert post("/api/book/delete", book="alpha", mode="permanent", confirm_title="アルファ")[0] == 400
+    status, result = post("/api/book/delete", book="alpha", mode="trash")
+    assert status == 200 and post("/api/book/restore", undo=result["undo"]) == (200, {"id": "alpha"})
+    assert post("/api/book/rename", book="alpha", new_id="gamma") == (200, {"id": "gamma"})
