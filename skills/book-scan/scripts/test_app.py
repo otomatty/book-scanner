@@ -1473,6 +1473,57 @@ def test_cover_detector_rebases_on_empty_mat_then_captures_next_cover():
     assert sum(d.capture for d in decisions) == 1
 
 
+def test_cover_detector_front_finds_empty_mat():
+    config = detect.Config()
+    cover = app.CoverDetector(config)
+    decisions = run_cover(cover, placed_cover_scenes())
+    assert sum(d.capture for d in decisions) == 1
+    gray = cv2.GaussianBlur(cv2.cvtColor(cover_scene(), cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    assert cover.mat_found is not None and np.array_equal(cover.mat_found, gray)
+    # 最初から本が置かれていたときは、マットを残さない。
+    other = app.CoverDetector(config)
+    run_cover(other, lift_scenes(NAVY, NAVY)[:-14] + [back_cover_scene(NAVY)] * 14)
+    assert other.mat_found is None
+
+
+def test_cover_detector_back_does_not_capture_empty_mat():
+    config = detect.Config()
+    mat = app.CoverDetector(config)
+    run_cover(mat, placed_cover_scenes())
+    # 表紙が置かれたまま始まり、持ち上げて、空のマットが still_s 以上見える。
+    lifted = [cover_scene(NAVY)] * 5 + [cover_scene((250, 250, 250))] * 2 + [cover_scene()] * 14
+    back = [cover_scene(NAVY)] * 5 + [cover_scene((250, 250, 250))] * 2 + [cover_scene()] * 14
+    # 指摘の再現: mat を知らない検知器は、マットを裏表紙として撮る。
+    unaware = run_cover(app.ArmedDetector(app.CoverDetector(config)), lifted)
+    assert sum(d.capture for d in unaware) == 1
+    aware = app.ArmedDetector(app.CoverDetector(config, mat=mat.mat_found))
+    decisions = run_cover(aware, back)
+    assert not any(d.capture for d in decisions)
+    # 続けて裏表紙が置かれて静止すれば、1 回撮る。
+    more = [aware.update(10 + i * 0.1, scene) for i, scene in enumerate([cover_scene((20, 20, 200))] * 14)]
+    assert sum(d.capture for d in more) == 1
+
+
+def test_cover_detector_hand_state_from_printed_skin_tones():
+    config = detect.Config()
+
+    def run(inner_states, armed):
+        decisions = [FakeDecision(state, features={"motion": motion}) for state, motion in inner_states]
+        cover = app.CoverDetector(config, FakeDetector(decisions, small_shape=cover_scene().shape))
+        detector = app.ArmedDetector(cover) if armed else cover
+        return [detector.update(i * 0.1, cover_scene(NAVY if i > 4 else None)) for i in range(len(decisions))]
+
+    still = config.motion_max / 2
+    moving = config.motion_max * 4
+    # 動き → 静止 still_s で撮れる。静止中の状態は settling。
+    result = run([("hand", moving)] * 3 + [("hand", still)] * 14, armed=True)
+    assert sum(d.capture for d in result) == 1
+    assert result[2].state == "moving" and result[3].state == "settling"
+    # 最初から静止したままの hand は、ArmedDetector では撮らない。
+    result = run([("hand", still)] * 20, armed=True)
+    assert not any(d.capture or d.state == "moving" for d in result)
+
+
 def test_cover_detector_defers_to_inner_capture():
     inner = FakeDetector(iter([FakeDecision("captured", capture=True), FakeDecision("ready")]))
     cover = app.CoverDetector(FakeConfig(), inner)
@@ -3122,6 +3173,31 @@ def test_register_with_barcode_and_ndl(register_app, monkeypatch):
 
 def date_id_today():
     return app.date_id()
+
+
+def test_register_keeps_mat_found_in_front_stage(register_app, monkeypatch):
+    root, make = register_app
+    library = make()
+    seen = []
+    marker = np.zeros((4, 5), dtype=np.uint8)
+
+    class MatDetector(app.CoverDetector):
+        def __init__(self, config, inner=None, mat=None):
+            super().__init__(config, inner, mat)
+            seen.append(mat)
+
+        def update(self, t, small):
+            decision = super().update(t, small)
+            if decision.capture and self._mat is None:
+                self.mat_found = marker
+            return decision
+
+    monkeypatch.setattr(app, "CoverDetector", MatDetector)
+    library.register_start({})
+    wait_stage(library, "back")
+    assert library.registration.mat is marker
+    assert seen[0] is None and seen[1] is marker and len(seen) == 2
+    library.register_cancel()
 
 
 def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):

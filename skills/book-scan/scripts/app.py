@@ -146,60 +146,83 @@ class ArmedDetector:
 COVER_CHANGE_PIXEL_DIFF = 20  # 基準の画面と比べて「変わった画素」とみなす灰色の差
 COVER_CHANGE_MIN = 0.08  # 変わった画素が画面のこの割合以上なら、何かが置かれたとみなす
 COVER_LIFT_MIN = 0.3  # 動いている間の差の最大がこの割合以上なら、本を持ち上げた・裏返したとみなす
-COVER_STATES = ("dark", "no_book")  # 白いページの判定が本を見つけられなかった状態
+COVER_STATES = ("dark", "no_book", "hand")  # 白いページの判定が本を見つけられなかった状態（紙の中の肌色の印刷も hand になる）
 
 
 class CoverDetector:
     """表紙用の検知器。白いページの判定で撮れなければ、色に頼らず「置かれて止まった」ことで撮る。
 
     色の濃い表紙は白い紙の面積に数えられず、detect.Detector は no_book のままになる。
-    内側の判定が撮るならそのまま返す。dark か no_book のときだけ、内側が求めた動き（motion）が
+    内側の判定が撮るならそのまま返す。dark、no_book、hand のときだけ、内側が求めた動き（motion）が
     config.motion_max を超えれば moving、超えない状態が config.still_s 続き、かつ場面に入ったときの
     最初のフレーム（基準）と灰色で十分に違うか、直前の動きの間に基準との差が COVER_LIFT_MIN 以上に
     なった（持ち上げ・裏返しで似た色の本に替わった）なら、1 回だけ撮る。動きを見るまで次は撮らない。
     撮らずに静止が続いた画面（空のマットなど）と、撮った画面は、新しい基準にする。
+    hand は動きが無いとき settling として返す（ArmedDetector が動きとみなさないため）。
+    mat（何も置かれていないマットの灰色の縮小画面）を渡すと、それに近い静止画面は何も置かれていない
+    とみなして撮らない。mat_found には、最初のフレームが空のマットだったと思われるとき、撮れた時点で
+    その画面が入る（最初から本があったときは None）。
     """
 
-    def __init__(self, config, inner=None):
+    def __init__(self, config, inner=None, mat=None):
         self.config = config
         self.inner = inner if inner is not None else detect.Detector(config)
+        self._mat = mat
+        self.mat_found = None
+        self._first = None
         self._base = None
         self._still_since = None
         self._fired = False
         self._peak = 0.0  # 直前の動きの間の、基準との差の最大
         self._own_last = False  # 直前の撮影がこの検知器の判定か（内側は撮ったことを知らない）
 
+    @staticmethod
+    def _diff(a, b):
+        if a.shape != b.shape:
+            return 1.0
+        return float(np.count_nonzero(cv2.absdiff(a, b) > COVER_CHANGE_PIXEL_DIFF)) / a.size
+
+    def _note_capture(self, gray):
+        if self._first is not None and self._diff(gray, self._first) >= COVER_CHANGE_MIN:
+            self.mat_found = self._first
+
     def update(self, t, small):
         decision = self.inner.update(t, small)
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        if self._first is None:
+            self._first = gray
         if decision.capture:
             self._own_last = False
+            self._note_capture(gray)
             return decision
-        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         if self._base is None or self._base.shape != gray.shape:
             self._base = gray
         if decision.state not in COVER_STATES:
             self._still_since = None
             return decision
         features = dict(decision.features)
-        change = float(np.count_nonzero(cv2.absdiff(gray, self._base) > COVER_CHANGE_PIXEL_DIFF)) / gray.size
+        change = self._diff(gray, self._base)
         if features.get("motion", 0.0) > self.config.motion_max:
             self._still_since = None
             self._fired = False
             self._peak = max(self._peak, change)
             return dataclasses.replace(decision, state="moving", features=features)
+        state = "settling" if decision.state == "hand" else decision.state
         if self._still_since is None:
             self._still_since = t
         features["cover_change"] = change
         if t < self._still_since + self.config.still_s or self._fired:
-            return dataclasses.replace(decision, features=features)
-        if change < COVER_CHANGE_MIN and self._peak < COVER_LIFT_MIN:
+            return dataclasses.replace(decision, state=state, features=features)
+        empty = self._mat is not None and self._diff(gray, self._mat) < COVER_CHANGE_MIN
+        if empty or (change < COVER_CHANGE_MIN and self._peak < COVER_LIFT_MIN):
             self._base = gray
             self._peak = 0.0
-            return dataclasses.replace(decision, features=features)
+            return dataclasses.replace(decision, state=state, features=features)
         self._base = gray
         self._peak = 0.0
         self._fired = True
         self._own_last = True
+        self._note_capture(gray)
         return dataclasses.replace(decision, state="captured", capture=True, features=features)
 
     def bind_last(self, name):
@@ -1319,6 +1342,7 @@ class Registration:
     result: dict | None = None
     generation: int = 0
     version: dict = field(default_factory=lambda: {"front": 0, "back": 0})
+    mat: object = None  # 何も置かれていないマットの灰色の縮小画面（表紙の段で最初に何も無かったときだけ）
     lock: object = field(default_factory=threading.RLock)
 
 
@@ -2140,7 +2164,7 @@ class App:
         shutil.rmtree(shot_dir, ignore_errors=True)
         config = detect.load_config(self.config)
         # 場面に入ったときに置かれているものは撮らず、動きを見てから止まったものを撮る（8-57）。
-        detector = ArmedDetector(CoverDetector(config))
+        detector = ArmedDetector(CoverDetector(config, mat=reg.mat))
         scanner = scan.Scanner(shot_dir, record=False, sound=False, mode="batch", pagenum=False)
         reading = Reading(reg.work.name, "", "batch", scanner, nullcontext(), kind="register",
                           detector=detector, side=side)
@@ -2230,6 +2254,9 @@ class App:
             reg.error = "撮影画像を読めませんでした。もう一度撮ります"
             self._register_capture(reg, side)
             return
+        found = getattr(reading.detector, "mat_found", None)
+        if reg.mat is None and found is not None:
+            reg.mat = found
         cover = reg.work / "cover"
         cover.mkdir(exist_ok=True)
         (cover / f"{side}.jpg").write_bytes(scan.jpeg_bytes(self._crop_cover(image), 92))
