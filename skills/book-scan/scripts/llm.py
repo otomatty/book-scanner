@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,8 @@ CODEX_LOGIN = "codex にログインしていません（codex login でログ�
 RATE_LIMIT = "Haiku のレート制限"
 INVALID_JSON = "Haiku の応答を JSON として読めませんでした"
 INVALID_SCHEMA = "Haiku の応答がスキーマに合いませんでした"
+SCHEMA_RETRIES = 1
+MAX_SCHEMA_RETRIES = 5
 LOGIN_WORDS = re.compile(r"login|authenticat|401|403|invalid api key|oauth", re.IGNORECASE)
 CODEX_LIMIT_WORDS = re.compile(r"rate limit|usage limit|429", re.IGNORECASE)
 SECRET_NAMES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
@@ -64,10 +67,14 @@ class LlmError(Exception):
         super().__init__(_redact(message))
         self.usage = _empty_usage()
         self.cost_usd: float | None = None
+        self.estimated_cost_usd: float | None = None
         self.stop_reason: str | None = None
         self.raw: str | None = None
         self.backend: str | None = None
         self.elapsed_s = 0.0
+        self.attempts = 0
+        self.mismatch: str | None = None
+        self.retryable = False
 
 
 class LlmRefused(LlmError):
@@ -85,6 +92,7 @@ class LlmResult:
     raw: str = ""
     elapsed_s: float = 0.0
     estimated_cost_usd: float | None = None
+    attempts: int = 1
 
 
 @dataclass
@@ -395,7 +403,7 @@ def _codex(binary, prompt, images, image_types, schema, system, effort, timeout_
     return reply
 
 
-def _matches_schema(data, schema: dict) -> bool:
+def _schema_mismatch(data, schema: dict, path: str = "$") -> str | None:
     kinds = {
         "object": dict, "array": list, "string": str, "boolean": bool,
         "integer": int, "number": (int, float), "null": type(None),
@@ -406,95 +414,194 @@ def _matches_schema(data, schema: dict) -> bool:
             names = [names]
         if not any(type(data) in accepted if isinstance(accepted, tuple) else type(data) is accepted
                    for accepted in (kinds.get(name) for name in names)):
-            return False
+            return f"{path}: 型が {', '.join(names)} ではない"
     if type(data) is float and not math.isfinite(data):
-        return False
+        return f"{path}: 有限でない数値"
     if "enum" in schema and not any(type(data) is type(value) and data == value for value in schema["enum"]):
-        return False
+        return f"{path}: enum に無い値"
     if isinstance(data, dict):
         props = schema.get("properties", {})
-        if any(name not in data for name in schema.get("required", [])):
-            return False
-        if schema.get("additionalProperties") is False and data.keys() - props.keys():
-            return False
-        return all(_matches_schema(data[name], props[name]) for name in data.keys() & props.keys())
-    if isinstance(data, list) and "items" in schema:
-        return all(_matches_schema(item, schema["items"]) for item in data)
-    return True
+        for name in schema.get("required", []):
+            if name not in data:
+                return f"{path}.{name}: 必須の項目が無い"
+        if schema.get("additionalProperties") is False:
+            extra = [name for name in data if name not in props]
+            if extra:
+                return f"{path}: 余分な項目 {', '.join(map(str, extra))}"
+        for name, value in data.items():
+            if name in props:
+                mismatch = _schema_mismatch(value, props[name], f"{path}.{name}")
+                if mismatch is not None:
+                    return mismatch
+    elif isinstance(data, list) and "items" in schema:
+        for index, item in enumerate(data):
+            mismatch = _schema_mismatch(item, schema["items"], f"{path}[{index}]")
+            if mismatch is not None:
+                return mismatch
+    return None
 
 
-def _finish(reply, backend, schema, effort, purpose, page, elapsed, usage_path) -> LlmResult:
+def _save_rejected(usage_path: Path | None, backend, model, effort, purpose, page, attempt,
+                   reason: str, mismatch: str | None, raw, stop_reason) -> str | None:
+    if usage_path is None:
+        return None
+    now = datetime.now().astimezone()
+    safe = lambda text: re.sub(r"[^\w.-]", "_", text)
+    name = f"{now.strftime('%Y%m%dT%H%M%S%f')}_{safe(purpose)}_{safe(page) if page else '-'}_{attempt}.json"
+    content = {
+        "time": now.isoformat(timespec="seconds"), "stage": purpose, "page": page, "attempt": attempt,
+        "backend": backend, "model": model, "effort": _redact(effort), "reason": reason,
+        "mismatch": _redact(mismatch), "stop_reason": stop_reason, "raw": raw,
+    }
+    try:
+        directory = usage_path.parent / "rejected"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(
+            json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
+    except (OSError, ValueError):
+        return None
+    return name
+
+
+def _finish(reply, backend, schema, effort, purpose, page, elapsed, usage_path, attempt=1,
+            validate=None) -> LlmResult:
     raw = _redact(reply.raw)
     model = _redact(reply.model)
     stop_reason = _redact(reply.stop_reason)
-    if usage_path is not None and any(value is not None for value in reply.usage.values()):
-        with usage_path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps({
-                "time": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "stage": purpose, "page": page, "backend": backend, "model": model,
-                "effort": _redact(effort), **reply.usage, "cost_usd": reply.cost_usd,
-                "estimated_cost_usd": reply.estimated_cost_usd, "elapsed_s": elapsed, "stop_reason": stop_reason,
-            }, ensure_ascii=False, allow_nan=False) + "\n")
 
     error = reply.error
+    mismatch = None
+    data = None
     if error is None:
         try:
             data = json.loads(raw if raw is not None else "")
         except ValueError:
             error = LlmError(INVALID_JSON)
         else:
-            if isinstance(data, dict) and _matches_schema(data, schema):
-                return LlmResult(
-                    data, backend, model, reply.usage, reply.cost_usd, stop_reason,
-                    raw, elapsed, reply.estimated_cost_usd,
-                )
-            error = LlmError(INVALID_SCHEMA)
+            if not isinstance(data, dict):
+                mismatch = "$: 型が object ではない"
+            else:
+                mismatch = _schema_mismatch(data, schema)
+                if mismatch is None and validate is not None:
+                    mismatch = validate(data)
+            if mismatch is not None:
+                error = LlmError(INVALID_SCHEMA)
+    elif str(error) == INVALID_SCHEMA:
+        mismatch = "$: structured_output が返りませんでした"
+
+    rejected = None
+    if error is not None and str(error) in (INVALID_JSON, INVALID_SCHEMA) and not isinstance(error, LlmRefused):
+        rejected = _save_rejected(
+            usage_path, backend, model, effort, purpose, page, attempt, str(error), mismatch, raw, stop_reason,
+        )
+    if usage_path is not None and any(value is not None for value in reply.usage.values()):
+        entry = {
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "stage": purpose, "page": page, "backend": backend, "model": model,
+            "effort": _redact(effort), **reply.usage, "cost_usd": reply.cost_usd,
+            "estimated_cost_usd": reply.estimated_cost_usd, "elapsed_s": elapsed, "stop_reason": stop_reason,
+            "attempt": attempt,
+        }
+        if rejected is not None:
+            entry["rejected"] = rejected
+        with usage_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+
+    if error is None:
+        return LlmResult(
+            data, backend, model, reply.usage, reply.cost_usd, stop_reason,
+            raw, elapsed, reply.estimated_cost_usd,
+        )
     error.usage = reply.usage
     error.cost_usd = reply.cost_usd
+    error.estimated_cost_usd = reply.estimated_cost_usd
     error.stop_reason = stop_reason
     error.raw = raw
+    error.mismatch = _redact(mismatch)
+    error.retryable = str(error) == INVALID_SCHEMA and not isinstance(error, LlmRefused)
     raise error
+
+
+def _sum(values: list):
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None
+
+
+def _schema_retries(value: int | None) -> int:
+    if value is None:
+        value = SCHEMA_RETRIES
+        try:
+            configured = int(os.environ.get("BOOK_SCAN_SCHEMA_RETRIES", "").strip())
+        except ValueError:
+            configured = -1
+        if configured >= 0:
+            value = configured
+    return max(0, min(value, MAX_SCHEMA_RETRIES))
 
 
 def call_json(*, prompt: str, images: list[bytes], schema: dict, system: str | None = None,
               purpose: str, backend: str | None = None, max_output_tokens: int = 4096,
               timeout_s: float = 180.0, model: str = "claude-haiku-5-5", effort: str | None = None,
-              usage_path: Path | None = None, page: str | None = None, api_client=None) -> LlmResult:
+              usage_path: Path | None = None, page: str | None = None, api_client=None,
+              validate: Callable[[dict], str | None] | None = None,
+              schema_retries: int | None = None) -> LlmResult:
     global _last_backend
     selected = _selection(backend)
+    retries = _schema_retries(schema_retries)
     image_types = [_image_type(image) for image in images]
     candidates = _candidates() if selected == "auto" else [selected]
     for candidate in candidates:
-        started = time.perf_counter()
-        try:
-            if candidate == "api":
-                if api_client is None and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
-                    raise LlmUnavailable("API キーがありません")
-                reply = _api(
-                    _content(prompt, images, image_types), schema, system, model, effort,
-                    max_output_tokens, timeout_s, api_client,
-                )
-            else:
-                binary = _executable(candidate)
-                if not binary:
-                    raise LlmUnavailable(f"{CLI_COMMANDS[candidate][1]} のコマンドが見つかりません")
-                if candidate == "claude-cli":
-                    reply = _claude(binary, _content(prompt, images, image_types), schema, system, model,
-                                    effort, timeout_s)
+        history: list[tuple] = []
+        attempt = 0
+
+        def totals(outcome):
+            outcome.attempts = attempt
+            outcome.usage = {name: _sum([entry[0][name] for entry in history]) for name in _empty_usage()}
+            outcome.cost_usd = _sum([entry[1] for entry in history])
+            outcome.elapsed_s = round(sum(entry[3] for entry in history), 3)
+            outcome.estimated_cost_usd = _sum([entry[2] for entry in history])
+
+        while True:
+            attempt += 1
+            started = time.perf_counter()
+            try:
+                if candidate == "api":
+                    if api_client is None and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                        raise LlmUnavailable("API キーがありません")
+                    reply = _api(
+                        _content(prompt, images, image_types), schema, system, model, effort,
+                        max_output_tokens, timeout_s, api_client,
+                    )
                 else:
-                    reply = _codex(binary, prompt, images, image_types, schema, system, effort, timeout_s)
-            elapsed = round(time.perf_counter() - started, 3)
-            result = _finish(reply, candidate, schema, effort, purpose, page, elapsed, usage_path)
-        except LlmUnavailable as exc:
-            if selected != "auto":
+                    binary = _executable(candidate)
+                    if not binary:
+                        raise LlmUnavailable(f"{CLI_COMMANDS[candidate][1]} のコマンドが見つかりません")
+                    if candidate == "claude-cli":
+                        reply = _claude(binary, _content(prompt, images, image_types), schema, system, model,
+                                        effort, timeout_s)
+                    else:
+                        reply = _codex(binary, prompt, images, image_types, schema, system, effort, timeout_s)
+                elapsed = round(time.perf_counter() - started, 3)
+                result = _finish(reply, candidate, schema, effort, purpose, page, elapsed, usage_path,
+                                 attempt, validate)
+            except LlmUnavailable as exc:
+                if selected != "auto":
+                    raise
+                _unavailable[candidate] = str(exc)
+                break
+            except LlmError as exc:
+                exc.backend = candidate
+                elapsed = round(time.perf_counter() - started, 3)
+                history.append((exc.usage, exc.cost_usd, exc.estimated_cost_usd, elapsed))
+                if exc.retryable and attempt <= retries:
+                    continue
+                totals(exc)
                 raise
-            _unavailable[candidate] = str(exc)
-        except LlmError as exc:
-            exc.backend = candidate
-            exc.elapsed_s = round(time.perf_counter() - started, 3)
-            raise
-        else:
-            if selected == "auto":
-                _last_backend = candidate
-            return result
+            else:
+                history.append((result.usage, result.cost_usd, result.estimated_cost_usd, result.elapsed_s))
+                totals(result)
+                if selected == "auto":
+                    _last_backend = candidate
+                return result
     raise _no_backend()

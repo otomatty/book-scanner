@@ -2718,6 +2718,9 @@ class App:
             usage = reg.work / "usage.jsonl"
             if usage.is_file():
                 shutil.copyfile(usage, path / "usage.jsonl")
+            rejected = reg.work / "rejected"
+            if rejected.is_dir():
+                shutil.copytree(rejected, path / "rejected")
             taken = timestamp()
             write_json(path / "book.json", {
                 "title": meta["title"].strip(), "author": meta.get("author") or "",

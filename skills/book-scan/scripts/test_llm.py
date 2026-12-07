@@ -193,7 +193,7 @@ def test_claude_success_and_usage():
         assert entry == {
             "stage": "rebuild", "page": "0001L", "backend": "claude-cli", "model": "actual", "effort": "medium",
             **result.usage, "cost_usd": 0.0, "estimated_cost_usd": 0.00065, "elapsed_s": result.elapsed_s,
-            "stop_reason": "end_turn",
+            "stop_reason": "end_turn", "attempt": 1,
         }
         assert all(not directory.exists() for directory in directories)
 
@@ -330,7 +330,7 @@ def test_api_arguments_schema_and_redaction():
         ):
             reply.content = [{"type": "text", "text": json.dumps(invalid)}]
             with raises(llm.LlmError, llm.INVALID_SCHEMA) as caught:
-                call(backend="api", api_client=client, usage_path=log)
+                call(backend="api", api_client=client, usage_path=log, schema_retries=0)
             assert caught[0].raw == reply.content[0]["text"]
             assert caught[0].usage == result.usage and caught[0].cost_usd == result.cost_usd
         assert "system" not in client.messages.create.call_args.kwargs
@@ -339,6 +339,176 @@ def test_api_arguments_schema_and_redaction():
         with raises(ValueError, "Haiku に送る画像は JPEG か PNG にしてください"):
             call(backend="api", api_client=client, images=[b"GIF"])
         assert client.messages.create.call_count == 6
+
+
+def api_reply(data, input_tokens=100, output_tokens=40, stop_reason="end_turn"):
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    return SimpleNamespace(
+        content=[{"type": "text", "text": text}], stop_reason=stop_reason,
+        usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
+    )
+
+
+def api_client(*replies):
+    return SimpleNamespace(messages=SimpleNamespace(create=Mock(side_effect=list(replies))))
+
+
+def rejected_files(directory: str) -> list[dict]:
+    folder = Path(directory) / "rejected"
+    return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.iterdir())] if folder.exists() else []
+
+
+def usage_lines(directory: str) -> list[dict]:
+    path = Path(directory) / "usage.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+BAD = {**DATA, "blocks": [{"values": [], "kind": "other"}]}
+
+
+def test_schema_mismatch_messages():
+    assert llm._schema_mismatch(DATA, SCHEMA) is None
+    assert llm._schema_mismatch([], SCHEMA) == "$: 型が object ではない"
+    assert llm._schema_mismatch({"text": "a"}, SCHEMA) == "$.blocks: 必須の項目が無い"
+    assert llm._schema_mismatch({**DATA, "other": 0}, SCHEMA) == "$: 余分な項目 other"
+    assert llm._schema_mismatch(BAD, SCHEMA) == "$.blocks[0].kind: enum に無い値"
+    assert llm._schema_mismatch(
+        {**DATA, "blocks": [DATA["blocks"][0], {"values": [1, "x"], "kind": "body"}]}, SCHEMA,
+    ) == "$.blocks[1].values[1]: 型が integer, null ではない"
+    assert llm._schema_mismatch({"text": float("nan")}, {"properties": {"text": {}}}) == "$.text: 有限でない数値"
+    # 値そのものは説明に入れない。
+    assert llm._schema_mismatch({"text": "SECRET"}, {"properties": {"text": {"enum": ["a"]}}}) == (
+        "$.text: enum に無い値"
+    )
+
+
+def test_schema_retry_succeeds():
+    with environment(ANTHROPIC_API_KEY=SECRET), tempfile.TemporaryDirectory() as tmp:
+        client = api_client(api_reply({**BAD, "text": SECRET}, 100, 40), api_reply(DATA, 50, 10))
+        log = Path(tmp) / "usage.jsonl"
+        result = call(backend="api", api_client=client, usage_path=log, page="0001L")
+        assert result.data == DATA and result.attempts == 2
+        assert result.usage == {"input_tokens": 150, "output_tokens": 50}
+        assert result.cost_usd == round(llm.cost_usd(100, 40) + llm.cost_usd(50, 10), 6)
+        assert client.messages.create.call_count == 2
+        first, second = usage_lines(tmp)
+        assert (first["attempt"], second["attempt"]) == (1, 2)
+        assert "rejected" in first and "rejected" not in second
+        saved, = rejected_files(tmp)
+        assert (Path(tmp) / "rejected" / first["rejected"]).is_file()
+        assert saved["mismatch"] == "$.blocks[0].kind: enum に無い値"
+        assert saved["reason"] == llm.INVALID_SCHEMA and saved["stage"] == "rebuild"
+        assert saved["page"] == "0001L" and saved["attempt"] == 1 and saved["backend"] == "api"
+        assert saved["stop_reason"] == "end_turn" and "***" in saved["raw"]
+        assert SECRET not in json.dumps(saved) and SECRET not in log.read_text(encoding="utf-8")
+
+
+def test_schema_retry_exhausted():
+    with environment(ANTHROPIC_API_KEY=SECRET), tempfile.TemporaryDirectory() as tmp:
+        client = api_client(api_reply(BAD, 100, 40), api_reply(BAD, 30, 20))
+        with raises(llm.LlmError, llm.INVALID_SCHEMA) as caught:
+            call(backend="api", api_client=client, usage_path=Path(tmp) / "usage.jsonl")
+        error = caught[0]
+        assert error.attempts == 2 and client.messages.create.call_count == 2
+        assert error.mismatch == "$.blocks[0].kind: enum に無い値"
+        assert error.usage == {"input_tokens": 130, "output_tokens": 60}
+        assert error.cost_usd == round(llm.cost_usd(100, 40) + llm.cost_usd(30, 20), 6)
+        assert len(rejected_files(tmp)) == 2 and len(usage_lines(tmp)) == 2
+
+
+def test_validate_callback_triggers_retry():
+    seen = []
+    def validate(data):
+        seen.append(data)
+        return "$.text: 検証に合わない" if data["text"] == "悪い" else None
+    with environment(ANTHROPIC_API_KEY=SECRET), tempfile.TemporaryDirectory() as tmp:
+        client = api_client(api_reply({**DATA, "text": "悪い"}), api_reply(DATA))
+        result = call(backend="api", api_client=client, usage_path=Path(tmp) / "usage.jsonl", validate=validate)
+        assert result.attempts == 2 and len(seen) == 2
+        assert rejected_files(tmp)[0]["mismatch"] == "$.text: 検証に合わない"
+        client = api_client(api_reply({**DATA, "text": "悪い"}), api_reply({**DATA, "text": "悪い"}))
+        with raises(llm.LlmError, llm.INVALID_SCHEMA) as caught:
+            call(backend="api", api_client=client, validate=validate)
+        assert caught[0].mismatch == "$.text: 検証に合わない"
+
+
+def test_schema_retries_setting():
+    bad = api_reply(BAD)
+    with environment(ANTHROPIC_API_KEY=SECRET):
+        client = api_client(bad, bad)
+        with raises(llm.LlmError, llm.INVALID_SCHEMA) as caught:
+            call(backend="api", api_client=client, schema_retries=0)
+        assert caught[0].attempts == 1 and client.messages.create.call_count == 1
+        for value, expected in [("0", 1), ("abc", 2), ("-1", 2), ("", 2), ("9", 6), ("2", 3)]:
+            os.environ["BOOK_SCAN_SCHEMA_RETRIES"] = value
+            client = api_client(*[bad] * 8)
+            with raises(llm.LlmError, llm.INVALID_SCHEMA):
+                call(backend="api", api_client=client)
+            assert client.messages.create.call_count == expected, value
+        os.environ["BOOK_SCAN_SCHEMA_RETRIES"] = "0"
+        client = api_client(bad, api_reply(DATA))
+        result = call(backend="api", api_client=client, schema_retries=1)
+        assert result.attempts == 2
+
+
+def test_no_retry_for_other_failures():
+    with environment(ANTHROPIC_API_KEY=SECRET), tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "usage.jsonl"
+        client = api_client(api_reply("{"), api_reply(DATA))
+        with raises(llm.LlmError, llm.INVALID_JSON) as caught:
+            call(backend="api", api_client=client, usage_path=log)
+        assert caught[0].attempts == 1 and caught[0].mismatch is None
+        assert client.messages.create.call_count == 1
+        saved, = rejected_files(tmp)
+        assert saved["reason"] == llm.INVALID_JSON and saved["mismatch"] is None and saved["raw"] == "{"
+        for stop_reason, error in (("refusal", llm.LlmRefused), ("max_tokens", llm.LlmError)):
+            client = api_client(api_reply(BAD, stop_reason=stop_reason), api_reply(DATA))
+            with raises(error, stop_reason) as caught:
+                call(backend="api", api_client=client, usage_path=log)
+            assert caught[0].attempts == 1 and client.messages.create.call_count == 1
+        assert len(rejected_files(tmp)) == 1
+
+
+def test_retry_totals_with_later_failure():
+    request = object()
+    with environment(ANTHROPIC_API_KEY=SECRET):
+        response = SimpleNamespace(status_code=429, request=request, headers={})
+        limit = llm.anthropic.RateLimitError("limit", response=response, body={})
+        client = SimpleNamespace(messages=SimpleNamespace(create=Mock(side_effect=[api_reply(BAD, 100, 40), limit])))
+        with raises(llm.LlmError, llm.RATE_LIMIT) as caught:
+            call(backend="api", api_client=client)
+        assert caught[0].attempts == 2 and caught[0].usage == {"input_tokens": 100, "output_tokens": 40}
+
+
+def test_retry_sums_estimated_cost_with_claude_cli():
+    bad = claude_success(structured_output=BAD, total_cost_usd=0.001)
+    good = claude_success(total_cost_usd=0.002)
+    def run_with(*results):
+        replies = iter(results)
+        return lambda command, **kw: completed(command, {"type": "system", "subtype": "init", "apiKeySource": "none"},
+                                               next(replies))
+    with environment(BOOK_SCAN_CLAUDE_BIN="fake-claude"):
+        with patch.object(llm.subprocess, "run", side_effect=run_with(bad, good)):
+            result = call(backend="claude-cli")
+        assert result.attempts == 2 and abs(result.estimated_cost_usd - 0.003) < 1e-9
+        with patch.object(llm.subprocess, "run", side_effect=run_with(bad, bad)):
+            with raises(llm.LlmError, llm.INVALID_SCHEMA) as caught:
+                call(backend="claude-cli")
+        assert caught[0].attempts == 2 and abs(caught[0].estimated_cost_usd - 0.002) < 1e-9
+
+
+def test_no_rejected_without_usage_path():
+    with environment(ANTHROPIC_API_KEY=SECRET), tempfile.TemporaryDirectory() as tmp:
+        with patch.object(llm.Path, "mkdir", side_effect=AssertionError("保存しない")):
+            client = api_client(api_reply(BAD), api_reply(BAD))
+            with raises(llm.LlmError, llm.INVALID_SCHEMA):
+                call(backend="api", api_client=client)
+        # 保存に失敗しても呼び出しは続く。
+        client = api_client(api_reply(BAD), api_reply(DATA))
+        with patch.object(llm.Path, "mkdir", side_effect=OSError("書けない")):
+            result = call(backend="api", api_client=client, usage_path=Path(tmp) / "usage.jsonl")
+        assert result.attempts == 2
+        assert all("rejected" not in entry for entry in usage_lines(tmp))
 
 
 def test_api_errors():
@@ -369,4 +539,13 @@ if __name__ == "__main__":
         test_claude_errors()
         test_codex_success_and_errors()
         test_api_arguments_schema_and_redaction()
+        test_schema_mismatch_messages()
+        test_schema_retry_succeeds()
+        test_schema_retry_exhausted()
+        test_validate_callback_triggers_retry()
+        test_schema_retries_setting()
+        test_no_retry_for_other_failures()
+        test_retry_totals_with_later_failure()
+        test_retry_sums_estimated_cost_with_claude_cli()
+        test_no_rejected_without_usage_path()
         test_api_errors()

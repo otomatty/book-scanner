@@ -246,6 +246,14 @@ def open_and_measure(page, directory: Path, html: str) -> dict:
         path.unlink(missing_ok=True)
 
 
+def _validate_mismatch(data: dict, indices: set[int]) -> str | None:
+    try:
+        validate_response(data, indices)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def request_haiku(
     call_llm: Callable, args: argparse.Namespace, book: Path, page_id: str, images: tuple[bytes, bytes],
     measured: dict, metrics: dict, record: dict,
@@ -258,6 +266,7 @@ def request_haiku(
             images=list(images), schema=SCHEMA, system=SYSTEM_PROMPT, purpose="refine",
             backend=args.llm, model=args.model, effort=args.effort, max_output_tokens=16000,
             timeout_s=600.0, usage_path=book / "usage.jsonl", page=page_id,
+            validate=lambda data: _validate_mismatch(data, {block["index"] for block in blocks}),
         )
     except llm.LlmError as exc:
         result = exc
