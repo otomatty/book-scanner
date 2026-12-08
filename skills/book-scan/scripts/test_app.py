@@ -1178,6 +1178,8 @@ def test_review_exclude_archives_shot_and_forgets_pages(review_spread, monkeypat
     library.no_process = False
     finalized = []
     monkeypatch.setattr(library, "processor", lambda id: SimpleNamespace(finalize=lambda: finalized.append(id)))
+    decisions_path = path / "review" / "decisions.json"
+    decisions = app.read_json(decisions_path, {})["pages"]
 
     result = library.review_exclude(data)
     assert result == {"shot": shot, "pages": pages, "archive": "_excluded/0012"}
@@ -1188,7 +1190,10 @@ def test_review_exclude_archives_shot_and_forgets_pages(review_spread, monkeypat
     assert app.read_json(path / "pages" / "pages.json", {}) == {"0001": {}}
     assert shot not in ledger.load(path)["shots"]
     assert shot not in ledger.refresh_from_results(path)[0]["shots"]
-    assert set(app.read_json(path / "review" / "decisions.json", {})["pages"]) == {"0001"}
+    assert app.read_json(archive / "review" / "decisions.json", {}) == {
+        "pages": {"0012L": decisions["0012L"], "0012R": decisions["0012R"]},
+    }
+    assert app.read_json(decisions_path, {})["pages"] == {"0001": decisions["0001"]}
     assert app.read_json(path / "review" / "issues.json", {})["pages_checked"] == ["0001"]
     assert [row["page"] for row in library.review("rev")["pages"]] == ["0001", "0002", "0003"]
     record = app.read_json(archive / "excluded.json", {})
@@ -1214,6 +1219,7 @@ def test_review_exclude_reused_number_keeps_prior_archive(review_spread, monkeyp
     assert (path / first["archive"] / "raw" / raw.name).read_bytes() == b"test"
     assert (path / second["archive"] / "raw" / raw.name).read_bytes() == b"new"
     assert second["pages"] == [{"page": "0012", "label": None}]
+    assert not (path / second["archive"] / "review" / "decisions.json").exists()
 
 
 def test_review_exclude_last_shot_archives_exports_and_finishes(tmp_path):

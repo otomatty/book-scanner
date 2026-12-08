@@ -3605,8 +3605,13 @@ class App:
                 folder.mkdir(exist_ok=True)
                 write_json(folder / "pages.json", {shot: crops[shot]})
                 rewrite(crops_path, crops, {key: value for key, value in crops.items() if key != shot})
-            kept = {page: row for page, row in decided.items() if page not in removed}
-            if kept != decided:
+            removed_decisions = {page: row for page, row in decided.items() if page in removed}
+            if removed_decisions:
+                folder = archive / "review"
+                directories.add(folder)
+                folder.mkdir(exist_ok=True)
+                write_json(folder / "decisions.json", {"pages": removed_decisions})
+                kept = {page: row for page, row in decided.items() if page not in removed}
                 rewrite(review / "decisions.json", decisions, {**decisions, "pages": kept})
             kept_reports = [row for row in reports
                             if not (isinstance(row, dict) and isinstance(row.get("page"), str)
@@ -3644,6 +3649,7 @@ class App:
                 with suppress(OSError):
                     (archive / "excluded.json").unlink(missing_ok=True)
                     (archive / "pages" / "pages.json").unlink(missing_ok=True)
+                    (archive / "review" / "decisions.json").unlink(missing_ok=True)
                 for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
                     with suppress(OSError):
                         directory.rmdir()
