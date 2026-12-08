@@ -56,9 +56,9 @@ class Band:
     image: np.ndarray
 
 
-def edge_bands(image: np.ndarray) -> list[Band]:
+def edge_bands(image: np.ndarray, guide: float | None = None) -> list[Band]:
     bands = []
-    for page in correct.find_page_regions(image)["pages"]:
+    for page in correct.find_page_regions(image, guide)["pages"]:
         x0, y0, x1, y1 = page["box"]
         height = max(1, round((y1 - y0) * BAND_FRACTION))
         size = (BAND_WIDTH, max(1, round(height * BAND_WIDTH / (x1 - x0))))
@@ -148,8 +148,9 @@ def _read_capture(
 ) -> tuple[list[str], dict[str, dict], ReaderUnavailable | None]:
     if not correct.SHOT_ID_RE.fullmatch(shot):
         raise ValueError("撮影番号は 4 桁の数字で指定してください")
+    raw = book_dir / "raw"
     try:
-        data = np.fromfile(book_dir / "raw" / f"{shot}.jpg", dtype=np.uint8)
+        data = np.fromfile(raw / f"{shot}.jpg", dtype=np.uint8)
         image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
         if image is None:
             raise ValueError("画像を読めませんでした")
@@ -157,10 +158,11 @@ def _read_capture(
         reason = "撮影画像を読めませんでした"
     else:
         try:
+            guide = correct.guide_for(raw, shot)
             if reader is None:
-                pages = correct.find_page_regions(image)["pages"]
+                pages = correct.find_page_regions(image, guide)["pages"]
                 return [page["id_suffix"] for page in pages], {}, None
-            bands = edge_bands(image)
+            bands = edge_bands(image, guide)
             sides = list(dict.fromkeys(band.side for band in bands))
         except Exception:
             reason = "撮影画像からページの端を切り出せませんでした"

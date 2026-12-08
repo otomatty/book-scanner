@@ -158,6 +158,57 @@ def run_pagenum_scan(scanner, frames, count):
     assert scanner.error is None, scanner.error
 
 
+def test_capture_guide_is_saved_before_pagenum_submit(tmp_path):
+    scanner = scan.Scanner(tmp_path, record=False, sound=False, pagenum=False)
+    scanner.detector = FakeDetector([FakeDecision("captured", True)] * 2)
+    image = frame(80)
+    # 0001 が保存前に埋まり、新しい撮影は最終的に 0002 になる。
+    scanner.raw_dir.mkdir(exist_ok=True)
+    (scanner.raw_dir / "0001.jpg").touch()
+    guides = scanner.raw_dir / "guides.json"
+    guides.write_text('{"0001": 0.45, "0003": 0.52}', encoding="utf-8")
+    submitted = []
+
+    class Worker:
+        def submit(self, name):
+            assert (scanner.raw_dir / f"{name}.jpg").is_file()
+            submitted.append((name, json.loads(guides.read_text(encoding="utf-8"))))
+
+        def status(self):
+            return {"pending": 0, "unavailable": None}
+
+    scanner.pagenum_worker = Worker()
+    scanner.guide = 0.41
+    scanner._process(image, downscale(image))
+    scanner.guide = None
+    scanner._process(image, downscale(image))
+    scanner.guide = 0.63
+    while scanner.save_queue:
+        scanner._save_shots([scanner.save_queue.popleft()], FakeConfig())
+
+    assert submitted == [
+        ("0002", {"0001": 0.45, "0002": 0.41, "0003": 0.52}),
+        ("0003", {"0001": 0.45, "0002": 0.41}),
+    ]
+    assert [row["guide"] for row in scanner.summary()["shots"]] == [0.41, None]
+
+
+def test_capture_keeps_unreadable_guides(tmp_path):
+    scanner = scan.Scanner(tmp_path, record=False, sound=False, pagenum=False)
+    scanner.detector = FakeDetector([FakeDecision("captured", True)])
+    scanner.raw_dir.mkdir(exist_ok=True)
+    guides = scanner.raw_dir / "guides.json"
+    guides.write_bytes(b'{"0001": 0.51,')
+    scanner.guide = 0.46
+    image = frame(80)
+    scanner._process(image, downscale(image))
+    scanner._save_shots([scanner.save_queue.popleft()], FakeConfig())
+
+    assert guides.read_bytes() == b'{"0001": 0.51,'
+    assert (scanner.raw_dir / "0001.jpg").is_file()
+    assert scanner.notes == ["撮影の中央線を記録できませんでした"]
+
+
 def test_pagenum_gap():
     with tempfile.TemporaryDirectory() as tmp:
         book = Path(tmp)
@@ -350,7 +401,7 @@ def test_capture_and_recording():
             assert decode((record / name).read_bytes()).shape == (8, 10, 3)
         assert result["shots"] == [
             {"file": f"{number:04d}.jpg", "t": entry["t"], "features": entry["features"],
-             "blur": 1.0, "blurry": True,
+             "blur": 1.0, "blurry": True, "guide": None,
              "quality": {"blur": 1.0, "hand_frac": 0.0, "book_fill": 1.0, "book_sides": 0,
                          "score": 1.0, "good": False}}
             for number, entry in enumerate(entries[1:4:2], 1)
@@ -503,6 +554,28 @@ def quality_frames():
     gray = rng.integers(0, 256, (480, 640), dtype=np.uint8)
     sharp = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     return sharp, cv2.GaussianBlur(sharp, (0, 0), 4)
+
+
+def test_replacement_uses_guide_from_candidate_frame(tmp_path):
+    sharp, blurred = quality_frames()
+    scanner = scan.Scanner(tmp_path, record=False, sound=False, pagenum=False)
+    scanner.detector = FakeDetector([
+        FakeDecision("captured", True),
+        FakeDecision("captured", match="0001", candidate="0001"),
+    ], small_shape=downscale(sharp).shape)
+    config = scan.detect.Config()
+    scanner.guide = 0.46
+    scanner._process(blurred, downscale(blurred))
+    scanner._save_shots([scanner.save_queue.popleft()], config)
+    scanner.guide = 0.51
+    scanner._process(sharp, downscale(sharp))
+    scanner.guide = 0.57
+    with patch.object(scan.detect, "same_spread", return_value=True):
+        scanner._save_shots([scanner.save_queue.popleft()], config)
+
+    assert (scanner.raw_dir / "0001.jpg").read_bytes() == scan.jpeg_bytes(sharp, 95)
+    assert scan.correct.guide_for(scanner.raw_dir, "0001") == 0.51
+    assert scanner.summary()["shots"][0]["guide"] == 0.51
 
 
 @assume_same_spread

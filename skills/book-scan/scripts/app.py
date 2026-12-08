@@ -1974,24 +1974,7 @@ class App:
         reading.fed = names
         if new:
             shots = [Path(name).stem for name in sorted(new)]
-            self._record_guides(reading, shots)
             processor.enqueue(shots)
-
-    def _record_guides(self, reading, shots):
-        path = self.root / reading.id / "raw" / "guides.json"
-        gutter = reading.gutter
-        try:
-            previous = _read_json_for_update(path)
-            guides = previous.copy()
-            for shot in shots:
-                if gutter is None:
-                    guides.pop(shot, None)
-                else:
-                    guides[shot] = gutter
-            if guides != previous:
-                write_json(path, guides)
-        except (OSError, ValueError, RecursionError) as exc:
-            self.warnings.append(f"撮影の中央線を記録できませんでした（{cli.safe_message(exc)}）")
 
     def _requeue_changes(self, reading):
         """スキャナーが画像を置き換えた撮影（improved）と、取り消して撮り直した撮影（retaken）のうち、
@@ -2044,13 +2027,11 @@ class App:
             self._register_and_place(reading, shot, previous, last=True)
             with reading.result_lock:
                 result["shots"].append(shot)
-            self._record_guides(reading, [shot])
             self.processor(reading.id).enqueue([shot])
         # 撮り足し中に置き換えられた画像も入れ直す（台帳の順には入れ直さない）。
         again = sorted(self._requeue_changes(reading))
         if again:
             shots = [Path(name).stem for name in again]
-            self._record_guides(reading, shots)
             self.processor(reading.id).enqueue(shots)
 
     def _register_and_place(self, reading, shot, previous, *, last):
@@ -2173,7 +2154,8 @@ class App:
 
         失敗したら、画像と台帳を差し替え前に戻す（N は単独の撮影として残り、処理される）。"""
         scanner, result = reading.scanner, reading.result
-        shots = [Path(row["file"]).stem for row in list(scanner.shots)]
+        rows = list(scanner.shots)
+        shots = [Path(row["file"]).stem for row in rows]
         if not shots:
             return None
         path = scanner.book_dir
@@ -2186,7 +2168,6 @@ class App:
                 result.update(error=f"撮り直しを反映できませんでした（{reason}）。新しい画像は raw/{new}.jpg に残っています",
                               done=False)
             self.warnings.append(result["error"])
-            self._record_guides(reading, [new])
             processor.enqueue([new])
             return None
         archived = None
@@ -2226,7 +2207,6 @@ class App:
                     self._restore_ledger(path, before)
                 except Exception:
                     self.warnings.append("撮り直しの差し替えの途中で台帳を戻せませんでした。台帳を確かめてください")
-            self._record_guides(reading, [new])
             processor.enqueue([new])
             reason = cli.safe_message(exc)
             with reading.result_lock:
@@ -2234,7 +2214,12 @@ class App:
             self.warnings.append(result["error"])
             return None
         # N の保留と成果物を外し（N は S に変わった）、S を処理し直す。
-        self._record_guides(reading, [old, *shots[1:]])
+        guide = rows[0]["guide"] if "guide" in rows[0] else correct.guide_for(raw, new)
+        try:
+            correct.write_guide(raw, old, guide)
+            correct.write_guide(raw, new, None)
+        except (OSError, ValueError, RecursionError) as exc:
+            self.warnings.append(f"撮影の中央線を記録できませんでした（{cli.safe_message(exc)}）")
         processor.discard([new])
         processor.update_pending(add=[old])
         for extra in shots[1:]:
@@ -2501,6 +2486,7 @@ class App:
                 reading = Reading(id, book.title, kind, scanner, guard,
                                   kind=kind, target=target, result=result, detector=detector,
                                   gutter=gutter if valid_gutter(gutter) else None)
+                scanner.guide = reading.gutter
                 self.active = reading
                 self.last_capture = None
                 self.camera.open(self.finished)
@@ -2589,7 +2575,9 @@ class App:
                 raise ValueError("book.json を読めないため中央線を保存できません") from exc
             meta["gutter"] = x
             write_json(path, meta)
-            reading.gutter = x
+            with reading.scanner.changed:
+                reading.gutter = x
+                reading.scanner.guide = x
         return {"gutter": x}
 
     def reading_strip(self):

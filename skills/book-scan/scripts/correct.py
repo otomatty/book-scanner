@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from math import ceil
 from pathlib import Path
@@ -24,6 +26,7 @@ import cv2
 import numpy as np
 
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
+_GUIDES_LOCK = threading.Lock()
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
 CROP_VERSION = 10
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
@@ -479,6 +482,48 @@ def read_guides(raw_dir: Path, notes: list[str]) -> dict[str, float]:
         notes.append("raw/guides.json を読めないため、中央線を自動で探す")
         return {}
     return {shot: x for shot, x in guides.items() if type(x) in (int, float) and 0 <= x <= 1}
+
+
+def guide_for(raw_dir: Path, shot: str) -> float | None:
+    return read_guides(raw_dir, []).get(shot)
+
+
+def write_guide(raw_dir: Path, shot: str, guide: float | None) -> None:
+    path = raw_dir / "guides.json"
+    with _GUIDES_LOCK:
+        try:
+            guides = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            guides = {}
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("中央線の記録の形式が不正") from exc
+        if not isinstance(guides, dict):
+            raise ValueError("中央線の記録の形式が不正")
+        if guide is None:
+            if shot not in guides:
+                return
+            del guides[shot]
+        else:
+            current = guides.get(shot)
+            if type(current) in (int, float) and current == guide:
+                return
+            guides[shot] = guide
+
+        with tempfile.NamedTemporaryFile(dir=raw_dir, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            temporary.write_text(json.dumps(guides, ensure_ascii=False, allow_nan=False) + "\n",
+                                 encoding="utf-8", newline="\n")
+            for attempt in range(4):
+                try:
+                    temporary.replace(path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 3:
+                        raise
+                    time.sleep(.05)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def run(args: argparse.Namespace) -> int:

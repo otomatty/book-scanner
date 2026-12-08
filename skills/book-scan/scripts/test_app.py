@@ -1080,14 +1080,15 @@ def test_app_feed_uses_file_name_difference(tmp_path):
 
     library.processor("one").enqueue = enqueue
     scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
-    reading = app.Reading("one", "one", "reading", scanner, None, gutter=0.5031)
+    app.write_json(guides, {"0001": 0.5031, "0002": 0.48})
+    reading = app.Reading("one", "one", "reading", scanner, None, gutter=0.60)
     library.feed(reading)
     library.feed(reading)
-    assert queued == [(["0001", "0002"], {"0001": 0.5031, "0002": 0.5031})]
+    assert queued == [(["0001", "0002"], {"0001": 0.5031, "0002": 0.48})]
     # 撮り直しで 0002 が消え、また同じ番号で撮れたら、もう一度入れる。
     scanner.shots = [{"file": "0001.jpg"}]
     library.feed(reading)
-    reading.gutter = None
+    app.correct.write_guide(raw, "0002", None)
     scanner.shots = [{"file": "0001.jpg"}, {"file": "0002.jpg"}]
     library.feed(reading)
     assert queued[-1] == (["0002"], {"0001": 0.5031})
@@ -1110,7 +1111,7 @@ def test_feed_preserves_unreadable_guides(tmp_path, contents):
 
     assert guides.read_bytes() == contents
     assert queued == [["0002"]]
-    assert any("中央線を記録できませんでした" in warning for warning in library.warnings)
+    assert not library.warnings
 
 
 def test_shutdown_closes_processors(tmp_path):
@@ -1869,10 +1870,13 @@ def test_retake_without_shot_changes_nothing(capture_app, monkeypatch):
 def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
+    app.write_json(path / "book.json", {"gutter": 0.49})
+    app.write_json(path / "raw" / "guides.json", {"0001": 0.57})
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("moving"), FakeDecision("stable", capture=True)))
 
     def broken(book, shot):
+        library.active.gutter = 0.58
         raise OSError("disk")
 
     monkeypatch.setattr(ledger, "record_retake", broken)
@@ -1883,6 +1887,7 @@ def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
     assert library.warnings and "/" not in library.warnings[0]
     assert jpeg_level(path / "raw" / "0001.jpg") == 50
     assert jpeg_level(path / "raw" / "0002.jpg") == 120
+    assert app.read_json(path / "raw" / "guides.json", {}) == {"0001": 0.57, "0002": 0.49}
     assert not list((path / "raw" / "_retake").glob("*.jpg"))
     # 台帳も差し替え前に戻る: 0001 は古いまま、0002 は単独の撮影として残り、処理される。
     shots = ledger.load(path)["shots"]
@@ -2120,12 +2125,14 @@ def test_reading_gutter_http(capture_app, monkeypatch, mode):
     assert post({"x": 0.52})[0] == 400
     library.start("one", mode)
     assert gutter() == 0.48
+    assert library.active.scanner.guide == 0.48
     for data in ({}, *({"x": value} for value in (0.0499, 0.9501, True, "0.5", [], float("inf"), float("nan")))):
         assert post(data)[0] == 400
     assert app.read_json(meta_path, {}) == metadata
     for value in (0.05, 0.5031, 0.95, None):
         assert post({"x": value}) == (200, {"gutter": value})
         assert gutter() == value
+        assert library.active.scanner.guide == value
         assert app.read_json(meta_path, {}) == {**metadata, "gutter": value}
     library.stop()
     assert gutter() is None
@@ -2323,6 +2330,8 @@ def test_feed_requeues_improved(tmp_path):
     scanner = SimpleNamespace(shots=[{"file": "0002.jpg"}], improved=[], retaken=[])
     # 0001 は前の回の撮影（今の回の shots にない）。
     reading = app.Reading("one", "one", "reading", scanner, None, fed={"0002.jpg"}, gutter=0.56)
+    guides = {"0001": 0.45, "0002": 0.48}
+    app.write_json(path / "raw" / "guides.json", guides)
     library.feed(reading)
     assert queued == []
     scanner.improved = [{"file": "0001.jpg"}]
@@ -2331,7 +2340,7 @@ def test_feed_requeues_improved(tmp_path):
     scanner.improved.append({"file": "0002.jpg"})
     library.feed(reading)
     assert queued == [["0001"], ["0002"]]
-    assert app.read_json(path / "raw" / "guides.json", {}) == {"0001": 0.56, "0002": 0.56}
+    assert app.read_json(path / "raw" / "guides.json", {}) == guides
 
 
 def test_close_counts_unfinished_finalize(tmp_path, fake_process, monkeypatch):

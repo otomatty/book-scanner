@@ -288,6 +288,31 @@ def run_correct(args: list[str], expected_code: int = 0) -> dict:
     return summary
 
 
+def test_write_guide_adds_and_removes_entries(tmp_path) -> None:
+    path = tmp_path / "guides.json"
+    correct.write_guide(tmp_path, "0001", None)
+    assert not path.exists()
+    correct.write_guide(tmp_path, "0001", 0.45)
+    correct.write_guide(tmp_path, "0002", 0.51)
+    assert correct.read_guides(tmp_path, []) == {"0001": 0.45, "0002": 0.51}
+    correct.write_guide(tmp_path, "0001", None)
+    assert correct.read_guides(tmp_path, []) == {"0002": 0.51}
+
+    with patch.object(Path, "replace", side_effect=AssertionError("unchanged file")):
+        correct.write_guide(tmp_path, "0002", 0.51)
+        correct.write_guide(tmp_path, "0001", None)
+
+
+def test_write_guide_preserves_unreadable_file(tmp_path) -> None:
+    path = tmp_path / "guides.json"
+    for contents in (b'{"0001": 0.51,', b'[]', b'\xff'):
+        path.write_bytes(contents)
+        with np.testing.assert_raises(ValueError):
+            correct.write_guide(tmp_path, "0002", 0.51)
+        assert path.read_bytes() == contents
+        assert correct.guide_for(tmp_path, "0002") is None
+
+
 def test_run_retries_guides_after_permission_error(tmp_path, monkeypatch) -> None:
     raw = tmp_path / "sample" / "raw"
     raw.mkdir(parents=True)
