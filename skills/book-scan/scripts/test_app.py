@@ -2302,7 +2302,9 @@ def test_reading_gutter_http(capture_app, monkeypatch, mode):
     assert gutter() is None
     assert post({"x": 0.52})[0] == 400
     started = library.start("one", mode)
-    target = {"book": started["book"], "session": started["session"]}
+    target = {"book": started["book"], "session": started["session"], "reading_id": started["reading_id"]}
+    assert isinstance(target["reading_id"], str) and target["reading_id"]
+    assert json.loads(send("GET", "/api/reading")[2])["reading_id"] == target["reading_id"]
     assert gutter() == 0.48
     assert library.active.scanner.guide == 0.48
     original = meta_path.read_bytes()
@@ -2310,7 +2312,11 @@ def test_reading_gutter_http(capture_app, monkeypatch, mode):
                  {**target, "book": "two", "x": 0.52},
                  {**target, "session": "別の回", "x": 0.52},
                  {**target, "book": 1, "x": 0.52},
-                 {**target, "session": None, "x": 0.52}):
+                 {**target, "session": None, "x": 0.52},
+                 {**target, "reading_id": "別の読書", "x": 0.52},
+                 {**target, "reading_id": 1, "x": 0.52},
+                 {**target, "reading_id": None, "x": 0.52},
+                 {"book": target["book"], "session": target["session"], "x": 0.52}):
         status, body = post(data)
         assert status == 400 and "中央線を保存しませんでした" in body["error"]
         assert meta_path.read_bytes() == original
@@ -2325,6 +2331,17 @@ def test_reading_gutter_http(capture_app, monkeypatch, mode):
         assert app.read_json(meta_path, {}) == {**metadata, "gutter": value}
     library.stop()
     assert gutter() is None
+    assert json.loads(send("GET", "/api/reading")[2])["reading_id"] is None
+
+    # 同じ本を読み直すと撮影の回は同じでも、前の読書の要求は保存されない。
+    restarted = library.start("one", mode)
+    assert restarted["session"] == target["session"] and restarted["reading_id"] != target["reading_id"]
+    before = meta_path.read_bytes()
+    status, body = post({**target, "x": 0.52})
+    assert status == 400 and "中央線を保存しませんでした" in body["error"]
+    assert meta_path.read_bytes() == before
+    assert post({**target, "reading_id": restarted["reading_id"], "x": 0.52})[0] == 200
+    library.stop()
 
     other = path.parent / "two"
     other.mkdir()
@@ -2347,7 +2364,8 @@ def test_reading_gutter_preserves_unreadable_book(tmp_path, contents):
     library.active = app.Reading("one", "one", "reading", scanner, None, gutter=0.48)
 
     with pytest.raises(ValueError, match="book.json を読めないため中央線を保存できません"):
-        library.set_reading_gutter({"book": "one", "session": scanner.session, "x": 0.5031})
+        library.set_reading_gutter({"book": "one", "session": scanner.session,
+                                    "reading_id": library.active.reading_id, "x": 0.5031})
 
     assert metadata.read_bytes() == contents
     assert library.active.gutter == 0.48

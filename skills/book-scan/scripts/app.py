@@ -1687,6 +1687,8 @@ class Reading:
     unplaced: list = field(default_factory=list)
     side: str | None = None
     gutter: float | None = None
+    # 読書を始めるたびに新しくなる ID。同じ本・同じ回を読み直したときの古い要求を見分ける。
+    reading_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
     def __post_init__(self):
         if self.kind is None:
@@ -2535,7 +2537,8 @@ class App:
                         self.processor(id).enqueue(left)
                     if self.finalize_pending(id):
                         self.processor(id).finalize()
-                return {"book": id, "session": scanner.session, "mode": kind, "kind": kind, "target": target}
+                return {"book": id, "session": scanner.session, "reading_id": reading.reading_id,
+                        "mode": kind, "kind": kind, "target": target}
             except BaseException:
                 self.active = None
                 guard.__exit__(None, None, None)
@@ -2563,6 +2566,7 @@ class App:
             return {"phase": "shelf" if active is None else "register", "book": None, "session": None, "mode": None, "scanner": None,
                     "attention": None, "today_pages": 0, "state": None, "count": 0, "improvements": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None, "gutter": None,
+                    "reading_id": None,
                     "processing": None, "kind": None if active is None else "register", "target": None,
                     "armed": None if active is None else (True if getattr(active, "side", None) == "mat"
                                                           else getattr(active.detector, "armed", None)),
@@ -2573,6 +2577,7 @@ class App:
         error = active.scanner.error
         return {
             "phase": "reading", "book": active.id, "title": active.title, "session": session,
+            "reading_id": active.reading_id,
             "mode": active.mode, "scanner": status, "attention": attention,
             "today_pages": session_group(derived, session).get("pages", 0),
             "state": status.get("state"), "count": status.get("count", 0),
@@ -2592,9 +2597,10 @@ class App:
             reading = self.active
             if reading is None or reading.kind not in ("reading", "batch"):
                 raise ValueError("読書中の本がありません")
-            book, session = data.get("book"), data.get("session")
-            if (not isinstance(book, str) or not isinstance(session, str)
-                    or book != reading.id or session != reading.scanner.session):
+            book, session, reading_id = data.get("book"), data.get("session"), data.get("reading_id")
+            if (not isinstance(book, str) or not isinstance(session, str) or not isinstance(reading_id, str)
+                    or book != reading.id or session != reading.scanner.session
+                    or reading_id != reading.reading_id):
                 raise ValueError("読書中の本か撮影の回が変わったため中央線を保存しませんでした")
             x = data.get("x")
             if "x" not in data or (x is not None and not valid_gutter(x)):

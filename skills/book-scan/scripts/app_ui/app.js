@@ -877,14 +877,14 @@ function mountReading(info, opening = false) {
   document.body.classList.add("dark");
   app.innerHTML = readingView(info, opening);
   readingPanel = {
-    gutter: mountGutter(info.gutter ?? null, info.book, info.session),
+    gutter: mountGutter(info.gutter ?? null, info.book, info.session, info.reading_id),
     strip: mountShotStrip(info.book),
   };
   updateSoundButton();
   showControls();
 }
 
-function mountGutter(initial, book, session) {
+function mountGutter(initial, book, session, readingId) {
   const handle = app.querySelector(".gutter-handle");
   const automatic = app.querySelector(".gutter-controls small");
   const reset = app.querySelector(".gutter-controls button");
@@ -912,7 +912,7 @@ function mountGutter(initial, book, session) {
   }
 
   function send(x) {
-    if (!handle.isConnected || session === undefined) return;
+    if (!handle.isConnected || session == null || readingId == null) return;
     revision++;
     queued = x;
     sending ??= drain();
@@ -923,7 +923,7 @@ function mountGutter(initial, book, session) {
       const x = queued;
       queued = undefined;
       try {
-        const result = await request("/api/reading/gutter", { book, session, x });
+        const result = await request("/api/reading/gutter", { book, session, reading_id: readingId, x });
         saved = result.gutter;
       } catch (error) {
         if (handle.isConnected) report(error);
@@ -997,6 +997,13 @@ function mountGutter(initial, book, session) {
       }
       if (pending) send(value);
       await sending;
+    },
+    // 読書を始めた直後など、後から届いた撮影の回と読書の ID を使う。
+    identify(nextSession, nextReadingId) {
+      if (typeof nextSession === "string" && typeof nextReadingId === "string") {
+        session = nextSession;
+        readingId = nextReadingId;
+      }
     },
     pollVersion: () => sending || pointer !== undefined || keyTimer !== undefined ? null : revision,
     update(x, version) {
@@ -1180,6 +1187,7 @@ function updateReading(info, gutterVersion = readingPanel.gutter.pollVersion()) 
     };
     preview.src = `/preview.jpg?t=${Date.now()}`;
   }
+  readingPanel.gutter.identify(info.session, info.reading_id);
   readingPanel.gutter.update(info.gutter ?? null, gutterVersion);
   void readingPanel.strip(info);
 }
