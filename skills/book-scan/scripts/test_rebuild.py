@@ -81,23 +81,23 @@ def test_render_haiku() -> None:
     assert rebuild.valid_blocks(data)
     notes = []
     html = rebuild.render_haiku("0001L", layout, data, 2456, 3720, {6: ("0001L-fig1.jpg", 10.26)}, notes)
-    assert '<meta name="page-size-mm" content="209.9 317.9">' in html
+    assert '<meta name="page-size-mm" content="37.7 30.0">' in html
     assert '<meta name="rebuild" content="haiku">' in html
     assert rebuild._parse_rebuild_meta(html).haiku_response is None
-    assert 'padding: 0.85mm 201.37mm 311.11mm 0.85mm; font-size: 2.39mm;' in html
+    assert 'padding: 12.00mm 15.00mm 12.00mm 15.00mm; font-size: 2.39mm;' in html
     assert "line-height: 1.5;" in html
     assert 'line-height: ' not in html.split('<div class="page" style="', 1)[1].split('">', 1)[0]
-    assert '<h2 data-block="0" data-orig="0.0054 0.0134" data-orig-x="0.0041">見出し &lt;1&gt;</h2>' in html
-    assert '<p data-block="1" data-orig="0.0054 0.0134" data-orig-x="0.0041">最初の段落です。</p>' in html
-    assert '<p data-block="2" data-orig="0.0054 0.0161" data-orig-x="0.0041">one two</p>' in html
+    assert '<h2 data-block="0" data-orig="0.4287 0.5143" data-orig-x="0.3980">見出し &lt;1&gt;</h2>' in html
+    assert '<p data-block="1" data-orig="0.4287 0.5143" data-orig-x="0.3980">最初の段落です。</p>' in html
+    assert '<p data-block="2" data-orig="0.4287 0.5428" data-orig-x="0.3980">one two</p>' in html
     assert (
-        '<pre style="line-height: 1.744; font-size: 0.86em" data-block="3" data-orig="0.0054 0.0134" data-orig-x="0.0041">'
+        '<pre style="line-height: 1.744; font-size: 0.86em" data-block="3" data-orig="0.4287 0.5143" data-orig-x="0.3980">'
         '<code>if x &lt; 2:\n    print(x)</code></pre>'
     ) in html
     assert 'data-latex="x &lt; &quot;y&quot;"><span class="ocr">x &lt; &quot;y&quot;</span>' in html
-    assert '<table data-block="5" data-orig="0.0027 0.0134" data-orig-x="0.0041"><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>' in html
+    assert '<table data-block="5" data-orig="0.4002 0.5143" data-orig-x="0.3980"><tr><td>&lt;a&gt;</td><td>&amp;b</td></tr></table>' in html
     assert (
-        '<figure class="ocr-figure" style="width: 10.26mm" data-block="6" data-orig="0.0054 0.0215" data-orig-x="0.0081">'
+        '<figure class="ocr-figure" style="width: 10.26mm" data-block="6" data-orig="0.4287 0.5998" data-orig-x="0.4206">'
         '<img src="../figures/0001L-fig1.jpg"></figure>'
     ) in html
     assert '<p class="unplaced">余った &amp; 行</p>' in html
@@ -137,13 +137,13 @@ def test_haiku_transcriptions_and_code_style() -> None:
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
     assert (
         '<pre style="margin-top: 0.316em; margin-left: 2.041em; line-height: 1.102; font-size: 0.70em"'
-        ' data-block="2" data-orig="0.2286 0.3429" data-orig-x="0.1429">'
+        ' data-block="2" data-orig="0.5034 0.6374" data-orig-x="0.3003">'
     ) in html
     assert '<code>src/\n├── cart/\n│   &lt;item&gt;&amp;</code></pre>' in html
-    assert '<div class="running" data-block="0" data-orig="0.0000 0.0229" data-orig-x="0.0714">章 &amp; 節</div>' in html
+    assert '<div class="running" data-block="0" data-orig="0.2353 0.2621" data-orig-x="0.2337">章 &amp; 節</div>' in html
     assert (
         '<div class="running" style="margin-top: 0.991em; margin-left: 1.786em"'
-        ' data-block="3" data-orig="0.4286 0.4514" data-orig-x="0.1429">142</div>'
+        ' data-block="3" data-orig="0.7379 0.7647" data-orig-x="0.3003">142</div>'
     ) in html
 
 
@@ -200,16 +200,16 @@ def test_missing_running_transcription_requires_ocr_lines() -> None:
     ]}
     assert rebuild.valid_blocks(data)
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
-    assert '<div class="running" data-block="0" data-orig="0.0250 0.0625" data-orig-x="0.0143">柱</div>' in html
+    assert '<div class="running" data-block="0" data-orig="0.4517 0.5483" data-orig-x="0.3980">柱</div>' in html
     assert html.count('class="running"') == 1
     assert '<div class="bottom-running">' not in html
 
 
-def test_haiku_body_left_uses_page_padding_origin() -> None:
+def test_haiku_body_left_uses_content_origin() -> None:
     text = "文" * 10
-    for head_left, left_padding, paragraph_style in (
-        (50, "4.27mm", ' style="margin-left: 1.429em"'),
-        (100, "8.55mm", ""),
+    for head_left, head_x, paragraph_x, paragraph_style in (
+        (50, "0.2337", "0.3003", ' style="margin-left: 1.429em"'),
+        (100, "0.2504", "0.2504", ""),
     ):
         layout = {"lines": [
             line(0, "柱", (head_left, 0, 250, 30)),
@@ -217,9 +217,41 @@ def test_haiku_body_left_uses_page_padding_origin() -> None:
         ]}
         data = {"blocks": [block("running_head", "l0"), block("paragraph", "l1")]}
         html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
-        assert f"padding: 0.00mm 21.37mm 61.54mm {left_padding};" in html
-        assert f'<div class="running" data-block="0" data-orig="0.0000 0.0375" data-orig-x="{head_left / 700:.4f}">柱</div>' in html
-        assert f'<p{paragraph_style} data-block="1" data-orig="0.0500 0.1000" data-orig-x="0.1429">{text}</p>' in html
+        assert "padding: 12.00mm 15.00mm 12.00mm 15.00mm;" in html
+        assert f'<div class="running" data-block="0" data-orig="0.3891 0.4723" data-orig-x="{head_x}">柱</div>' in html
+        assert f'<p{paragraph_style} data-block="1" data-orig="0.5000 0.6109" data-orig-x="{paragraph_x}">{text}</p>' in html
+
+
+def test_fixed_margins_ignore_the_adjacent_page() -> None:
+    text = "文" * 10
+    lines = [
+        line(0, "柱", (300, 0, 420, 25)),
+        line(1, text, (300, 45, 650, 85)),
+        line(2, text, (370, 160, 720, 200)),
+    ]
+    blocks = [
+        block("running_head", "l0"),
+        block("paragraph", "l1", box=[0, 0, 1200, 900]),
+        block("paragraph", "l2"),
+    ]
+    adjacent = line(3, "隣のページ", (10, 10, 180, 500))
+    for unplaced in ([], [adjacent]):
+        layout = {"lines": lines + unplaced}
+        html = rebuild.render_haiku("0001L", layout, {"blocks": blocks}, 1200, 900, {}, [])
+        assert '<meta name="content-box" content="300 0 720 200">' in html
+        assert '<meta name="page-size-mm" content="65.9 41.1">' in html
+        assert 'class="page" style="width: 65.9mm; height: 41.1mm; padding: 12.00mm 15.00mm 12.00mm 15.00mm;' in html
+        body = re.search(r'<p(?: style="([^"]*)")? data-block="1" data-orig="[^"]+" data-orig-x="([^"]+)">', html)
+        assert body is not None
+        assert "margin-left" not in (body[1] or "")
+        assert abs(float(body[2]) - 15 / (420 / rebuild.PX_PER_MM + 30)) < 0.0001
+        assert re.search(r'<p style="[^"]*margin-left: 2.000em" data-block="2"', html)
+
+
+def test_content_box_without_positioned_blocks() -> None:
+    for lines, expected in (([line(0, "OCR")], "10 20 100 50"), ([], "0 0 117 234")):
+        html = rebuild.render_haiku("0001L", {"lines": lines}, {"blocks": []}, 117, 234, {}, [])
+        assert f'<meta name="content-box" content="{expected}">' in html
 
 
 def test_haiku_spacing_and_indents() -> None:
@@ -235,14 +267,14 @@ def test_haiku_spacing_and_indents() -> None:
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 700, 700, {}, [])
     assert 'font-size: 2.99mm; line-height: 5.13mm;' in html
-    assert f'<p style="text-indent: 1em" data-block="0" data-orig="0.0286 0.2571" data-orig-x="0.1429">{text * 3}</p>' in html
+    assert f'<p style="text-indent: 1em" data-block="0" data-orig="0.1895 0.4055" data-orig-x="0.2276">{text * 3}</p>' in html
     assert (
         '<p style="margin-top: 1.714em; margin-left: 2.000em"'
-        f' data-block="1" data-orig="0.3714 0.5143" data-orig-x="0.2429">{text * 2}</p>'
+        f' data-block="1" data-orig="0.5135 0.6485" data-orig-x="0.3184">{text * 2}</p>'
     ) in html
     assert (
         '<p class="li" style="padding-left: 1.000em; text-indent: -1.000em"'
-        f' data-block="2" data-orig="0.5429 0.6857" data-orig-x="0.1429">{text * 2}</p>'
+        f' data-block="2" data-orig="0.6755 0.8105" data-orig-x="0.2276">{text * 2}</p>'
     ) in html
 
     for pitch, expected in ((40, "3.59mm"), (100, "6.58mm")):
@@ -269,16 +301,16 @@ def test_haiku_spacing_uses_block_font_scale() -> None:
         block("footnote", "l4"),
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
-    assert f'<p style="margin-top: 1.500em" data-block="1" data-orig="0.1750 0.2250" data-orig-x="0.1429">{text}</p>' in html
+    assert f'<p style="margin-top: 1.500em" data-block="1" data-orig="0.2828 0.3262" data-orig-x="0.2337">{text}</p>' in html
     assert (
         '<h2 style="margin-top: 1.000em; margin-left: 1.000em; font-size: 1.50em; line-height: 1.150"'
-        ' data-block="2" data-orig="0.3250 0.4000" data-orig-x="0.2286">見出し</h2>'
+        ' data-block="2" data-orig="0.4131 0.4783" data-orig-x="0.3136">見出し</h2>'
         in html
     )
     assert '.caption, .footnote, .running { font-size: 0.8em; }' in html
     assert (
         '<p class="footnote" style="margin-top: 1.875em; margin-left: 1.875em"'
-        ' data-block="4" data-orig="0.7750 0.8250" data-orig-x="0.2286">脚注2</p>'
+        ' data-block="4" data-orig="0.8041 0.8475" data-orig-x="0.3136">脚注2</p>'
     ) in html
 
 
@@ -300,10 +332,10 @@ def test_haiku_spacing_uses_scaled_figure_and_table_boxes() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {1: ("figure.jpg", 29.91)}, [], scale=0.5)
     assert (
         '<figure class="ocr-figure" style="width: 29.91mm; margin-top: 1.714em"'
-        ' data-block="1" data-orig="0.2500 0.3750" data-orig-x="0.1314">'
+        ' data-block="1" data-orig="0.3139 0.4118" data-orig-x="0.2475">'
     ) in html
-    assert '<table data-block="2" data-orig="0.4000 0.5625" data-orig-x="0.1343">' in html
-    assert f'<p style="margin-top: 6.857em" data-block="3" data-orig="0.9000 0.9500" data-orig-x="0.1429">{text}</p>' in html
+    assert '<table data-block="2" data-orig="0.4314 0.5588" data-orig-x="0.2504">' in html
+    assert f'<p style="margin-top: 6.857em" data-block="3" data-orig="0.8233 0.8625" data-orig-x="0.2588">{text}</p>' in html
 
 
 def test_haiku_headings_and_footnotes() -> None:
@@ -328,11 +360,11 @@ def test_haiku_headings_and_footnotes() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
     assert (
         '<h2 style="font-size: 1.50em; line-height: 1.150"'
-        ' data-block="0" data-orig="0.0250 0.1000" data-orig-x="0.1429">6.1.3.1　複雑な</h2>'
+        ' data-block="0" data-orig="0.1403 0.2002" data-orig-x="0.2504">6.1.3.1　複雑な</h2>'
     ) in html
     assert "図7-5デザイン</h2>" in html
     assert "第1章はじめに</h2>" in html
-    assert 'font-size: 2.00em; line-height: 1.150" data-block="2" data-orig="0.2000 0.3125" data-orig-x="0.1429">７．２　設定</h2>' in html
+    assert 'font-size: 2.00em; line-height: 1.150" data-block="2" data-orig="0.2802 0.3701" data-orig-x="0.2504">７．２　設定</h2>' in html
     assert "display: flex; flex-direction: column;" in html
     assert ".footnotes { margin-top: auto; border-top: 0.2mm solid #888; }" in html
     body, footnotes = html.split('<div class="footnotes">', 1)
@@ -340,7 +372,7 @@ def test_haiku_headings_and_footnotes() -> None:
     assert 'class="footnote"' not in body
     assert "margin-top" not in body.rsplit("<p", 1)[1]
     footnotes = footnotes.split("</div>", 1)[0]
-    assert '<p class="footnote" data-block="5" data-orig="0.8000 0.8500" data-orig-x="0.1429">脚注 &lt;1&gt;</p>' in footnotes
+    assert '<p class="footnote" data-block="5" data-orig="0.7598 0.7998" data-orig-x="0.2504">脚注 &lt;1&gt;</p>' in footnotes
     assert re.search(r'<p class="footnote"[^>]*>脚注 &amp; 2</p>', footnotes)
 
 
@@ -361,9 +393,9 @@ def test_large_headings_use_their_own_line_height() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
     assert 'font-size: 2.99mm; line-height: 3.59mm;' in html
     assert (
-        'font-size: 2.00em; line-height: 1.300" data-block="1" data-orig="0.1375 0.3387" data-orig-x="0.1429">折り返した見出し</h2>'
+        'font-size: 2.00em; line-height: 1.300" data-block="1" data-orig="0.3772 0.6408" data-orig-x="0.2504">折り返した見出し</h2>'
     ) in html
-    assert 'font-size: 2.00em; line-height: 1.150" data-block="2" data-orig="0.3500 0.4375" data-orig-x="0.1429">一行の見出し</h2>' in html
+    assert 'font-size: 2.00em; line-height: 1.150" data-block="2" data-orig="0.6555 0.7701" data-orig-x="0.2504">一行の見出し</h2>' in html
 
 
 def test_bottom_running_blocks() -> None:
@@ -391,7 +423,7 @@ def test_bottom_running_blocks() -> None:
         assert ">下の柱</div>" in footer
         if footnotes:
             assert (
-                '<div class="footnotes">\n<p class="footnote" data-block="6" data-orig="0.8000 0.8375" data-orig-x="0.1429">'
+                '<div class="footnotes">\n<p class="footnote" data-block="6" data-orig="0.7698 0.7998" data-orig-x="0.2504">'
                 '脚注</p>\n</div>'
             ) in body
         else:
@@ -430,8 +462,8 @@ def test_running_row_anchors_left_and_right() -> None:
     assert '.running-row > .running { position: absolute; top: 0; white-space: nowrap; }' in html
     assert (
         '<div class="running-row" style="height: 1.716em">\n'
-        '<div class="running" style="left: 2.99mm" data-block="0" data-orig="0.0375 0.0625" data-orig-x="0.1071">柱</div>\n'
-        '<div class="running" style="right: 2.56mm" data-block="1" data-orig="0.0500 0.0750" data-orig-x="0.7714">12</div>\n'
+        '<div class="running" style="left: 2.99mm" data-block="0" data-orig="0.3114 0.3558" data-orig-x="0.2311">柱</div>\n'
+        '<div class="running" style="right: 2.56mm" data-block="1" data-orig="0.3336 0.3780" data-orig-x="0.7415">12</div>\n'
         '</div>\n'
         '<p style="margin-top: 0.571em" data-block="2"'
     ) in html
@@ -447,8 +479,8 @@ def test_running_row_anchors_both_on_right() -> None:
     html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
     assert (
         '<div class="running-row" style="height: 1.200em">\n'
-        '<div class="running" style="right: 5.98mm" data-block="0" data-orig="0.0250 0.0500" data-orig-x="0.5714">柱</div>\n'
-        '<div class="running" style="right: 0.85mm" data-block="1" data-orig="0.0250 0.0500" data-orig-x="0.8000">12</div>\n'
+        '<div class="running" style="right: 5.98mm" data-block="0" data-orig="0.3503 0.4002" data-orig-x="0.5832">柱</div>\n'
+        '<div class="running" style="right: 0.85mm" data-block="1" data-orig="0.3503 0.4002" data-orig-x="0.7608">12</div>\n'
         '</div>'
     ) in html
 
@@ -464,7 +496,7 @@ def test_running_blocks_with_insufficient_overlap_stay_separate() -> None:
         html = rebuild.render_haiku("0001L", layout, data, 700, 800, {}, [])
         assert '<div class="running-row"' not in html
         assert (
-            '<div class="running" data-block="0" data-orig="0.0250 0.0500" data-orig-x="0.0714">柱</div>\n'
+            '<div class="running" data-block="0" data-orig="0.3503 0.4002" data-orig-x="0.1948">柱</div>\n'
             '<div class="running" style="'
         ) in html
         assert re.search(r'<div class="running" style="[^"]*margin-left: [^"]+" data-block="1"[^>]*>12</div>', html)
@@ -482,10 +514,10 @@ def test_bottom_running_row_uses_first_top_for_margin() -> None:
     assert html.count('<div class="running-row"') == 1
     assert (
         '<div class="bottom-running">\n'
-        '<div class="running" data-block="1" data-orig="0.8125 0.8375" data-orig-x="0.0714">柱1</div>\n'
+        '<div class="running" data-block="1" data-orig="0.7514 0.7732" data-orig-x="0.1948">柱1</div>\n'
         '<div class="running-row" style="height: 1.200em; margin-top: 1.000em">\n'
-        '<div class="running" style="left: 2.14mm" data-block="2" data-orig="0.8875 0.9125" data-orig-x="0.1071">柱2</div>\n'
-        '<div class="running" style="right: 0.85mm" data-block="3" data-orig="0.8975 0.9225" data-orig-x="0.8000">12</div>\n'
+        '<div class="running" style="left: 2.14mm" data-block="2" data-orig="0.8167 0.8385" data-orig-x="0.2225">柱2</div>\n'
+        '<div class="running" style="right: 0.85mm" data-block="3" data-orig="0.8254 0.8472" data-orig-x="0.7608">12</div>\n'
         '</div>\n</div>'
     ) in html
 
@@ -499,7 +531,7 @@ def test_empty_table_preserves_ocr_lines() -> None:
     ):
         data = {"blocks": [block("table", *ids, table_rows=rows, box=[10, 10, 80, 50])]}
         html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, [])
-        assert f'<p class="table-text" data-block="0" data-orig="0.0427 0.2137" data-orig-x="0.0855">{expected}</p>' in html
+        assert f'<p class="table-text" data-block="0" data-orig="0.4377 0.5623" data-orig-x="0.3980">{expected}</p>' in html
         assert "<table" not in html
 
 
@@ -511,19 +543,24 @@ def test_empty_latex_preserves_ocr_lines() -> None:
         notes = []
         html = rebuild.render_haiku("0001L", layout, data, 117, 234, {}, notes)
         assert "data-latex" not in html
-        assert '<p data-block="0" data-orig="0.0855 0.2137" data-orig-x="0.0855">x &lt; 2 &amp; y<br>y &gt; 0</p>' in html
+        assert '<p data-block="0" data-orig="0.4517 0.5483" data-orig-x="0.3980">x &lt; 2 &amp; y<br>y &gt; 0</p>' in html
         assert notes == []
 
 
-def test_figure_sets_top_padding() -> None:
+def test_content_box_includes_only_saved_figure_crops() -> None:
     layout = {"lines": [line(0, "図の説明", (100, 1317, 500, 1350))]}
     data = {"blocks": [
         block("figure", box=[60, 117, 500, 650]),
         block("caption", "l0"),
     ]}
     html = rebuild.render_haiku("0001L", layout, data, 1404, 2792, {}, [], scale=0.5)
-    assert "padding: 20.00mm" in html
+    assert '<meta name="content-box" content="100 1317 500 1350">' in html
     assert 'data-block="0"' not in html
+    html = rebuild.render_haiku(
+        "0001L", layout, data, 1404, 2792, {0: ("figure.jpg", 75.21)}, [], scale=0.5,
+    )
+    assert '<meta name="content-box" content="100 234 1000 1350">' in html
+    assert "padding: 12.00mm 15.00mm 12.00mm 15.00mm;" in html
 
 
 def test_figure_preserves_ocr_lines() -> None:
@@ -545,7 +582,7 @@ def test_figure_preserves_ocr_lines() -> None:
     assert '.ocr-hidden { position: absolute; left: 0; top: 0; color: transparent;' in html
     assert 'fitOcrText();' in html
     without_crop = rebuild.render_haiku("0001L", layout, data, 150, 200, {}, [], scale=0.5)
-    assert '<p data-block="0" data-orig="0.1000 0.6000" data-orig-x="0.1333">縦 &amp; ラベル図の外</p>' in without_crop
+    assert '<p data-block="0" data-orig="0.3687 0.6313" data-orig-x="0.4488">縦 &amp; ラベル図の外</p>' in without_crop
 
 
 def test_estimate_font_size_mm() -> None:
@@ -934,7 +971,7 @@ def test_backfill_existing_haiku_page() -> None:
         html_dir.mkdir()
         rebuild_input = _rebuild_input(book)
         meta = f'<meta name="rebuild-input" content="{rebuild_input}">'
-        haiku = '<meta name="rebuild" content="haiku">' + meta
+        haiku = '<meta name="rebuild" content="haiku"><meta name="content-box" content="10 20 100 50">' + meta
         haiku_path = html_dir / "0001L.html"
         haiku_path.write_text(haiku, encoding="utf-8")
         image_html = html_dir / "0001R.html"
@@ -1160,12 +1197,20 @@ def test_reuse_without_key() -> None:
             patch.object(rebuild, "prepare_image", side_effect=AssertionError("unexpected JPEG encoding")),
         ):
             summary = _run(book, "--force", "--reuse", "--max-edge", "234")
+            html = html_path.read_text(encoding="utf-8")
+            legacy = re.sub(r'<meta name="content-box" content="[^"]+">\n', "", html)
+            assert legacy != html
+            html_path.write_text(legacy, encoding="utf-8")
+            migrated = _run(book)
+            assert migrated["rebuilt"] == migrated["reused"] == ["0001L"]
+            assert html_path.read_text(encoding="utf-8") == html
+            assert _run(book)["skipped"] == ["0001L"]
             layout_path = book / "layout" / "0001L.json"
             layout = json.loads(layout_path.read_text(encoding="utf-8"))
             layout["source"]["mtime_ns"] = 456
             layout_path.write_text(json.dumps(layout), encoding="utf-8")
             after_source_change = _run(book, "--force", "--reuse", "--max-edge", "234")
-        assert load_dotenv.call_count == 2
+        assert load_dotenv.call_count == 4
         assert summary["rebuilt"] == summary["reused"] == ["0001L"]
         assert after_source_change["rebuilt"] == after_source_change["reused"] == ["0001L"]
         assert summary["fallback"] == summary["failed"] == []
@@ -1177,7 +1222,7 @@ def test_reuse_without_key() -> None:
         saved_meta = json.loads(saved.with_suffix(".meta.json").read_text(encoding="utf-8"))
         assert rebuild._parse_rebuild_meta(html).haiku_response == saved_meta["response_sha256"]
         assert re.search(r'<p class="li" data-block="\d+" data-orig="[\d.]+ [\d.]+" data-orig-x="[\d.]+">テスト</p>', html)
-        assert "padding: 0.85mm" in html
+        assert "padding: 12.00mm 15.00mm 12.00mm 15.00mm" in html
         (figure_path,) = (book / "figures").glob("0001L-fig1-*.jpg")
         source = cv2.imdecode(np.fromfile(book / "pages" / "0001L.png", np.uint8), cv2.IMREAD_COLOR)
         ok, expected = cv2.imencode(".jpg", source[10:80, 10:70], [cv2.IMWRITE_JPEG_QUALITY, 90])
@@ -1433,7 +1478,9 @@ if __name__ == "__main__":
     test_code_review_ignores_whitespace_and_box_drawing()
     test_missing_code_transcription_uses_ocr_and_is_reported()
     test_missing_running_transcription_requires_ocr_lines()
-    test_haiku_body_left_uses_page_padding_origin()
+    test_haiku_body_left_uses_content_origin()
+    test_fixed_margins_ignore_the_adjacent_page()
+    test_content_box_without_positioned_blocks()
     test_haiku_spacing_and_indents()
     test_haiku_spacing_uses_block_font_scale()
     test_haiku_spacing_uses_scaled_figure_and_table_boxes()
@@ -1447,7 +1494,7 @@ if __name__ == "__main__":
     test_bottom_running_row_uses_first_top_for_margin()
     test_empty_table_preserves_ocr_lines()
     test_empty_latex_preserves_ocr_lines()
-    test_figure_sets_top_padding()
+    test_content_box_includes_only_saved_figure_crops()
     test_figure_preserves_ocr_lines()
     test_estimate_font_size_mm()
     test_figure_box()
