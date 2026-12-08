@@ -48,9 +48,9 @@ pre {{ font: {CODE_SCALE}em/{LINE_HEIGHT} monospace; white-space: pre-wrap; bord
 table {{ width: 100%; table-layout: fixed; border-collapse: collapse; margin: 0 0 0.75em; }}
 th, td {{ border: 1px solid #aaa; padding: 0.25em 0.5em; text-align: start; }}
 tr {{ break-inside: avoid; }}
-figure {{ margin: 0 0 0.75em; break-inside: avoid; }}
+figure {{ position: relative; margin: 0 0 0.75em; break-inside: avoid; }}
 figure img {{ display: block; max-width: 100%; max-height: var(--content-height); height: auto; }}
-.fallback {{ position: relative; margin: 0; }}
+.fallback {{ margin: 0; }}
 .fallback img {{ width: 100%; object-fit: contain; }}
 .ocr-hidden {{ position: absolute; inset: 0; color: transparent; font-size: 1px; white-space: pre-wrap; }}
 """
@@ -81,7 +81,8 @@ def _render_block(block: markdown.Block) -> str:
             f'<span class="ocr-hidden">{ocr}</span></figure>'
         )
     if kind == "figure" and block.image:
-        return f'<figure><img src="../{escape(block.image)}" alt="{escape(block.alt)}"></figure>'
+        ocr = f'<span class="ocr-hidden">{text}</span>' if text else ""
+        return f'<figure><img src="../{escape(block.image)}" alt="{escape(block.alt)}">{ocr}</figure>'
     if kind == "equation" and block.latex:
         latex = escape(block.latex)
         return f'<div class="math" data-latex="{latex}">{latex}</div>'

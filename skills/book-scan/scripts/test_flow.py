@@ -91,6 +91,23 @@ def test_block_elements_and_escaping(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(("text", "overlay"), [
+    ("図の中の <文字> & 記号", '<span class="ocr-hidden">図の中の &lt;文字&gt; &amp; 記号</span>'),
+    ("", ""),
+])
+def test_figure_image_and_searchable_ocr(tmp_path: Path, text: str, overlay: str) -> None:
+    book = tmp_path / "sample"
+    lines = [line("figure", text, [0, 0, 20, 10])] if text else []
+    line_ids = ("figure",) if text else ()
+    make_page(book, "0001L", lines, [block("figure", line_ids, box=[0, 0, 30, 30])])
+    make_figure(book)
+    add_html(book, "0001L", f'<figure data-block="0"><img src="../figures/{FIGURE_NAME}"></figure>')
+
+    html, summary = flow.build_flow_html(book)
+    assert summary["error"] is None and summary["warnings"] == []
+    assert f'<figure><img src="../figures/{FIGURE_NAME}" alt="">{overlay}</figure>' in html
+
+
 def test_fallback_image_and_searchable_ocr(tmp_path: Path) -> None:
     book = tmp_path / "sample"
     make_page(book, "0001L", [line("body", "OCR <文字>", [0, 0, 20, 10])], mode="fallback")
