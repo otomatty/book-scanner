@@ -587,7 +587,6 @@ function reviewView() {
   const page = queue[index];
   const size = review.sizes[page.page];
   const locked = page.can_decide === false ? "disabled" : "";
-  const excludeLocked = locked || page.processing ? "disabled" : "";
   const excludedLabels = page.shot_pages.map(row => row.label == null ? row.page : `p.${row.label}`).join(" と ");
   const list = page.items.map((item, number) => `<li><button type="button" data-action="issue" data-index="${number}"
     aria-pressed="${review.active === number}"><b>${circled(number + 1)}</b>
@@ -606,7 +605,7 @@ function reviewView() {
         <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK" ${locked}>OK <kbd>Enter</kbd></button>
         <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す" ${locked}>撮り直す <kbd>R</kbd></button>
         <button type="button" data-action="decide" data-decision="later" aria-label="あとで" ${locked}>あとで <kbd>S</kbd></button>
-        <button type="button" data-action="review-exclude" class="danger" aria-label="この撮影を除く" ${excludeLocked}>この撮影を除く <kbd>X</kbd></button>
+        <button type="button" data-action="review-exclude" class="danger" aria-label="この撮影を除く">この撮影を除く <kbd>X</kbd></button>
       </div>
       <span class="review-note" role="status">${escape(page.can_decide === false ? "撮り直した画像を処理しています。終わると判定できます" : review.note)}</span>
       <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
@@ -763,7 +762,7 @@ function reviewGoRetake() {
 
 function reviewExclude() {
   const page = review?.queue[review.index];
-  if (busy || !page || page.can_decide === false || page.processing) return;
+  if (busy || !page) return;
   const dialog = document.querySelector("#exclude-confirm");
   if (dialog && !dialog.open) dialog.showModal();
 }
@@ -771,7 +770,7 @@ function reviewExclude() {
 function reviewGoExclude() {
   const dialog = document.querySelector("#exclude-confirm");
   const page = review?.queue[review.index];
-  if (!dialog?.open || !page || page.can_decide === false || page.processing) return;
+  if (busy || !dialog?.open || !page) return;
   dialog.close();
   action(async () => {
     const { shot } = await request("/api/review/exclude", { book: data.book, shot: page.shot });
