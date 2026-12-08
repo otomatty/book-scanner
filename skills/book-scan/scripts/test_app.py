@@ -3399,7 +3399,8 @@ def cover_photo(size=(400, 565), angle=0, center=(500, 355)):
     ((400, 565), 6),
     ((280, 400), 60),
     ((280, 400), -60),
-    ((420, 350), 0),
+    ((320, 400), 60),
+    ((320, 400), -60),
 ])
 def test_crop_cover_straightens_rotated_cover(size, angle):
     image = cv2.resize(cover_photo(size=size, angle=angle), (1600, 1200))
@@ -3410,6 +3411,21 @@ def test_crop_cover_straightens_rotated_cover(size, angle):
     marker_row = round(h * 0.11)
     assert cropped[marker_row, w // 2].mean() < 70
     assert cropped[h - 1 - marker_row, w // 2].mean() >= 225
+    for y in (0, h - 10):
+        for x in (0, w - 10):
+            assert cropped[y:y + 10, x:x + 10].mean() >= 225
+
+
+def test_crop_cover_turns_landscape_cover_to_portrait():
+    image = cv2.resize(cover_photo(size=(420, 350)), (1600, 1200))
+    cropped, method = app._crop_cover_with_method(image)
+    assert method == "quad"
+    h, w = cropped.shape[:2]
+    assert w <= h and w / h == pytest.approx(350 / 420, rel=0.03)
+    # 上側にあった帯は、90° 回ると左か右に移る。
+    marker_col = round(w * 0.11)
+    dark, light = sorted((cropped[h // 2, marker_col].mean(), cropped[h // 2, w - 1 - marker_col].mean()))
+    assert dark < 70 and light >= 225
     for y in (0, h - 10):
         for x in (0, w - 10):
             assert cropped[y:y + 10, x:x + 10].mean() >= 225

@@ -1293,8 +1293,9 @@ def _cover_quad(image: np.ndarray) -> np.ndarray | None:
 def _crop_cover_with_method(image: np.ndarray) -> tuple[np.ndarray, str]:
     """表紙の上が上方を向く（回転が ±90° 未満）と仮定して切り抜く。
 
-    時計回りの各辺を上辺の候補とし、縦横比が範囲内で、右向きの水平線との角度が
-    最も小さい辺を選ぶ。出力の寸法には向かい合う辺の平均を使う。
+    時計回りの各辺を上辺の候補とし、縦横比が範囲内なら幅が高さ以下になる向きを
+    優先する。その中で右向きの水平線との角度が最も小さい辺を上辺にする。
+    出力の寸法には向かい合う辺の平均を使う。横長の表紙は 90° 回ることがある。
     """
     height, width = image.shape[:2]
     photo_area = width * height
@@ -1309,9 +1310,10 @@ def _crop_cover_with_method(image: np.ndarray) -> tuple[np.ndarray, str]:
         for start, (dx, dy) in enumerate(edges):
             w, h = dimensions[start % 2], dimensions[(start + 1) % 2]
             if min(w, h) >= 2 and _cover_size_ok(w, h, area, photo_area):
-                orientations.append((abs(math.atan2(dy, dx)), start, w, h))
+                angle = abs(math.atan2(dy, dx))
+                orientations.append((w > h, angle, start, w, h))
         if orientations:
-            _, start, w, h = min(orientations)
+            _, _, start, w, h = min(orientations)
             target = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
             transform = cv2.getPerspectiveTransform(np.roll(corners, -start, axis=0), target)
             warped = cv2.warpPerspective(image, transform, (w, h))
