@@ -900,11 +900,13 @@ function updateReading(info) {
     preview.src = `/preview.jpg?t=${Date.now()}`;
   }
   const thumbnail = document.querySelector("#camera-thumb");
-  if (info.latest && thumbnail.dataset.shot !== info.latest) {
-    thumbnail.onload = () => { thumbnail.hidden = false; };
-    thumbnail.dataset.shot = info.latest;
-    thumbnail.src = `/thumb/${encodeURIComponent(info.latest)}`;
-    setText("#camera-shot", String(info.latest).replace(/\.[^./]*$/, ""));
+  if (info.latest) {
+    const src = `/thumb/${encodeURIComponent(info.latest)}?v=${info.improvements ?? 0}`;
+    if (thumbnail.getAttribute("src") !== src) {
+      thumbnail.onload = () => { thumbnail.hidden = false; };
+      thumbnail.src = src;
+      setText("#camera-shot", String(info.latest).replace(/\.[^./]*$/, ""));
+    }
   }
 }
 

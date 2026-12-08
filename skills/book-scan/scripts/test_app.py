@@ -318,6 +318,7 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
     clock = [10.0]
     monkeypatch.setattr(app, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=time.sleep))
     assert camera.opened == 0
+    assert app_instance.reading_status()["improvements"] == 0
     path = tmp_path / "one"
     with capture.book_lock(path), pytest.raises(RuntimeError, match="使用中"):
         app_instance.start("one", "reading")
@@ -328,7 +329,18 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="読書中"):
             app_instance.start("two", "reading")
         wait_for_shots(scanner, 1)
-        assert app_instance.reading_status()["latest"] == "0001.jpg"
+        info = app_instance.reading_status()
+        assert info["latest"] == "0001.jpg" and info["improvements"] == 0
+        scanner_status = scanner.status
+        with monkeypatch.context() as patch:
+            patch.setattr(scanner, "status", lambda: {**scanner_status(), "improvements": 1})
+            assert app_instance.reading_status()["improvements"] == 1
+            patch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+            send = app.make_server(app_instance, 8767).send
+            info = json.loads(send("GET", "/api/reading")[2])
+            assert info["latest"] == "0001.jpg" and info["improvements"] == 1 and "scanner" not in info
+            code, _, jpeg = send("GET", "/thumb/0001.jpg?v=1")
+            assert code == 200 and jpeg == scanner.thumbs["0001.jpg"]
         clock[0] += 85
         assert scanner.mode == "reading"
         stopped = app_instance.stop()
@@ -3374,7 +3386,7 @@ def cover_photo(size=(400, 565), angle=0, center=(500, 355)):
     w, h = size
     x, y = center[0] - w // 2, center[1] - h // 2
     cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (236, 236, 236), -1)
-    for offset in (h // 4, h // 3, h // 2):
+    for offset in (h // 10, h // 4, h // 3, h // 2):
         cv2.rectangle(image, (x + w // 4, y + offset), (x + 3 * w // 4, y + offset + 12), (45, 45, 45), -1)
     if angle:
         rotation = cv2.getRotationMatrix2D(center, angle, 1)
@@ -3383,12 +3395,21 @@ def cover_photo(size=(400, 565), angle=0, center=(500, 355)):
     return image
 
 
-def test_crop_cover_straightens_rotated_cover():
-    image = cv2.resize(cover_photo(angle=6), (1600, 1200))
+@pytest.mark.parametrize(("size", "angle"), [
+    ((400, 565), 6),
+    ((280, 400), 60),
+    ((280, 400), -60),
+    ((420, 350), 0),
+])
+def test_crop_cover_straightens_rotated_cover(size, angle):
+    image = cv2.resize(cover_photo(size=size, angle=angle), (1600, 1200))
     cropped, method = app._crop_cover_with_method(image)
     assert method == "quad"
     h, w = cropped.shape[:2]
-    assert w / h == pytest.approx(400 / 565, rel=0.03)
+    assert w / h == pytest.approx(size[0] / size[1], rel=0.03)
+    marker_row = round(h * 0.11)
+    assert cropped[marker_row, w // 2].mean() < 70
+    assert cropped[h - 1 - marker_row, w // 2].mean() >= 225
     for y in (0, h - 10):
         for x in (0, w - 10):
             assert cropped[y:y + 10, x:x + 10].mean() >= 225

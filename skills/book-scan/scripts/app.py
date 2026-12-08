@@ -1286,22 +1286,34 @@ def _cover_quad(image: np.ndarray) -> np.ndarray | None:
 
     corners = ((corners + 0.5) * (width / sw, height / sh) - 0.5).astype(np.float32)
     if cv2.contourArea(corners, oriented=True) < 0:
-        corners = corners[::-1]
-    return np.roll(corners, -int(np.argmin(corners.sum(axis=1))), axis=0)
+        corners = corners[::-1].copy()
+    return corners
 
 
 def _crop_cover_with_method(image: np.ndarray) -> tuple[np.ndarray, str]:
+    """表紙の上が上方を向く（回転が ±90° 未満）と仮定して切り抜く。
+
+    時計回りの各辺を上辺の候補とし、縦横比が範囲内で、右向きの水平線との角度が
+    最も小さい辺を選ぶ。出力の寸法には向かい合う辺の平均を使う。
+    """
     height, width = image.shape[:2]
     photo_area = width * height
     corners = _cover_quad(image)
     if corners is not None:
-        # 左上から時計回りの 4 点。向かい合う辺の平均を出力の寸法にする。
-        edges = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
-        w = round((edges[0] + edges[2]) / 2) + 1
-        h = round((edges[1] + edges[3]) / 2) + 1
-        if min(w, h) >= 2 and _cover_size_ok(w, h, cv2.contourArea(corners), photo_area):
+        edges = np.roll(corners, -1, axis=0) - corners
+        lengths = np.linalg.norm(edges, axis=1)
+        dimensions = (round((lengths[0] + lengths[2]) / 2) + 1,
+                      round((lengths[1] + lengths[3]) / 2) + 1)
+        area = cv2.contourArea(corners)
+        orientations = []
+        for start, (dx, dy) in enumerate(edges):
+            w, h = dimensions[start % 2], dimensions[(start + 1) % 2]
+            if min(w, h) >= 2 and _cover_size_ok(w, h, area, photo_area):
+                orientations.append((abs(math.atan2(dy, dx)), start, w, h))
+        if orientations:
+            _, start, w, h = min(orientations)
             target = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
-            transform = cv2.getPerspectiveTransform(corners, target)
+            transform = cv2.getPerspectiveTransform(np.roll(corners, -start, axis=0), target)
             warped = cv2.warpPerspective(image, transform, (w, h))
             trim = round(COVER_TRIM * min(w, h))
             return warped[trim:h - trim, trim:w - trim], "quad"
@@ -2492,7 +2504,7 @@ class App:
         active = self.active
         if active is None or active.kind == "register":
             return {"phase": "shelf" if active is None else "register", "book": None, "session": None, "mode": None, "scanner": None,
-                    "attention": None, "today_pages": 0, "state": None, "count": 0,
+                    "attention": None, "today_pages": 0, "state": None, "count": 0, "improvements": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
                     "processing": None, "kind": None if active is None else "register", "target": None,
                     "armed": None if active is None else (True if getattr(active, "side", None) == "mat"
@@ -2507,6 +2519,7 @@ class App:
             "mode": active.mode, "scanner": status, "attention": attention,
             "today_pages": session_group(derived, session).get("pages", 0),
             "state": status.get("state"), "count": status.get("count", 0),
+            "improvements": status.get("improvements", 0),
             "bookmark": derived.get("bookmark"), "camera": self.camera.state,
             "note": status.get("note"), "latest": next(iter(status.get("shots") or []), None),
             "error": cli.safe_message(error) if error is not None else None,
