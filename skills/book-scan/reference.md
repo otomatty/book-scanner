@@ -62,6 +62,8 @@
 
 読書を一度も始めなければ `sessions` は空になる。削除した本の行は `sessions` に入らない（ごみ箱から戻すと戻る）ので、読んだ本をごみ箱に移して終えたときも空になる。本を閉じるとき（読み終えの画面の「本を閉じる」）に、裏の処理が PDF と Markdown まで作る。
 
+`POST /api/review/exclude` は `book`（本の ID）と `shot`（4 桁の撮影番号）を受け取り、見開きごと台帳と確認一覧から外す。応答の `shot` は撮影番号、`pages` は外したページの `page`（ID）と `label`（ページ番号。なければ `null`）、`archive` は本のフォルダからの相対パス。読書・撮影・裏の処理で本を使用中なら、理由を添えて 409 を返す。除いた後は本を閉じるときと同じ仕組みで PDF と Markdown を仕上げ直す。`--no-process` のときは仕上げを頼まない。
+
 #### `app.py` の引数
 
 | 引数 | 意味 |
@@ -122,6 +124,7 @@
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
 | `raw/_retake/0001.jpg` | 撮り直しで差し替える前の画像（同じ番号の画像が既にあれば `retake-` で始まるフォルダに入る） |
 | `raw/_replaced/NNNN-<k>.jpg` | 置き換え前の画像。実機で点数を確かめるために残す。消してよい |
+| `_excluded/<NNNN>/` | 確認で除いた撮影の写真と成果物を元の相対パスで保存する。`excluded.json` に時刻、撮影番号、ページ ID とページ番号を残す。同じ番号の退避があれば別のフォルダを作る。最後の撮影を除くときは直前の PDF と Markdown も入る。手で戻す前に、まず本の詳細の「処理の残り」が 0 で、「処理中」と「仕上げ待ち」の札がどちらも出ていないことを確かめる。除いたあとの PDF と Markdown の仕上げは裏で行う。仕上げが終わる前に `process.py` を実行すると、あとから PDF が上書きされ、戻した撮影が抜けることがある。次に、同じ番号の新しい撮影がないことを確かめる。写真とページごとの成果物を元の場所に移す。退避先に `pages/pages.json` があれば、該当項目を元の `pages/pages.json` に追加する。なければ追加は省き、戻した raw 画像から処理し直す。退避先に `review/decisions.json` があれば、その `pages` の項目を元の `review/decisions.json` の `pages` に追加すると、確認の判定も戻る。`uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --pages <NNNN>` を実行して、台帳と確認の一覧に戻す。アプリの起動時に `--books-dir` で別のフォルダを指定した場合は、`uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID --books-dir BOOKS_DIR --pages <NNNN>` のように同じフォルダを渡す。`--books-dir` を省くと環境変数 `BOOK_SCAN_DIR` を使い、それもなければリポジトリ直下の `books` を使う。PDF と Markdown は `--pages` を指定しても全ページ分を作り直す。台帳の撮影の置き場所（`after`）と読書の回（`session`）は `excluded.json` に残らないため、復元されない。除いたときに、その撮影を置き場所にしていたほかの撮影の `after` も解除されている |
 | `rec/<日時>/` | 撮影中の縮小フレームと判定の録画 |
 | `ledger.json` | ページの台帳。撮影番号とページ番号の対応、本の順、抜け、未読、栞 |
 | `ledger.broken-<日時>.json` | 壊れた台帳の退避 |

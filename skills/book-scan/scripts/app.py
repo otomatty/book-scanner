@@ -538,6 +538,18 @@ def _last_json(text):
 
 PURGE_DIRS = ("pages", "layout", "layout/ndlocr", "html", "figures", "refine")
 PAGE_ID = re.compile(r"[0-9]{4}[LR]?")
+EXCLUDED_DIR = "_excluded"
+
+
+def shot_pages(shot, labels, page_ids):
+    pages = [page for page in (shot, f"{shot}L", f"{shot}R") if page in labels or page in page_ids]
+    return [{"page": page, "label": labels.get(page)} for page in (pages or [shot])]
+
+
+def has_book_pages(path, *, other_than=None):
+    return any(file.stem[:4] != other_than and pattern.fullmatch(file.stem) and file.is_file()
+               for folder, extension, pattern in (("raw", "jpg", SHOT_ID_RE), ("pages", "png", PAGE_ID))
+               for file in (path / folder).glob(f"*.{extension}"))
 
 
 def purge_orphans(book_dir, decisions_lock=None):
@@ -1061,7 +1073,16 @@ class Processor:
                     self._purge()
                 else:
                     self.update_pending(add=shots)
-                self._run(shots)
+                path = self.books_dir / self.book
+                if (shots is None and not has_book_pages(path)
+                        and any((path / EXCLUDED_DIR).glob("*/excluded.json"))):
+                    # 最後の撮影と一緒に出力も退避済み。空の本を process.py に渡すと補正で止まる。
+                    with self.changed:
+                        self._finalized()
+                        self.done_batches += 1
+                        self.last_error = None
+                else:
+                    self._run(shots)
             finally:
                 purge = False
                 with self.changed:
@@ -1076,6 +1097,10 @@ class Processor:
                     self.changed.notify_all()
                 if purge:
                     self._purge()
+
+    def _finalized(self):
+        self.finalize_done = max(self.finalize_done, self.running_generation)
+        self.update_pending(finalize=self.finalize_requested > self.finalize_done)
 
     def _run(self, shots):
         order = STEPS if shots is None else [step for step in STEPS if step not in ("export", "markdown")]
@@ -1130,8 +1155,7 @@ class Processor:
                 succeeded = True
                 # 記録も同じロックの中で書く。後続の要求があれば仕上げの保留は残す。
                 if shots is None:
-                    self.finalize_done = max(self.finalize_done, self.running_generation)
-                    self.update_pending(finalize=self.finalize_requested > self.finalize_done)
+                    self._finalized()
                     # 全体のジョブ（issues も走る）の成功は、そのとき raw にあるすべての撮影の記録になる。
                     raw = self.books_dir / self.book / "raw"
                     try:
@@ -1483,6 +1507,8 @@ class Book:
         for row in self.derived["pages"]:
             if row["label"] is not None:
                 spreads[row["shot"]].append(row["label"])
+        page_ids = self.issue_pages.keys() | {file.stem for file in (self.path / "pages").glob("*.png")
+                                             if PAGE_ID.fullmatch(file.stem)}
         pages = []
         for page in order:
             if page not in self.review:
@@ -1492,6 +1518,7 @@ class Book:
             pages.append({
                 "page": page, "label": labels.get(page), "shot": page[:4], "items": row["items"],
                 "items_sig": items_signature(row["items"]),
+                "shot_pages": shot_pages(page[:4], labels, page_ids),
                 "spread": (label_range(spreads[page[:4]][0], spreads[page[:4]][-1])
                            if spreads.get(page[:4]) else None),
                 "reasons": reasons if isinstance(reasons, dict) else {},
@@ -3139,7 +3166,7 @@ class App:
         return sum(1 for file in raw.glob("*.jpg") if scan.SHOT_NAME.fullmatch(file.name))
 
     def _busy_reason(self, id, *, own_lock=False):
-        """その本を削除・改名できない理由。できるなら None。own_lock は、自分が scan.lock を取っているとき。"""
+        """その本の撮影や成果物を変更できない理由。own_lock は、自分が scan.lock を取っているとき。"""
         active = self.active
         if active is not None and active.id == id:
             return "読書中・撮影中の本は変えられません"
@@ -3499,6 +3526,153 @@ class App:
             file.parent.mkdir(exist_ok=True)
             write_json(file, {"version": 1, "pages": pages})
         return {"page": page, "decision": decision}
+
+    def review_exclude(self, data):
+        id, shot = data.get("book"), data.get("shot")
+        if not isinstance(shot, str) or not SHOT_ID_RE.fullmatch(shot):
+            raise ValueError("撮影番号は 4 桁の数字で指定してください")
+        with self.mutations:
+            if self.finished.is_set():
+                raise Conflict("画面を終了しています")
+            path = self.path(id)
+            reason = self._busy_reason(id)
+            if reason is not None:
+                raise Conflict(f"撮影を除けません。{reason}")
+            try:
+                guard = self._lock_existing_book(path)
+            except RuntimeError as exc:
+                raise Conflict(str(exc)) from None
+            try:
+                reason = self._busy_reason(id, own_lock=True)
+                if reason is not None:
+                    raise Conflict(f"撮影を除けません。{reason}")
+                with self.retake_lock, self.decisions_lock:
+                    result = self._archive_shot(path, shot)
+                if not self.no_process:
+                    self.processor(id).finalize()
+            finally:
+                guard.__exit__(None, None, None)
+        return result
+
+    def _archive_shot(self, path, shot):
+        """呼び出し側が scan.lock、retake_lock、decisions_lock を持つ。台帳の更新を最後に行う。"""
+        before = ledger.load(path)
+        raw = path / "raw" / f"{shot}.jpg"
+        if shot not in before["shots"] and not raw.is_file():
+            raise ValueError("その撮影は本にありません")
+        sources = [raw] if raw.is_file() else []
+        page_ids = set()
+        for folder in (*PURGE_DIRS, "md/figures"):
+            for file in sorted((path / folder).glob(f"{shot}*")):
+                if file.is_file():
+                    sources.append(file)
+                    page_ids.add(PAGE_ID.match(file.name)[0])
+        if not has_book_pages(path, other_than=shot):
+            # 最後の撮影を除くと書き出せるページがなくなる。前の本全体の出力も退避する。
+            sources.extend(file for name in ("pdf/book.pdf", "pdf/book.pages.json", "md/book.md")
+                           if (file := path / name).is_file())
+
+        review = path / "review"
+        issues = read_json(review / "issues.json", {})
+        reports = issues.get("pages")
+        reports = reports if isinstance(reports, list) else []
+        checked = issues.get("pages_checked")
+        checked = checked if isinstance(checked, list) else []
+        decisions = read_json(review / "decisions.json", {})
+        decided = decisions.get("pages")
+        decided = decided if isinstance(decided, dict) else {}
+        report_ids = [row.get("page") for row in reports if isinstance(row, dict)]
+        page_ids.update(page for page in (*report_ids, *checked, *decided)
+                        if isinstance(page, str) and PAGE_ID.fullmatch(page))
+        labels = {row["page"]: row["label"] for row in before["derived"]["pages"] if row["shot"] == shot}
+        pages = shot_pages(shot, labels, page_ids)
+        removed = {row["page"] for row in pages}
+        crops_path = path / "pages" / "pages.json"
+        crops = read_json(crops_path, {})
+        pending_path = path / "logs" / PENDING_FILE
+        pending = read_json(pending_path, {})
+        issued_path = path / "logs" / ISSUED_FILE
+        issued = read_json(issued_path, {})
+        archive = path / EXCLUDED_DIR / shot
+        archive.parent.mkdir(exist_ok=True)
+        at = timestamp()
+        try:
+            archive.mkdir()
+        except FileExistsError:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            archive = Path(tempfile.mkdtemp(prefix=f"{shot}-{stamp}-", dir=archive.parent))
+
+        moved, rewritten = [], []
+        directories = {archive}
+
+        def rewrite(file, original, updated):
+            if updated != original:
+                write_json(file, updated)
+                rewritten.append((file, original))
+
+        try:
+            for source in sources:
+                target = archive / source.relative_to(path)
+                directories.update(parent for parent in target.parents if parent.is_relative_to(archive))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.rename(target)
+                moved.append((source, target))
+            if shot in crops:
+                folder = archive / "pages"
+                directories.add(folder)
+                folder.mkdir(exist_ok=True)
+                write_json(folder / "pages.json", {shot: crops[shot]})
+                rewrite(crops_path, crops, {key: value for key, value in crops.items() if key != shot})
+            removed_decisions = {page: row for page, row in decided.items() if page in removed}
+            if removed_decisions:
+                folder = archive / "review"
+                directories.add(folder)
+                folder.mkdir(exist_ok=True)
+                write_json(folder / "decisions.json", {"pages": removed_decisions})
+                kept = {page: row for page, row in decided.items() if page not in removed}
+                rewrite(review / "decisions.json", decisions, {**decisions, "pages": kept})
+            kept_reports = [row for row in reports
+                            if not (isinstance(row, dict) and isinstance(row.get("page"), str)
+                                    and row["page"] in removed)]
+            kept_checked = [page for page in checked if not (isinstance(page, str) and page in removed)]
+            if kept_reports != reports or kept_checked != checked:
+                updated = dict(issues)
+                if kept_reports != reports:
+                    updated["pages"] = kept_reports
+                if kept_checked != checked:
+                    updated["pages_checked"] = kept_checked
+                rewrite(review / "issues.json", issues, updated)
+            if isinstance(pending.get("shots"), list) and shot in pending["shots"]:
+                rewrite(pending_path, pending, {**pending, "shots": [key for key in pending["shots"] if key != shot]})
+            if isinstance(issued.get("shots"), dict) and shot in issued["shots"]:
+                rewrite(issued_path, issued, {**issued, "shots": {key: value for key, value in issued["shots"].items()
+                                                                  if key != shot}})
+            write_json(archive / "excluded.json", {"at": at, "shot": shot, "pages": pages})
+            ledger.remove_shot(path, shot)
+        except Exception:
+            restored = True
+            for file, original in reversed(rewritten):
+                try:
+                    write_json(file, original)
+                except OSError:
+                    restored = False
+                    self.warnings.append(f"撮影 {shot} の除外前の {file.name} を戻せませんでした")
+            for source, target in reversed(moved):
+                try:
+                    target.rename(source)
+                except OSError:
+                    restored = False
+                    self.warnings.append(f"撮影 {shot} の {source.name} を戻せませんでした。{EXCLUDED_DIR}/ を確認してください")
+            if restored:
+                with suppress(OSError):
+                    (archive / "excluded.json").unlink(missing_ok=True)
+                    (archive / "pages" / "pages.json").unlink(missing_ok=True)
+                    (archive / "review" / "decisions.json").unlink(missing_ok=True)
+                for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+                    with suppress(OSError):
+                        directory.rmdir()
+            raise
+        return {"shot": shot, "pages": pages, "archive": archive.relative_to(path).as_posix()}
 
     def _book_path(self, id, kind, name):
         """本のフォルダの中の読み取り専用のファイルの実体。なければ None。"""
@@ -3993,6 +4167,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.close_done(data.get("book"), data.get("session"))
             elif path == "/api/review/decide":
                 result = app.review_decide(data)
+            elif path == "/api/review/exclude":
+                result = app.review_exclude(data)
             elif path == "/api/quit":
                 try:
                     self._json(200, {"ok": True})
