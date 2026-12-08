@@ -2592,6 +2592,10 @@ class App:
             reading = self.active
             if reading is None or reading.kind not in ("reading", "batch"):
                 raise ValueError("読書中の本がありません")
+            book, session = data.get("book"), data.get("session")
+            if (not isinstance(book, str) or not isinstance(session, str)
+                    or book != reading.id or session != reading.scanner.session):
+                raise ValueError("読書中の本か撮影の回が変わったため中央線を保存しませんでした")
             x = data.get("x")
             if "x" not in data or (x is not None and not valid_gutter(x)):
                 raise ValueError("中央線は 5% から 95% の範囲で指定する")

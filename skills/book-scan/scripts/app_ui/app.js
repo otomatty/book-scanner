@@ -877,14 +877,14 @@ function mountReading(info, opening = false) {
   document.body.classList.add("dark");
   app.innerHTML = readingView(info, opening);
   readingPanel = {
-    gutter: mountGutter(info.gutter ?? null),
+    gutter: mountGutter(info.gutter ?? null, info.book, info.session),
     strip: mountShotStrip(info.book),
   };
   updateSoundButton();
   showControls();
 }
 
-function mountGutter(initial) {
+function mountGutter(initial, book, session) {
   const handle = app.querySelector(".gutter-handle");
   const automatic = app.querySelector(".gutter-controls small");
   const reset = app.querySelector(".gutter-controls button");
@@ -892,7 +892,7 @@ function mountGutter(initial) {
   let saved = initial;
   let pointer, origin, offset, resumeKeys;
   let keyTimer;
-  let sending = false;
+  let sending;
   let queued;
   let revision = 0;
 
@@ -911,30 +911,27 @@ function mountGutter(initial) {
     draw(Number(Math.max(0.05, Math.min(0.95, x)).toFixed(4)));
   }
 
-  async function send(x) {
-    if (!handle.isConnected) return;
+  function send(x) {
+    if (!handle.isConnected || session === undefined) return;
     revision++;
-    if (sending) {
-      queued = x;
-      return;
-    }
-    sending = true;
-    try {
-      const result = await request("/api/reading/gutter", { x });
-      saved = result.gutter;
-    } catch (error) {
-      if (handle.isConnected) report(error);
-    } finally {
-      sending = false;
-      revision++;
-      if (queued !== undefined) {
-        const next = queued;
-        queued = undefined;
-        void send(next);
-      } else if (pointer === undefined && keyTimer === undefined) {
-        draw(saved);
+    queued = x;
+    sending ??= drain();
+  }
+
+  async function drain() {
+    while (queued !== undefined && handle.isConnected) {
+      const x = queued;
+      queued = undefined;
+      try {
+        const result = await request("/api/reading/gutter", { book, session, x });
+        saved = result.gutter;
+      } catch (error) {
+        if (handle.isConnected) report(error);
       }
+      revision++;
     }
+    sending = undefined;
+    if (handle.isConnected && pointer === undefined && keyTimer === undefined) draw(saved);
   }
 
   function saveKeys() {
@@ -946,7 +943,7 @@ function mountGutter(initial) {
   }
 
   handle.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || pointer !== undefined) return;
+    if (busy || event.button !== 0 || pointer !== undefined) return;
     pointer = event.pointerId;
     origin = value;
     offset = event.clientX - handle.getBoundingClientRect().left - handle.offsetWidth / 2;
@@ -973,13 +970,14 @@ function mountGutter(initial) {
     if (resumeKeys) saveKeys();
   });
   handle.addEventListener("keydown", event => {
-    if (pointer !== undefined || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    if (busy || pointer !== undefined || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     event.preventDefault();
     const step = event.shiftKey ? 0.01 : 0.001;
     move((value ?? 0.5) + (event.key === "ArrowRight" ? step : -step));
     saveKeys();
   });
   reset.addEventListener("click", () => {
+    if (busy) return;
     clearTimeout(keyTimer);
     keyTimer = undefined;
     draw(null);
@@ -988,6 +986,18 @@ function mountGutter(initial) {
   });
   draw(initial);
   return {
+    async flush() {
+      const pending = keyTimer !== undefined || (pointer !== undefined && (value !== origin || resumeKeys));
+      clearTimeout(keyTimer);
+      keyTimer = undefined;
+      if (pointer !== undefined) {
+        const id = pointer;
+        pointer = undefined;
+        if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+      }
+      if (pending) send(value);
+      await sending;
+    },
     pollVersion: () => sending || pointer !== undefined || keyTimer !== undefined ? null : revision,
     update(x, version) {
       if (version === revision && !sending && pointer === undefined && keyTimer === undefined) {
@@ -1776,6 +1786,7 @@ function enter(next, begin = false) {
   clearTimeout(returnTimer);
   returnTimer = null;
   if (next.name !== "capture") capture = null;
+  if (next.name !== "reading") readingPanel = undefined;
   data = null;
   dataKey = "";
   detailUi = { face: "front", editing: false };
@@ -1816,6 +1827,7 @@ function syncHash() {
     let next = locationScene();
     if (active && next.name !== "reading") {
       try {
+        await readingPanel?.gutter?.flush();
         await request("/api/reading/stop", {});
         active = null;
       } catch (error) {
@@ -2016,6 +2028,7 @@ app.addEventListener("click", event => {
     }
     case "stop":
       if (active) action(async () => {
+        await readingPanel?.gutter?.flush();
         const result = await request("/api/reading/stop", {});
         active = null;
         go("close", result.book, result.session);

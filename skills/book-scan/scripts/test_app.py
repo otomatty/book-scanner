@@ -2301,19 +2301,41 @@ def test_reading_gutter_http(capture_app, monkeypatch, mode):
 
     assert gutter() is None
     assert post({"x": 0.52})[0] == 400
-    library.start("one", mode)
+    started = library.start("one", mode)
+    target = {"book": started["book"], "session": started["session"]}
     assert gutter() == 0.48
     assert library.active.scanner.guide == 0.48
+    original = meta_path.read_bytes()
+    for data in ({"x": 0.52},
+                 {**target, "book": "two", "x": 0.52},
+                 {**target, "session": "別の回", "x": 0.52},
+                 {**target, "book": 1, "x": 0.52},
+                 {**target, "session": None, "x": 0.52}):
+        status, body = post(data)
+        assert status == 400 and "中央線を保存しませんでした" in body["error"]
+        assert meta_path.read_bytes() == original
+        assert gutter() == library.active.scanner.guide == 0.48
     for data in ({}, *({"x": value} for value in (0.0499, 0.9501, True, "0.5", [], float("inf"), float("nan")))):
-        assert post(data)[0] == 400
+        assert post({**target, **data})[0] == 400
     assert app.read_json(meta_path, {}) == metadata
     for value in (0.05, 0.5031, 0.95, None):
-        assert post({"x": value}) == (200, {"gutter": value})
+        assert post({**target, "x": value}) == (200, {"gutter": value})
         assert gutter() == value
         assert library.active.scanner.guide == value
         assert app.read_json(meta_path, {}) == {**metadata, "gutter": value}
     library.stop()
     assert gutter() is None
+
+    other = path.parent / "two"
+    other.mkdir()
+    other_meta = other / "book.json"
+    app.write_json(other_meta, {"title": "二冊目", "gutter": 0.61})
+    library.start("two", mode)
+    other_original = other_meta.read_bytes()
+    assert post({**target, "x": 0.52})[0] == 400
+    assert other_meta.read_bytes() == other_original
+    assert gutter() == library.active.scanner.guide == 0.61
+    library.stop()
 
 
 @pytest.mark.parametrize("contents", [b'{"title": "book",', b'[]'])
@@ -2321,10 +2343,11 @@ def test_reading_gutter_preserves_unreadable_book(tmp_path, contents):
     library = app.App(tmp_path, book="one")
     metadata = tmp_path / "one" / "book.json"
     metadata.write_bytes(contents)
-    library.active = app.Reading("one", "one", "reading", None, None, gutter=0.48)
+    scanner = SimpleNamespace(session=TODAY)
+    library.active = app.Reading("one", "one", "reading", scanner, None, gutter=0.48)
 
     with pytest.raises(ValueError, match="book.json を読めないため中央線を保存できません"):
-        library.set_reading_gutter({"x": 0.5031})
+        library.set_reading_gutter({"book": "one", "session": scanner.session, "x": 0.5031})
 
     assert metadata.read_bytes() == contents
     assert library.active.gutter == 0.48
