@@ -1164,6 +1164,184 @@ def review_numbers(library):
     return shelf["review"], library.close_data("rev", TODAY)["review"]
 
 
+@pytest.fixture
+def review_spread(review_app, tmp_path):
+    path = tmp_path / "rev"
+    shot = "0012"
+    pages = [f"{shot}L", f"{shot}R"]
+    files = [f"raw/{shot}.jpg"]
+    ledger.ensure_shot(path, shot, ["L", "R"], session=TODAY)
+    for page, label in zip(pages, ("viii", "ix")):
+        reading = ledger.make_reading("ok", text=label, confidence=0.95, position="bottom")
+        ledger.record_reading(path, shot, page[-1], "ocr", reading)
+        rendered(path, page)
+        files.extend([f"pages/{page}.png", f"layout/{page}.json", f"layout/ndlocr/{page}.json",
+                      f"html/{page}.html", f"html/{page}.haiku.json", f"html/{page}.haiku.meta.json",
+                      f"html/{page}.fallback.jpg", f"figures/{page}-fig1.jpg",
+                      f"md/figures/{page}-fig1.jpg", f"refine/{page}-run-r1.jpg"])
+    for name in files:
+        file = path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if not file.exists():
+            file.write_bytes(b"test")
+    app.write_json(path / "pages" / "pages.json", {shot: {"complete": True}, "0001": {}})
+    report = path / "review" / "issues.json"
+    issues = app.read_json(report, {})
+    issues["pages_checked"] = ["0001", *pages]
+    issues["pages"].extend({"page": page, "items": [{"kind": "blur", "box": None}]} for page in pages)
+    app.write_json(report, issues)
+    for page in ["0001", *pages]:
+        review_app.review_decide({"book": "rev", "page": page, "decision": "later"})
+    review_app.no_process = True
+    return review_app, path, {"book": "rev", "shot": shot}, files
+
+
+def test_review_exclude_archives_shot_and_forgets_pages(review_spread, monkeypatch):
+    library, path, data, files = review_spread
+    shot = data["shot"]
+    pages = [{"page": "0012L", "label": "viii"}, {"page": "0012R", "label": "ix"}]
+    assert [row["shot_pages"] for row in library.review("rev")["pages"] if row["shot"] == shot] == [pages, pages]
+    (path / "logs").mkdir(exist_ok=True)
+    app.write_json(path / "logs" / app.PENDING_FILE, {"shots": [shot, "0001"], "finalize": False})
+    app.write_json(path / "logs" / app.ISSUED_FILE, {"shots": {shot: TODAY, "0001": TODAY}})
+    library.no_process = False
+    finalized = []
+    monkeypatch.setattr(library, "processor", lambda id: SimpleNamespace(finalize=lambda: finalized.append(id)))
+    decisions_path = path / "review" / "decisions.json"
+    decisions = app.read_json(decisions_path, {})["pages"]
+
+    result = library.review_exclude(data)
+    assert result == {"shot": shot, "pages": pages, "archive": "_excluded/0012"}
+    archive = path / result["archive"]
+    for name in files:
+        assert not (path / name).exists() and (archive / name).is_file()
+    assert app.read_json(archive / "pages" / "pages.json", {}) == {shot: {"complete": True}}
+    assert app.read_json(path / "pages" / "pages.json", {}) == {"0001": {}}
+    assert shot not in ledger.load(path)["shots"]
+    assert shot not in ledger.refresh_from_results(path)[0]["shots"]
+    assert app.read_json(archive / "review" / "decisions.json", {}) == {
+        "pages": {"0012L": decisions["0012L"], "0012R": decisions["0012R"]},
+    }
+    assert app.read_json(decisions_path, {})["pages"] == {"0001": decisions["0001"]}
+    assert app.read_json(path / "review" / "issues.json", {})["pages_checked"] == ["0001"]
+    assert [row["page"] for row in library.review("rev")["pages"]] == ["0001", "0002", "0003"]
+    record = app.read_json(archive / "excluded.json", {})
+    assert app.session_time(record.pop("at")) is not None
+    assert record == {"shot": shot, "pages": pages}
+    assert app.read_pending(path)["shots"] == ["0001"]
+    assert set(app.read_issued(path)) == {"0001"}
+    assert finalized == ["rev"]
+
+
+def test_review_exclude_reused_number_keeps_prior_archive(review_spread, monkeypatch):
+    library, path, data, _ = review_spread
+
+    def unexpected_processor(_):
+        pytest.fail("--no-process で仕上げを要求しました")
+
+    monkeypatch.setattr(library, "processor", unexpected_processor)
+    first = library.review_exclude(data)
+    raw = path / "raw" / "0012.jpg"
+    raw.write_bytes(b"new")
+    second = library.review_exclude(data)
+    assert second["archive"] != first["archive"]
+    assert (path / first["archive"] / "raw" / raw.name).read_bytes() == b"test"
+    assert (path / second["archive"] / "raw" / raw.name).read_bytes() == b"new"
+    assert second["pages"] == [{"page": "0012", "label": None}]
+    assert not (path / second["archive"] / "review" / "decisions.json").exists()
+
+
+def test_review_exclude_last_shot_archives_exports_and_finishes(tmp_path):
+    library = app.App(tmp_path, book="last")
+    path = tmp_path / "last"
+    files = ("raw/0001.jpg", "pdf/book.pdf", "pdf/book.pages.json", "md/book.md")
+    for name in files:
+        file = path / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(b"test")
+    result = library.review_exclude({"book": "last", "shot": "0001"})
+    processor = library.processor("last")
+    try:
+        wait_idle(processor, done=1, failed=0)
+        assert not library.finalize_pending("last")
+        for name in files:
+            assert not (path / name).exists()
+            assert (path / result["archive"] / name).read_bytes() == b"test"
+    finally:
+        processor.close(5)
+
+
+def test_review_exclude_http(review_spread, monkeypatch):
+    library, path, data, _ = review_spread
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    token = re.search(rb'<meta name="scan-token" content="([^\"]+)"', send("GET", "/")[2])[1].decode()
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    endpoint = "/api/review/exclude"
+    body = json.dumps(data)
+    (path / "scan.lock").touch()
+    status, _, response = send("POST", endpoint, headers=headers, body=body)
+    assert status == 409 and "scan.lock" in json.loads(response)["error"]
+    (path / "scan.lock").unlink()
+    status, _, response = send("POST", endpoint, headers=headers, body=body)
+    assert status == 200 and json.loads(response)["archive"] == "_excluded/0012"
+    assert send("POST", endpoint, headers=headers, body=body)[0] == 400
+
+
+@pytest.mark.parametrize(("busy", "reason"), [("reading", "読書中"), ("retake", "読書中"),
+                         ("fill", "読書中"), ("processing", "裏の処理"), ("lock", "scan.lock")])
+def test_review_exclude_refuses_busy_book(review_spread, busy, reason):
+    library, path, data, files = review_spread
+    if busy == "processing":
+        library.processors["rev"] = SimpleNamespace(busy=lambda: True)
+    elif busy == "lock":
+        (path / "scan.lock").touch()
+    else:
+        library.active = SimpleNamespace(id="rev", kind=busy)
+    before = ledger.load(path)
+    with pytest.raises(app.Conflict, match=reason):
+        library.review_exclude(data)
+    assert all((path / name).is_file() for name in files)
+    assert ledger.load(path) == before
+    assert not (path / "_excluded").exists()
+    assert (path / "scan.lock").exists() == (busy == "lock")
+
+
+@pytest.mark.parametrize("shot", ["9999", "123", "0012L", "../0012", "raw/0012.jpg", "００１２", 12, None])
+def test_review_exclude_rejects_missing_or_invalid_shot(review_spread, shot):
+    library, path, data, files = review_spread
+    with pytest.raises(ValueError, match="その撮影|4 桁"):
+        library.review_exclude({**data, "shot": shot})
+    assert all((path / name).is_file() for name in files)
+    assert not (path / "_excluded").exists()
+
+
+@pytest.mark.parametrize("failure", ["move", "ledger"])
+def test_review_exclude_rolls_back_on_failure(review_spread, monkeypatch, failure):
+    library, path, data, files = review_spread
+    rename = Path.rename
+
+    def fail_move(source, target):
+        if source == path / "pages" / "0012R.png":
+            raise OSError("move failed")
+        return rename(source, target)
+
+    def fail_ledger(*_):
+        raise OSError("ledger failed")
+
+    if failure == "move":
+        monkeypatch.setattr(Path, "rename", fail_move)
+    else:
+        monkeypatch.setattr(ledger, "remove_shot", fail_ledger)
+    shared = [path / name for name in ("ledger.json", "pages/pages.json", "review/decisions.json", "review/issues.json")]
+    before = [file.read_bytes() for file in shared]
+    with pytest.raises(OSError, match="failed"):
+        library.review_exclude(data)
+    assert [file.read_bytes() for file in shared] == before
+    assert all((path / name).is_file() for name in files)
+    assert not (path / "_excluded" / "0012").exists() and not (path / "scan.lock").exists()
+
+
 def test_review_queue_and_decisions(review_app, tmp_path):
     library = review_app
     path = tmp_path / "rev"

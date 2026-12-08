@@ -485,6 +485,7 @@ dialog input, dialog select {
 .issue-list .whole { color: var(--muted); font-size: .8rem; font-style: normal; }
 .issue-detail { color: var(--muted); overflow-wrap: anywhere; }
 .review-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.review-actions .danger { font-size: .86rem; font-weight: 500; }
 .review-note { flex: 1; color: var(--muted); text-align: center; }
 kbd { font: .75rem system-ui, sans-serif; padding: 0 .28em; border: 1px solid currentColor; border-radius: 3px; opacity: .8; }
 .review-summary .review-result { margin: 18px 0; font-size: 1.2rem; }
