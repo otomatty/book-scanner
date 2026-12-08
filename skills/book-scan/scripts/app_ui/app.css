@@ -324,7 +324,7 @@ dialog input, dialog select {
 .page-detail { flex-wrap: wrap; }
 .reading-controls.menu-open { opacity: 1; pointer-events: auto; }
 .camera-note { position: fixed; left: 25px; bottom: 26px; max-width: 65vw; font-size: .83rem; }
-.batch-view {
+.camera-view {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(155px, 240px);
   align-content: start;
@@ -333,9 +333,17 @@ dialog input, dialog select {
   margin: auto;
   padding: 68px 32px 60px;
 }
-.batch-view img { display: block; width: 100%; object-fit: contain; }
-.batch-preview { max-height: calc(100vh - 135px); background: #151817; border-radius: 4px; }
-.batch-view aside { display: grid; align-content: start; gap: .7rem; }
+.camera-view img { display: block; width: 100%; object-fit: contain; }
+.camera-preview { max-height: calc(100vh - 135px); background: #151817; border-radius: 4px; box-shadow: 0 0 0 2px transparent; }
+.camera-preview.captured { animation: frame-capture .6s ease-out both; }
+@keyframes frame-capture {
+  from { box-shadow: 0 0 0 3px #8bac97, 0 0 18px 2px rgba(139, 172, 151, .55); }
+  to { box-shadow: 0 0 0 2px transparent; }
+}
+#camera-state { color: #a2aba5; font-size: .88rem; }
+#camera-shot { color: #858d87; font-variant-numeric: tabular-nums; }
+#camera-shot:empty { display: none; }
+.camera-view aside { display: grid; align-content: start; gap: .7rem; }
 #connection, #message {
   position: fixed;
   z-index: 3;
@@ -354,6 +362,7 @@ dialog input, dialog select {
 @media (prefers-reduced-motion: reduce) {
   .reading-controls { transition: none; }
   .capture-dot.captured { animation: none; background: #708478; }
+  .camera-preview.captured { animation: none; box-shadow: 0 0 0 3px #708478; }
 }
 @media (max-width: 900px) {
   .shelf-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -370,9 +379,9 @@ dialog input, dialog select {
   .ledger-map .ribbon { grid-template-columns: repeat(15, minmax(0, 1fr)); }
   .chapter .ribbon button { font-size: .65rem; }
   .reading-controls { flex-wrap: wrap; padding-inline: 12px; gap: 8px; }
-  .batch-view { grid-template-columns: 1fr; }
-  .batch-preview { max-height: 55vh; }
-  .batch-view aside img { width: min(45vw, 220px); }
+  .camera-view { grid-template-columns: 1fr; }
+  .camera-preview { max-height: 55vh; }
+  .camera-view aside img { width: min(45vw, 220px); }
 }
 
 /* 確認の場面 */

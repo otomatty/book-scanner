@@ -46,7 +46,7 @@ let selected = null;
 let timer;
 let controlsTimer;
 let quitTimer;
-let flashTimer;
+let flashTimer, frameTimer;
 let count = null;
 let lastNotice = "";
 let captureSound = false;
@@ -803,11 +803,13 @@ function readingView(info, opening = false) {
         <small>人の操作が必要なときに通知音</small>
       </div>
     </div>
-    ${batch ? `<div class="batch-view">
-      <img class="batch-preview" alt="カメラのプレビュー" hidden>
-      <aside><span id="batch-state" role="status"></span><b>撮影 <span id="batch-count">0</span> 枚</b>
-        <img id="batch-thumb" alt="最後に撮影した見開き" hidden></aside>
-    </div>` : ""}
+    <div class="camera-view">
+      <img class="camera-preview" alt="カメラのプレビュー" hidden>
+      <aside><span id="camera-state" role="status"></span>
+        <b>${batch ? "撮影" : "この回"} <span id="camera-count">0</span> 枚</b>
+        <img id="camera-thumb" alt="最後に撮影した見開き" hidden>
+        <small id="camera-shot"></small></aside>
+    </div>
     <div class="camera-note" role="status">${opening ? "カメラを準備しています" : ""}</div>
     <div class="warning" role="status" hidden><strong></strong><span></span></div>
     <div class="reading-count">
@@ -881,22 +883,29 @@ function updateReading(info) {
     dot.classList.add("captured");
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => dot.classList.remove("captured"), 600);
+    const frame = document.querySelector(".camera-preview");
+    frame.classList.remove("captured");
+    void frame.offsetWidth;
+    frame.classList.add("captured");
+    clearTimeout(frameTimer);
+    frameTimer = setTimeout(() => frame.classList.remove("captured"), 600);
     if (captureSound) playSound(false);
   }
   count = info.count;
-  if (info.mode === "batch") {
-    setText("#batch-state", detectorStates[info.state] || info.state || "待機中");
-    setText("#batch-count", info.count);
-    const preview = document.querySelector(".batch-preview");
-    if (info.camera === "ready" && info.state !== null) {
-      preview.onload = () => { preview.hidden = false; };
-      preview.src = `/preview.jpg?t=${Date.now()}`;
-    }
-    const thumbnail = document.querySelector("#batch-thumb");
-    if (info.latest && thumbnail.dataset.shot !== info.latest) {
+  setText("#camera-state", detectorStates[info.state] || info.state || "待機中");
+  setText("#camera-count", info.count);
+  const preview = document.querySelector(".camera-preview");
+  if (info.camera === "ready" && info.state !== null) {
+    preview.onload = () => { preview.hidden = false; };
+    preview.src = `/preview.jpg?t=${Date.now()}`;
+  }
+  const thumbnail = document.querySelector("#camera-thumb");
+  if (info.latest) {
+    const src = `/thumb/${encodeURIComponent(info.latest)}?v=${info.improvements ?? 0}`;
+    if (thumbnail.getAttribute("src") !== src) {
       thumbnail.onload = () => { thumbnail.hidden = false; };
-      thumbnail.dataset.shot = info.latest;
-      thumbnail.src = `/thumb/${encodeURIComponent(info.latest)}`;
+      thumbnail.src = src;
+      setText("#camera-shot", String(info.latest).replace(/\.[^./]*$/, ""));
     }
   }
 }

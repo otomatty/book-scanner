@@ -318,6 +318,7 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
     clock = [10.0]
     monkeypatch.setattr(app, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=time.sleep))
     assert camera.opened == 0
+    assert app_instance.reading_status()["improvements"] == 0
     path = tmp_path / "one"
     with capture.book_lock(path), pytest.raises(RuntimeError, match="使用中"):
         app_instance.start("one", "reading")
@@ -328,7 +329,18 @@ def test_reading_capture_reuse_and_shutdown(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="読書中"):
             app_instance.start("two", "reading")
         wait_for_shots(scanner, 1)
-        assert app_instance.reading_status()["latest"] == "0001.jpg"
+        info = app_instance.reading_status()
+        assert info["latest"] == "0001.jpg" and info["improvements"] == 0
+        scanner_status = scanner.status
+        with monkeypatch.context() as patch:
+            patch.setattr(scanner, "status", lambda: {**scanner_status(), "improvements": 1})
+            assert app_instance.reading_status()["improvements"] == 1
+            patch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+            send = app.make_server(app_instance, 8767).send
+            info = json.loads(send("GET", "/api/reading")[2])
+            assert info["latest"] == "0001.jpg" and info["improvements"] == 1 and "scanner" not in info
+            code, _, jpeg = send("GET", "/thumb/0001.jpg?v=1")
+            assert code == 200 and jpeg == scanner.thumbs["0001.jpg"]
         clock[0] += 85
         assert scanner.mode == "reading"
         stopped = app_instance.stop()
@@ -3369,12 +3381,108 @@ def wait_stage(library, name):
     return library.register_status()
 
 
-def test_register_with_barcode_and_ndl(register_app, monkeypatch):
+def cover_photo(size=(400, 565), angle=0, center=(500, 355)):
+    image = np.full((750, 1000, 3), 24, dtype=np.uint8)
+    w, h = size
+    x, y = center[0] - w // 2, center[1] - h // 2
+    cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (236, 236, 236), -1)
+    for offset in (h // 10, h // 4, h // 3, h // 2):
+        cv2.rectangle(image, (x + w // 4, y + offset), (x + 3 * w // 4, y + offset + 12), (45, 45, 45), -1)
+    if angle:
+        rotation = cv2.getRotationMatrix2D(center, angle, 1)
+        image = cv2.warpAffine(image, rotation, (1000, 750), borderValue=(24, 24, 24))
+    image[-45:, :] = 110
+    return image
+
+
+@pytest.mark.parametrize(("size", "angle"), [
+    ((400, 565), 6),
+    ((280, 400), 60),
+    ((280, 400), -60),
+    ((320, 400), 60),
+    ((320, 400), -60),
+])
+def test_crop_cover_straightens_rotated_cover(size, angle):
+    image = cv2.resize(cover_photo(size=size, angle=angle), (1600, 1200))
+    cropped, method = app._crop_cover_with_method(image)
+    assert method == "quad"
+    h, w = cropped.shape[:2]
+    assert w / h == pytest.approx(size[0] / size[1], rel=0.03)
+    marker_row = round(h * 0.11)
+    assert cropped[marker_row, w // 2].mean() < 70
+    assert cropped[h - 1 - marker_row, w // 2].mean() >= 225
+    for y in (0, h - 10):
+        for x in (0, w - 10):
+            assert cropped[y:y + 10, x:x + 10].mean() >= 225
+
+
+def test_crop_cover_turns_landscape_cover_to_portrait():
+    image = cv2.resize(cover_photo(size=(420, 350)), (1600, 1200))
+    cropped, method = app._crop_cover_with_method(image)
+    assert method == "quad"
+    h, w = cropped.shape[:2]
+    assert w <= h and w / h == pytest.approx(350 / 420, rel=0.03)
+    # 上側にあった帯は、90° 回ると左か右に移る。
+    marker_col = round(w * 0.11)
+    dark, light = sorted((cropped[h // 2, marker_col].mean(), cropped[h // 2, w - 1 - marker_col].mean()))
+    assert dark < 70 and light >= 225
+    for y in (0, h - 10):
+        for x in (0, w - 10):
+            assert cropped[y:y + 10, x:x + 10].mean() >= 225
+
+
+def test_crop_cover_accepts_cover_that_fills_fifteen_percent():
+    cropped, method = app._crop_cover_with_method(cover_photo(size=(280, 400)))
+    assert method == "quad"
+    assert cropped.shape[0] == pytest.approx(400, abs=10)
+    assert cropped.shape[1] == pytest.approx(280, abs=10)
+
+
+def test_crop_cover_falls_back_to_box_when_cover_reaches_edge():
+    image = cover_photo(size=(280, 400), center=(75, 355))
+    cropped, method = app._crop_cover_with_method(image)
+    assert method == "box"
+    assert cropped.shape[0] < image.shape[0] and cropped.shape[1] < image.shape[1]
+
+
+def test_crop_cover_keeps_empty_mat():
+    image = np.full((750, 1000, 3), 24, dtype=np.uint8)
+    cropped, method = app._crop_cover_with_method(image)
+    assert method == "full" and cropped is image
+
+
+def test_recrop_cover_keeps_first_original(tmp_path):
+    cover = tmp_path / "cover"
+    cover.mkdir()
+    front = cover / "front.jpg"
+    original = cover / "original" / front.name
+    original_bytes = scan.jpeg_bytes(cover_photo(angle=6), 92)
+    front.write_bytes(original_bytes)
+
+    assert app.recrop_cover(tmp_path) == {"front": "quad"}
+    assert original.read_bytes() == original_bytes
+    assert capture_image(front).shape[0] < 750
+    cropped = front.read_bytes()
+    assert app.recrop_cover(tmp_path) == {"front": "quad"}
+    assert front.read_bytes() == cropped and original.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("retry_original", [False, True])
+def test_register_with_barcode_and_ndl(register_app, monkeypatch, retry_original):
     root, make = register_app
     library = make()
     gate = threading.Event()  # 裏表紙の撮影を止めて、表紙だけが取れた状態を確かめる
     monkeypatch.setattr(detect, "Detector", gated_back_detector(gate))
-    monkeypatch.setattr(bookinfo, "read_isbn", lambda image: ISBN_FOR_TEST)
+    full_shape = frame(120).shape
+    if retry_original:
+        monkeypatch.setattr(library, "_crop_cover", lambda image: image[4:-4, 4:-4])
+    barcode_shapes = []
+
+    def read_isbn(image):
+        barcode_shapes.append(image.shape)
+        return ISBN_FOR_TEST if image.shape == full_shape else None
+
+    monkeypatch.setattr(bookinfo, "read_isbn", read_isbn)
     looked = []
     monkeypatch.setattr(bookinfo, "lookup_ndl", lambda isbn, **kw: looked.append(isbn) or dict(NDL_BOOK))
     started = library.register_start({})
@@ -3386,15 +3494,19 @@ def test_register_with_barcode_and_ndl(register_app, monkeypatch):
         library.register_start({})
     wait_stage(library, "back")
     assert library.register_image("front") and library.register_image("back") is None
+    assert capture_image(work / "cover" / "original" / "front.jpg").shape == full_shape
     gate.set()
     status = wait_stage(library, "done")
     assert status["result"]["id"] == date_id_today() and not list(root.glob(".register-*"))
     assert looked == [ISBN_FOR_TEST]
+    assert barcode_shapes == ([(56, 72, 3), full_shape] if retry_original else [full_shape])
     path = root / status["result"]["id"]
     meta = app.read_json(path / "book.json", {})
     assert meta["title"] == "入門 Python" and meta["isbn"] == ISBN_FOR_TEST and meta["total_pages"] == 245
     assert meta["metadata_source"] == "ndl" and meta["uncertain"] == [] and meta["cover"]["front"] == "cover/front.jpg"
     assert capture_image(path / "cover" / "front.jpg") is not None and (path / "cover" / "back.jpg").is_file()
+    for side in ("front", "back"):
+        assert capture_image(path / "cover" / "original" / f"{side}.jpg").shape == full_shape
     assert library.active is None and not (path / "scan.lock").exists()
     item = library.shelf()["books"][0]
     assert item["id"] == path.name and item["author"] == "山田 太郎" and item["isbn"] == ISBN_FOR_TEST
@@ -3656,8 +3768,10 @@ def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
     root, make = register_app
     library = make()
     calls = []
+    monkeypatch.setattr(library, "_crop_cover", lambda image: image[4:-4, 4:-4])
 
     def read_cover(front, back, **kwargs):
+        assert bookinfo.decode_image(front).shape == bookinfo.decode_image(back).shape == (56, 72, 3)
         calls.append((front[:2], back[:2], kwargs["usage_path"].name))
         return {"title": "あやしい題", "author": "", "publisher": "", "isbn": "",
                 "confident": {"title": False, "author": False, "publisher": False}}
@@ -3668,9 +3782,20 @@ def test_register_haiku_needs_input_and_confirm(register_app, monkeypatch):
     assert calls == [(b"\xff\xd8", b"\xff\xd8", "usage.jsonl")] and status["meta"]["title"] == "あやしい題"
     assert "title" in status["uncertain"] and status["source"] == "haiku"
     # 裏表紙を撮り直すと、書誌をもう一度調べる。
+    capture_next = library._register_capture
+
+    def capture_back(reg, side):
+        cover = reg.work / "cover"
+        assert side == "back"
+        assert not (cover / "back.jpg").exists() and not (cover / "original" / "back.jpg").exists()
+        assert (cover / "front.jpg").is_file() and (cover / "original" / "front.jpg").is_file()
+        return capture_next(reg, side)
+
+    monkeypatch.setattr(library, "_register_capture", capture_back)
     library.register_retake({"side": "back"})
     wait_until(lambda: library.registration.version["back"] == 3 and stage(library) == "needs_input")
     assert len(calls) == 2
+    assert (library.registration.work / "cover" / "original" / "back.jpg").is_file()
     with pytest.raises(ValueError, match="書名"):
         library.register_confirm({"title": "  "})
     done = library.register_confirm({"title": " 確かめた題 ", "author": "著者", "total_pages": 100})
@@ -3851,6 +3976,9 @@ def test_register_cover_retake_for_existing_book(register_app):
     path = root / "old"
     (path / "cover").mkdir()
     capture.save_jpeg(frame(30), path / "cover" / "front.jpg")
+    original = path / "cover" / "original" / "front.jpg"
+    original.parent.mkdir()
+    capture.save_jpeg(frame(40), original)
     app.write_json(path / "book.json", {**app.read_json(path / "book.json", {}), "author": "元の著者"})
     library.register_start({"book": "old"})
     assert (path / "scan.lock").exists()
@@ -3859,8 +3987,10 @@ def test_register_cover_retake_for_existing_book(register_app):
     status = wait_stage(library, "done")
     assert status["result"] == {"id": "old"} and status["mode"] == "cover"
     assert jpeg_level(path / "cover" / "front.jpg") == 120
+    assert jpeg_level(original) == 120
     old = list((path / "cover" / "_replaced").glob("front-*.jpg"))
     assert len(old) == 1 and jpeg_level(old[0]) == 30
+    assert jpeg_level(old[0].parent / "original" / old[0].name) == 40
     meta = app.read_json(path / "book.json", {})
     assert meta["title"] == "既存の本" and meta["author"] == "元の著者" and meta["cover"]["front"] == "cover/front.jpg"
     assert not (path / "scan.lock").exists() and not list(root.glob(".register-*"))
@@ -4317,6 +4447,8 @@ def test_cover_retake_work_folder_survives_sweep(register_app, monkeypatch):
     reg = library.registration
     (work / "cover").mkdir(exist_ok=True)
     capture.save_jpeg(frame(120), work / "cover" / "front.jpg")
+    (work / "cover" / "original").mkdir()
+    capture.save_jpeg(frame(120), work / "cover" / "original" / "front.jpg")
     with library.mutations:
         library._register_replace_cover(reg)
     assert not work.exists() and not (path / "scan.lock").exists()
@@ -4610,6 +4742,8 @@ def test_register_replace_cover_keeps_old_cover_when_copy_fails(register_app, mo
     reg = library.registration
     (work / "cover").mkdir(exist_ok=True)
     capture.save_jpeg(frame(120), work / "cover" / "front.jpg")
+    (work / "cover" / "original").mkdir()
+    capture.save_jpeg(frame(120), work / "cover" / "original" / "front.jpg")
     real_copy = app.shutil.copyfile
 
     def copyfile(src, dst, **kw):
@@ -4865,6 +4999,9 @@ def test_register_replace_cover_restores_cover_when_book_json_fails(register_app
     (path / "cover").mkdir()
     old_bytes = b"old-front"
     (path / "cover" / "front.jpg").write_bytes(old_bytes)
+    original = path / "cover" / "original" / "front.jpg"
+    original.parent.mkdir()
+    original.write_bytes(b"old-original")
     real_write = app.write_json
 
     def write_json(target, data):
@@ -4877,14 +5014,17 @@ def test_register_replace_cover_restores_cover_when_book_json_fails(register_app
     reg = library.registration
     wait_until(lambda: reg.error is not None)
     assert (path / "cover" / "front.jpg").read_bytes() == old_bytes
-    assert not list((path / "cover").glob(".front-*")) and reg.stage != "done"
+    assert original.read_bytes() == b"old-original"
+    assert not list((path / "cover").rglob("*.tmp")) and reg.stage != "done"
     library.register_cancel()
     # 前の表紙がなかったときは、新しく置いた画像を消す。
     (path / "cover" / "front.jpg").unlink()
+    original.unlink()
     library.register_start({"book": "alpha"})
     reg = library.registration
     wait_until(lambda: reg.error is not None)
     assert not (path / "cover" / "front.jpg").exists()
+    assert not original.exists()
     library.register_cancel()
 
 

@@ -89,6 +89,10 @@ ATTENTION = {
     "dark": ("照明が暗い", "本に照明を当ててください"),
 }
 COVER_SIDES = ("front", "back")
+COVER_MIN_AREA = 0.10
+COVER_MIN_ASPECT, COVER_MAX_ASPECT = 0.4, 1.3
+COVER_TRIM = 0.005
+COVER_JPEG_QUALITY = 92
 REGISTER_CAMERA_STAGES = ("mat", "front", "back")  # カメラで撮っている段
 COVER_THUMB_WIDTH = 240
 COVER_MAX_WIDTH = 1600
@@ -1219,6 +1223,135 @@ def write_json(path, data):
                 break
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_cover_file(path: Path, data: bytes):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as out:
+            temporary = Path(out.name)
+            out.write(data)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+def _cover_size_ok(width, height, area, photo_area):
+    return height > 0 and COVER_MIN_ASPECT <= width / height <= COVER_MAX_ASPECT and (
+        area >= COVER_MIN_AREA * photo_area
+    )
+
+
+def _cover_quad(image: np.ndarray) -> np.ndarray | None:
+    height, width = image.shape[:2]
+    scale = min(1, 1000 / max(height, width))
+    sw, sh = max(1, round(width * scale)), max(1, round(height * scale))
+    small = cv2.resize(image, (sw, sh), interpolation=cv2.INTER_AREA)
+    if small.ndim == 2:
+        _, mask = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    else:
+        hue, saturation, value = cv2.split(cv2.cvtColor(small[:, :, :3], cv2.COLOR_BGR2HSV))
+        _, bright = cv2.threshold(value, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        skin = ((hue <= 20) | (hue >= 165)) & (saturation >= 40) & (saturation <= 180)
+        mask = correct._exclude_edge_skin(bright, skin)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    kernel = max(5, min(sw, sh) // 40)
+    if kernel % 2 == 0:
+        kernel += 1
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((kernel, kernel), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(contour)
+    if x == 0 or y == 0 or x + w == sw or y + h == sh:
+        return None
+
+    perimeter = cv2.arcLength(contour, True)
+    for epsilon in (0.02, 0.025, 0.03, 0.04):
+        polygon = cv2.approxPolyDP(contour, epsilon * perimeter, True)
+        if len(polygon) == 4 and cv2.isContourConvex(polygon):
+            corners = polygon.reshape(4, 2).astype(np.float32)
+            break
+    else:
+        rectangle = cv2.minAreaRect(contour)
+        w, h = rectangle[1]
+        if w * h <= 0 or cv2.contourArea(contour) < 0.85 * w * h:
+            return None
+        corners = cv2.boxPoints(rectangle)
+    if np.any(corners <= 0) or np.any(corners >= (sw - 1, sh - 1)):
+        return None
+
+    corners = ((corners + 0.5) * (width / sw, height / sh) - 0.5).astype(np.float32)
+    if cv2.contourArea(corners, oriented=True) < 0:
+        corners = corners[::-1].copy()
+    return corners
+
+
+def _crop_cover_with_method(image: np.ndarray) -> tuple[np.ndarray, str]:
+    """表紙の上が上方を向く（回転が ±90° 未満）と仮定して切り抜く。
+
+    時計回りの各辺を上辺の候補とし、縦横比が範囲内なら幅が高さ以下になる向きを
+    優先する。その中で右向きの水平線との角度が最も小さい辺を上辺にする。
+    出力の寸法には向かい合う辺の平均を使う。横長の表紙は 90° 回ることがある。
+    """
+    height, width = image.shape[:2]
+    photo_area = width * height
+    corners = _cover_quad(image)
+    if corners is not None:
+        edges = np.roll(corners, -1, axis=0) - corners
+        lengths = np.linalg.norm(edges, axis=1)
+        dimensions = (round((lengths[0] + lengths[2]) / 2) + 1,
+                      round((lengths[1] + lengths[3]) / 2) + 1)
+        area = cv2.contourArea(corners)
+        orientations = []
+        for start, (dx, dy) in enumerate(edges):
+            w, h = dimensions[start % 2], dimensions[(start + 1) % 2]
+            if min(w, h) >= 2 and _cover_size_ok(w, h, area, photo_area):
+                angle = abs(math.atan2(dy, dx))
+                orientations.append((w > h, angle, start, w, h))
+        if orientations:
+            _, _, start, w, h = min(orientations)
+            target = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+            transform = cv2.getPerspectiveTransform(np.roll(corners, -start, axis=0), target)
+            warped = cv2.warpPerspective(image, transform, (w, h))
+            trim = round(COVER_TRIM * min(w, h))
+            return warped[trim:h - trim, trim:w - trim], "quad"
+
+    try:
+        x0, y0, x1, y1 = correct.find_page_regions(image)["paper"]
+    except cv2.error:
+        return image, "full"
+    w, h = x1 - x0, y1 - y0
+    if w * h < photo_area and _cover_size_ok(w, h, w * h, photo_area):
+        return image[y0:y1, x0:x1], "box"
+    return image, "full"
+
+
+def recrop_cover(book_path: Path) -> dict[str, str]:
+    """保存した元の写真から表紙を切り抜き直し、面ごとに切り抜き方を返す。"""
+    cover = book_path / "cover"
+    results = {}
+    for side in COVER_SIDES:
+        cropped = cover / f"{side}.jpg"
+        original = cover / "original" / cropped.name
+        has_original = original.is_file()
+        source = original if has_original else cropped
+        if not source.is_file():
+            continue
+        data = source.read_bytes()
+        image = bookinfo.decode_image(data)
+        if image is None:
+            raise ValueError(f"{side} の表紙画像を読めませんでした")
+        if not has_original:
+            original.parent.mkdir(exist_ok=True)
+            _write_cover_file(original, data)
+        cut, method = _crop_cover_with_method(image)
+        _write_cover_file(cropped, scan.jpeg_bytes(cut, COVER_JPEG_QUALITY))
+        results[side] = method
+    return results
 
 
 def mtime(path):
@@ -2373,7 +2506,7 @@ class App:
         active = self.active
         if active is None or active.kind == "register":
             return {"phase": "shelf" if active is None else "register", "book": None, "session": None, "mode": None, "scanner": None,
-                    "attention": None, "today_pages": 0, "state": None, "count": 0,
+                    "attention": None, "today_pages": 0, "state": None, "count": 0, "improvements": 0,
                     "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
                     "processing": None, "kind": None if active is None else "register", "target": None,
                     "armed": None if active is None else (True if getattr(active, "side", None) == "mat"
@@ -2388,6 +2521,7 @@ class App:
             "mode": active.mode, "scanner": status, "attention": attention,
             "today_pages": session_group(derived, session).get("pages", 0),
             "state": status.get("state"), "count": status.get("count", 0),
+            "improvements": status.get("improvements", 0),
             "bookmark": derived.get("bookmark"), "camera": self.camera.state,
             "note": status.get("note"), "latest": next(iter(status.get("shots") or []), None),
             "error": cli.safe_message(error) if error is not None else None,
@@ -2544,16 +2678,7 @@ class App:
 
     @staticmethod
     def _crop_cover(image):
-        """紙の範囲が見つかり、表紙らしい大きさと形のときだけ切り出す。"""
-        try:
-            x0, y0, x1, y1 = correct.find_page_regions(image)["paper"]
-        except Exception:
-            return image
-        height, width = image.shape[:2]
-        w, h = x1 - x0, y1 - y0
-        if w <= 0 or h <= 0 or w * h < 0.35 * width * height or not 0.4 <= w / h <= 1.3:
-            return image
-        return image[y0:y1, x0:x1]
+        return _crop_cover_with_method(image)[0]
 
     def _register_store(self, reg, reading):
         """撮れた画像を cover/<side>.jpg に置き、次の段（裏表紙、書誌の検索、表紙の差し替え）へ進む。"""
@@ -2588,8 +2713,10 @@ class App:
                 reg.mat = found
             self.known_mat = found
         cover = reg.work / "cover"
-        cover.mkdir(exist_ok=True)
-        (cover / f"{side}.jpg").write_bytes(scan.jpeg_bytes(self._crop_cover(image), 92))
+        original = cover / "original"
+        original.mkdir(parents=True, exist_ok=True)
+        _write_cover_file(original / f"{side}.jpg", scan.jpeg_bytes(image, COVER_JPEG_QUALITY))
+        _write_cover_file(cover / f"{side}.jpg", scan.jpeg_bytes(self._crop_cover(image), COVER_JPEG_QUALITY))
         shutil.rmtree(reg.work / f"shot-{side}", ignore_errors=True)
         with reg.lock:
             reg.version[side] += 1
@@ -2630,6 +2757,14 @@ class App:
             # 外へ出す前に、まず手元（OpenCV）でバーコードを読む。
             for side in ("back", "front"):
                 isbn = bookinfo.read_isbn(bookinfo.decode_image(images[side]))
+                if not isbn:
+                    original = reg.work / "cover" / "original" / f"{side}.jpg"
+                    try:
+                        data = original.read_bytes()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        isbn = bookinfo.read_isbn(bookinfo.decode_image(data))
                 if isbn:
                     break
             # 外へ出す呼び出しの直前ごとに、取り消されていないか確かめる。
@@ -2761,27 +2896,26 @@ class App:
         """既存の本の表紙を撮り直した画像で置き換える（前の画像は cover/_replaced/ に残す）。"""
         path = self.path(reg.book)
         cover = path / "cover"
-        cover.mkdir(exist_ok=True)
-        old = cover / "front.jpg"
-        # 新しい画像を一時ファイルに書き、前の画像はコピーで残し、最後に置き換える（途中で失敗しても前の表紙が残る）。
-        temporary = None
-        kept = None  # 控えた前の表紙（なければ None）
+        (cover / "original").mkdir(parents=True, exist_ok=True)
+        files = (Path("original/front.jpg"), Path("front.jpg"))
+        # どちらも控えてから差し替え、途中で失敗したら置き換えた分だけ戻す。
+        archive = cover / "_replaced"
+        archive_name = f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg"
+        backups = {}
+        for relative in files:
+            current = cover / relative
+            if current.is_file():
+                backup = archive / relative.with_name(archive_name)
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(current, backup)
+                backups[relative] = backup
+
+        replaced = []
         try:
-            with tempfile.NamedTemporaryFile(dir=cover, prefix=".front-", suffix=".tmp", delete=False) as out:
-                temporary = Path(out.name)
-                out.write((reg.work / "cover" / "front.jpg").read_bytes())
-            if old.is_file():
-                archive = cover / "_replaced"
-                archive.mkdir(exist_ok=True)
-                kept = archive / f"front-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jpg"
-                shutil.copyfile(old, kept)
-            os.replace(temporary, old)
-        except BaseException:
-            if temporary is not None:
-                with suppress(OSError):
-                    temporary.unlink()
-            raise
-        try:
+            for relative in files:
+                data = (reg.work / "cover" / relative).read_bytes()
+                _write_cover_file(cover / relative, data)
+                replaced.append(relative)
             meta = read_json(path / "book.json", {})
             row = meta.get("cover") if isinstance(meta.get("cover"), dict) else {}
             row = {**row, "front": "cover/front.jpg", "taken_at": timestamp()}
@@ -2789,13 +2923,13 @@ class App:
                 row["back"] = "cover/back.jpg"
             write_json(path / "book.json", {**meta, "cover": row})
         except BaseException:
-            # 書誌を保存できなかったので、表紙だけが新しくならないよう前の表紙に戻す。
-            with suppress(OSError):
-                if kept is not None:
-                    shutil.copyfile(kept, temporary)
-                    os.replace(temporary, old)
-                else:
-                    old.unlink(missing_ok=True)
+            for relative in reversed(replaced):
+                current = cover / relative
+                with suppress(OSError):
+                    if relative in backups:
+                        _write_cover_file(current, backups[relative].read_bytes())
+                    else:
+                        current.unlink(missing_ok=True)
             raise
         self._register_release(reg)
         shutil.rmtree(reg.work, ignore_errors=True)
@@ -2852,7 +2986,9 @@ class App:
                 reg.mat = None
                 self.known_mat = None
             else:
-                (reg.work / "cover" / f"{side}.jpg").unlink(missing_ok=True)
+                cover = reg.work / "cover"
+                (cover / f"{side}.jpg").unlink(missing_ok=True)
+                (cover / "original" / f"{side}.jpg").unlink(missing_ok=True)
             self._register_capture(reg, side)
             return self._register_status()
 

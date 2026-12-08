@@ -114,6 +114,9 @@
 
 | 本のフォルダ内のパス | 内容 |
 | --- | --- |
+| `cover/front.jpg`、`cover/back.jpg` | 本棚と本の詳細に表示する表紙と裏表紙 |
+| `cover/original/front.jpg`、`cover/original/back.jpg` | 切り抜き直しに使う、元の解像度の写真 |
+| `cover/_replaced/` | 撮り直し前の表紙の控え。元の写真があれば中の `original/` に残す |
 | `raw/0001.jpg` | 補正前の撮影画像。見開きごとに 1 ファイル |
 | `raw/_retake/0001.jpg` | 撮り直しで差し替える前の画像（同じ番号の画像が既にあれば `retake-` で始まるフォルダに入る） |
 | `raw/_replaced/NNNN-<k>.jpg` | 置き換え前の画像。実機で点数を確かめるために残す。消してよい |
