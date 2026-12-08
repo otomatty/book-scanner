@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
 import capture  # noqa: E402
+import correct  # noqa: E402
 import cv2  # noqa: E402
 import detect  # noqa: E402
 import ledger as page_ledger  # noqa: E402
@@ -104,6 +105,7 @@ class Scanner:
         self.record = record
         self.sound = sound
         self.mode = mode
+        self.guide: float | None = None
         self.changed = threading.Condition()
         self.ledger_lock = threading.Lock()
         # 保存時の submit と撮り直しを、同じ番号の再利用も含めて直列化する。
@@ -649,6 +651,7 @@ class Scanner:
                 self.next_index += 1
                 self.last_shot_name = f"{index:04d}"
                 info = {"file": f"{self.last_shot_name}.jpg", "t": t, "features": self.features}
+                info["guide"] = self.guide
                 self.detector.bind_last(self.last_shot_name)
                 shot = PendingShot(index, frame, small, info, self.frames)
                 self.pending[index] = shot
@@ -679,6 +682,7 @@ class Scanner:
             if decision.candidate is not None and self.mode != "batch":
                 name = decision.candidate
                 info = {"file": f"{name}.jpg", "t": t, "features": self.features}
+                info["guide"] = self.guide
                 self.save_queue.append(PendingShot(int(name), frame, small, info, self.frames, replace=name))
                 self.candidates += 1
             self._update_attention(t)
@@ -778,9 +782,10 @@ class Scanner:
                             )
                             self._renumber_shots(shot, index)
                         self.next_index = max(self.next_index, index + 1)
+                        name = f"{index:04d}"
+                        self._save_guide(name, shot.info.get("guide"))
                         self.shots.append(shot.info)
                         self.thumbs[filename] = thumbnail
-                        name = f"{index:04d}"
                         self._remember_small(name, shot.small)
                         self.quality[name] = quality
                         self.detector.set_needs_better(name, not quality["good"])
@@ -792,11 +797,18 @@ class Scanner:
                     if clear_visit:
                         self._clear_visit(ClearVisit())
                     if self.pagenum_worker is not None:
-                        self.pagenum_worker.submit(Path(filename).stem)
+                        self.pagenum_worker.submit(name)
                 if self.mode == "batch" and self.sound and winsound is not None:
                     threading.Thread(target=beep, daemon=True).start()
             finally:
                 temporary.unlink(missing_ok=True)
+
+    def _save_guide(self, name: str, guide: float | None) -> None:
+        try:
+            correct.write_guide(self.raw_dir, name, guide)
+        except (OSError, ValueError, RecursionError):
+            with self.changed:
+                self.notes.append("撮影の中央線を記録できませんでした")
 
     def _renumber_shots(self, shot: PendingShot, index: int) -> None:
         # 後続の保存待ちと名前が重なるときは、後ろから付け替える。
@@ -1016,12 +1028,14 @@ class Scanner:
                             archive.unlink(missing_ok=True)
                     return False
                 # ページ番号は引き継ぎ、補正と OCR は次の process.py で画像の sha256 の違いからやり直す。
+                guide = shot.info.get("guide")
+                self._save_guide(shot.replace, guide)
                 filename = destination.name
                 features = detect.describe_page(shot.small, config)
                 with self.changed:
                     for info in self.shots:
                         if info["file"] == filename:
-                            info.update(blur=blur, blurry=blur > config.blur_max, quality=quality,
+                            info.update(blur=blur, blurry=blur > config.blur_max, quality=quality, guide=guide,
                                         improved=info.get("improved", 0) + 1)
                             break
                     self.thumbs[filename] = thumbnail

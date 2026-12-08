@@ -1070,19 +1070,48 @@ def camera_factory(camera):
 
 def test_app_feed_uses_file_name_difference(tmp_path):
     library = app.App(tmp_path, book="one")
+    raw = tmp_path / "one" / "raw"
+    raw.mkdir(exist_ok=True)
+    guides = raw / "guides.json"
     queued = []
-    library.processor("one").enqueue = queued.append
+
+    def enqueue(shots):
+        queued.append((shots, app.read_json(guides, {})))
+
+    library.processor("one").enqueue = enqueue
     scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
-    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
+    app.write_json(guides, {"0001": 0.5031, "0002": 0.48})
+    reading = app.Reading("one", "one", "reading", scanner, None, gutter=0.60)
     library.feed(reading)
     library.feed(reading)
-    assert queued == [["0001", "0002"]]
+    assert queued == [(["0001", "0002"], {"0001": 0.5031, "0002": 0.48})]
     # 撮り直しで 0002 が消え、また同じ番号で撮れたら、もう一度入れる。
     scanner.shots = [{"file": "0001.jpg"}]
     library.feed(reading)
+    app.correct.write_guide(raw, "0002", None)
     scanner.shots = [{"file": "0001.jpg"}, {"file": "0002.jpg"}]
     library.feed(reading)
-    assert queued == [["0001", "0002"], ["0002"]]
+    assert queued[-1] == (["0002"], {"0001": 0.5031})
+    assert len(queued) == 2
+
+
+@pytest.mark.parametrize("contents", [b'{"0001": 0.51,', b'[]'])
+def test_feed_preserves_unreadable_guides(tmp_path, contents):
+    library = app.App(tmp_path, book="one")
+    raw = tmp_path / "one" / "raw"
+    raw.mkdir(exist_ok=True)
+    guides = raw / "guides.json"
+    guides.write_bytes(contents)
+    queued = []
+    library.processor("one").enqueue = queued.append
+    scanner = SimpleNamespace(shots=[{"file": "0002.jpg"}])
+    reading = app.Reading("one", "one", "reading", scanner, None, gutter=0.5031)
+
+    library.feed(reading)
+
+    assert guides.read_bytes() == contents
+    assert queued == [["0002"]]
+    assert not library.warnings
 
 
 def test_shutdown_closes_processors(tmp_path):
@@ -1938,6 +1967,8 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
     seed_shot(path, "0002", 60, "24")
+    app.write_json(path / "book.json", {"gutter": 0.5031})
+    app.write_json(path / "raw" / "guides.json", {"0001": 0.55, "0002": 0.45})
     (path / "review").mkdir()
     app.write_json(path / "review" / "decisions.json", {
         "version": 1, "pages": {"0001": {"decision": "retake"}, "0001R": {"decision": "ok"},
@@ -1955,6 +1986,7 @@ def test_retake_swaps_shot(capture_app, fake_process, monkeypatch):
     result = library.last_capture
     assert result["done"] and result["shot"] == "0001" and result["book"] == "one"
     assert result["pages"] == ["0001"] and "error" not in result
+    assert app.read_json(path / "raw" / "guides.json", {}) == {"0001": 0.5031, "0002": 0.45}
     # 開いていたページは撮らず、動きのあとの 1 枚だけが残る。
     assert sorted(p.name for p in (path / "raw").glob("*.jpg")) == ["0001.jpg", "0002.jpg"]
     assert jpeg_level(path / "raw" / "0001.jpg") == 120
@@ -2016,10 +2048,13 @@ def test_retake_without_shot_changes_nothing(capture_app, monkeypatch):
 def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
     library, path = capture_app
     seed_shot(path, "0001", 50, "22")
+    app.write_json(path / "book.json", {"gutter": 0.49})
+    app.write_json(path / "raw" / "guides.json", {"0001": 0.57})
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("moving"), FakeDecision("stable", capture=True)))
 
     def broken(book, shot):
+        library.active.gutter = 0.58
         raise OSError("disk")
 
     monkeypatch.setattr(ledger, "record_retake", broken)
@@ -2030,6 +2065,7 @@ def test_retake_failure_restores_files(capture_app, fake_process, monkeypatch):
     assert library.warnings and "/" not in library.warnings[0]
     assert jpeg_level(path / "raw" / "0001.jpg") == 50
     assert jpeg_level(path / "raw" / "0002.jpg") == 120
+    assert app.read_json(path / "raw" / "guides.json", {}) == {"0001": 0.57, "0002": 0.49}
     assert not list((path / "raw" / "_retake").glob("*.jpg"))
     # 台帳も差し替え前に戻る: 0001 は古いまま、0002 は単独の撮影として残り、処理される。
     shots = ledger.load(path)["shots"]
@@ -2044,6 +2080,7 @@ def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch
     library, path = capture_app
     seed_shot(path, "0001", 50, "20")
     seed_shot(path, "0002", 60, "26")
+    app.write_json(path / "book.json", {"gutter": 0.5031})
     monkeypatch.setattr(detect, "Detector", scripted_detector(
         FakeDecision("stable", capture=True), FakeDecision("moving"), FakeDecision("stable", capture=True),
         FakeDecision("moving"), FakeDecision("stable", capture=True)))
@@ -2053,6 +2090,7 @@ def test_fill_places_shots_after_previous(capture_app, fake_process, monkeypatch
     assert library.reading_status()["armed"] is True
     result = library.capture_stop()
     assert result["kind"] == "fill" and result["shots"] == ["0003", "0004"] and result["done"]
+    assert app.read_json(path / "raw" / "guides.json", {}) == {"0003": 0.5031, "0004": 0.5031}
     assert library.active is None and library.last_capture == result
     shots = ledger.load(path)["shots"]
     assert shots["0003"]["after"] == "0001" and shots["0004"]["after"] == "0003"
@@ -2242,6 +2280,150 @@ def test_capture_http(capture_app, monkeypatch):
     assert status == 200 and json.loads(content)["done"] is False
 
 
+@pytest.mark.parametrize("mode", ["reading", "batch"])
+def test_reading_gutter_http(capture_app, monkeypatch, mode):
+    library, path = capture_app
+    metadata = {"title": "一冊目", "gutter": 0.48, "total_pages": 80}
+    meta_path = path / "book.json"
+    app.write_json(meta_path, metadata)
+    monkeypatch.setattr(detect, "Detector", scripted_detector(FakeDecision("stable")))
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+
+    def post(data):
+        status, _, body = send("POST", "/api/reading/gutter", headers=headers, body=json.dumps(data))
+        return status, json.loads(body)
+
+    def gutter():
+        return json.loads(send("GET", "/api/reading")[2])["gutter"]
+
+    assert gutter() is None
+    assert post({"x": 0.52})[0] == 400
+    started = library.start("one", mode)
+    target = {"book": started["book"], "session": started["session"], "reading_id": started["reading_id"]}
+    assert isinstance(target["reading_id"], str) and target["reading_id"]
+    assert json.loads(send("GET", "/api/reading")[2])["reading_id"] == target["reading_id"]
+    assert gutter() == 0.48
+    assert library.active.scanner.guide == 0.48
+    original = meta_path.read_bytes()
+    for data in ({"x": 0.52},
+                 {**target, "book": "two", "x": 0.52},
+                 {**target, "session": "別の回", "x": 0.52},
+                 {**target, "book": 1, "x": 0.52},
+                 {**target, "session": None, "x": 0.52},
+                 {**target, "reading_id": "別の読書", "x": 0.52},
+                 {**target, "reading_id": 1, "x": 0.52},
+                 {**target, "reading_id": None, "x": 0.52},
+                 {"book": target["book"], "session": target["session"], "x": 0.52}):
+        status, body = post(data)
+        assert status == 400 and "中央線を保存しませんでした" in body["error"]
+        assert meta_path.read_bytes() == original
+        assert gutter() == library.active.scanner.guide == 0.48
+    for data in ({}, *({"x": value} for value in (0.0499, 0.9501, True, "0.5", [], float("inf"), float("nan")))):
+        assert post({**target, **data})[0] == 400
+    assert app.read_json(meta_path, {}) == metadata
+    for value in (0.05, 0.5031, 0.95, None):
+        assert post({**target, "x": value}) == (200, {"gutter": value})
+        assert gutter() == value
+        assert library.active.scanner.guide == value
+        assert app.read_json(meta_path, {}) == {**metadata, "gutter": value}
+    library.stop()
+    assert gutter() is None
+    assert json.loads(send("GET", "/api/reading")[2])["reading_id"] is None
+
+    # 同じ本を読み直すと撮影の回は同じでも、前の読書の要求は保存されない。
+    restarted = library.start("one", mode)
+    assert restarted["session"] == target["session"] and restarted["reading_id"] != target["reading_id"]
+    before = meta_path.read_bytes()
+    status, body = post({**target, "x": 0.52})
+    assert status == 400 and "中央線を保存しませんでした" in body["error"]
+    assert meta_path.read_bytes() == before
+    assert post({**target, "reading_id": restarted["reading_id"], "x": 0.52})[0] == 200
+    library.stop()
+
+    other = path.parent / "two"
+    other.mkdir()
+    other_meta = other / "book.json"
+    app.write_json(other_meta, {"title": "二冊目", "gutter": 0.61})
+    library.start("two", mode)
+    other_original = other_meta.read_bytes()
+    assert post({**target, "x": 0.52})[0] == 400
+    assert other_meta.read_bytes() == other_original
+    assert gutter() == library.active.scanner.guide == 0.61
+    library.stop()
+
+
+@pytest.mark.parametrize("contents", [b'{"title": "book",', b'[]'])
+def test_reading_gutter_preserves_unreadable_book(tmp_path, contents):
+    library = app.App(tmp_path, book="one")
+    metadata = tmp_path / "one" / "book.json"
+    metadata.write_bytes(contents)
+    scanner = SimpleNamespace(session=TODAY)
+    library.active = app.Reading("one", "one", "reading", scanner, None, gutter=0.48)
+
+    with pytest.raises(ValueError, match="book.json を読めないため中央線を保存できません"):
+        library.set_reading_gutter({"book": "one", "session": scanner.session,
+                                    "reading_id": library.active.reading_id, "x": 0.5031})
+
+    assert metadata.read_bytes() == contents
+    assert library.active.gutter == 0.48
+
+
+def test_reading_strip_http(tmp_path, monkeypatch):
+    library = app.App(tmp_path, book="one")
+    path = tmp_path / "one"
+    raw = path / "raw"
+    raw.mkdir(exist_ok=True)
+    for shot in ("0001", "0002", "0003", "0004"):
+        (raw / f"{shot}.jpg").touch()
+    scanner = SimpleNamespace(session=TODAY, shots=[{"file": "0003.jpg"}, {"file": "0004.jpg"}])
+    reading = app.Reading("one", "one", "reading", scanner, None)
+    missing = {"kind": "missing", "label": "p.26–27", "message": "抜け", "cause": "double_turn",
+               "after_shot": "0003", "before_shot": "0001"}
+    skipped = {"kind": "skipped", "label": "p.41–80", "message": "飛ばした範囲", "cause": None,
+               "after_shot": "0003", "before_shot": "0002"}
+    derived = {
+        "pages": [
+            {"shot": "0003", "page": "0003L", "label": "24", "inferred": True},
+            {"shot": "0003", "page": "0003R", "label": None, "inferred": False},
+            {"shot": "0001", "page": "0001", "label": "28", "inferred": False},
+            {"shot": "0002", "page": "0002", "label": "28", "inferred": False},
+        ],
+        "missing": [missing], "skipped": [skipped],
+        "duplicates": [{"shots": ["0001", "0002"]}],
+        "sessions": [{"session": TODAY, "shots": ["0003"]}],
+    }
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+
+    def strip():
+        status, _, body = send("GET", "/api/reading/strip")
+        assert status == 200
+        return json.loads(body)
+
+    assert strip()["items"] == []
+    library.active = reading
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "load", lambda book: {"derived": derived})
+        result = strip()
+    first, gap, second, third, tail, pending = result["items"]
+    assert result["latest"] == "0004"
+    assert first == {"shot": "0003", "labels": ["24", None], "inferred": True, "session": True,
+                     "duplicate": False, "v": (raw / "0003.jpg").stat().st_mtime_ns}
+    assert gap == {"gap": True, **{key: missing[key] for key in ("kind", "label", "message", "cause")}}
+    assert tail["gap"] and tail["kind"] == "skipped"
+    assert [second["shot"], third["shot"]] == ["0001", "0002"]
+    assert second["duplicate"] and third["duplicate"] and not second["session"]
+    assert pending["shot"] == "0004" and pending["pending"] and pending["session"] and pending["labels"] == []
+
+    (path / "ledger.json").write_text("{", encoding="utf-8")
+    fallback = strip()["items"]
+    assert [row["shot"] for row in fallback] == ["0001", "0002", "0003", "0004"]
+    assert all(row["pending"] for row in fallback)
+
+
 def test_raw_thumbnail_route(review_app, tmp_path, monkeypatch):
     import cv2
     import numpy as np
@@ -2323,7 +2505,7 @@ def test_feed_discards_cancelled_shots(tmp_path):
         (path / "raw" / f"{name}.jpg").touch()
         make_orphans(path, name)
     scanner = SimpleNamespace(shots=[{"file": "0001.jpg"}, {"file": "0002.jpg"}])
-    reading = SimpleNamespace(id="one", scanner=scanner, fed=set(), improved_seen=0, retaken_seen=0)
+    reading = app.Reading("one", "one", "reading", scanner, None)
     library.processor("one").enqueue = lambda shots: None
     library.feed(reading)
     # 取り消し: raw から消えた 0002 の成果物がすぐ消える。
@@ -2366,7 +2548,9 @@ def test_feed_requeues_improved(tmp_path):
     library.processor("one").enqueue = queued.append
     scanner = SimpleNamespace(shots=[{"file": "0002.jpg"}], improved=[], retaken=[])
     # 0001 は前の回の撮影（今の回の shots にない）。
-    reading = SimpleNamespace(id="one", scanner=scanner, fed={"0002.jpg"}, improved_seen=0, retaken_seen=0)
+    reading = app.Reading("one", "one", "reading", scanner, None, fed={"0002.jpg"}, gutter=0.56)
+    guides = {"0001": 0.45, "0002": 0.48}
+    app.write_json(path / "raw" / "guides.json", guides)
     library.feed(reading)
     assert queued == []
     scanner.improved = [{"file": "0001.jpg"}]
@@ -2375,6 +2559,7 @@ def test_feed_requeues_improved(tmp_path):
     scanner.improved.append({"file": "0002.jpg"})
     library.feed(reading)
     assert queued == [["0001"], ["0002"]]
+    assert app.read_json(path / "raw" / "guides.json", {}) == guides
 
 
 def test_close_counts_unfinished_finalize(tmp_path, fake_process, monkeypatch):

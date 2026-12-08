@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from itertools import combinations
 from math import atan, ceil, degrees, radians, sin
@@ -25,6 +27,7 @@ import cv2
 import numpy as np
 
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
+_GUIDES_LOCK = threading.Lock()
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
 CROP_VERSION = 12
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
@@ -48,7 +51,7 @@ BACKGROUND_MAX_VALUE = 80
 BACKGROUND_MIN_AREA_FRACTION = 0.005
 
 
-def find_page_regions(img: np.ndarray) -> dict:
+def find_page_regions(img: np.ndarray, guide: float | None = None) -> dict:
     """紙の範囲と、見開きならのどを、元の解像度の座標で返す。"""
     height, width = img.shape[:2]
     small_w = max(1, width // 8)
@@ -73,11 +76,17 @@ def find_page_regions(img: np.ndarray) -> dict:
     paper_w = x1 - x0
     paper_h = y1 - y0
     if paper_h <= 0 or paper_w < 2 or paper_w / paper_h < 1.1:
-        return {"paper": paper, "gutter": None, "pages": [{"id_suffix": "", "box": [x0, y0, x1, y1]}]}
-    gutter = _gutter_x(_to_gray(img), x0, y0, x1, y1)
+        return {"paper": paper, "gutter": None, "gutter_source": None,
+                "pages": [{"id_suffix": "", "box": [x0, y0, x1, y1]}]}
+    gx = round(guide * width) if guide is not None and 0 <= guide <= 1 else x0
+    if x0 < gx < x1 and 10 * min(gx - x0, x1 - gx) >= paper_w:
+        gutter, gutter_source = gx, "guide"
+    else:
+        gutter, gutter_source = _gutter_x(_to_gray(img), x0, y0, x1, y1), "auto"
     return {
         "paper": paper,
         "gutter": gutter,
+        "gutter_source": gutter_source,
         "pages": [
             {"id_suffix": "L", "box": [x0, y0, gutter, y1]},
             {"id_suffix": "R", "box": [gutter, y0, x1, y1]},
@@ -514,12 +523,12 @@ def source_stat(path: Path) -> tuple[int, int]:
     return stat.st_size, stat.st_mtime_ns
 
 
-def prepare_crops(raw_path: Path) -> tuple[dict, dict[str, list[int]], dict[str, bytes]]:
+def prepare_crops(raw_path: Path, guide: float | None = None) -> tuple[dict, dict[str, list[int]], dict[str, bytes]]:
     data = np.fromfile(raw_path, dtype=np.uint8)
     image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if image is None:
         raise ValueError("画像を読めませんでした")
-    regions = find_page_regions(image)
+    regions = find_page_regions(image, guide)
     entries = []
     sizes = {}
     pending = {}
@@ -545,7 +554,8 @@ def prepare_crops(raw_path: Path) -> tuple[dict, dict[str, list[int]], dict[str,
         })
         sizes[page_id] = size
 
-    meta = {"paper": regions["paper"], "gutter": regions["gutter"], "pages": entries}
+    meta = {"paper": regions["paper"], "gutter": regions["gutter"], "guide": guide,
+            "gutter_source": regions["gutter_source"], "pages": entries}
     return meta, sizes, pending
 
 
@@ -569,13 +579,14 @@ def write_crops(stem: str, pages_dir: Path, pending: dict[str, bytes]) -> None:
 
 
 def existing_page_ids(
-    stem: str, pages_dir: Path, metadata: object, source: dict[str, int | str],
+    stem: str, pages_dir: Path, metadata: object, source: dict[str, int | str], guide: float | None = None,
 ) -> list[str]:
     if (
         not isinstance(metadata, dict)
         or metadata.get("complete") is not True
         or metadata.get("source") != source
         or metadata.get("crop_version") != CROP_VERSION
+        or metadata.get("guide") != guide
         or not isinstance(metadata.get("pages"), list)
     ):
         return []
@@ -588,6 +599,70 @@ def existing_page_ids(
     if all((pages_dir / f"{page_id}.png").is_file() for page_id in ids):
         return ids
     return []
+
+
+def read_guides(raw_dir: Path, notes: list[str]) -> dict[str, float]:
+    path = raw_dir / "guides.json"
+    try:
+        for attempt in range(5):
+            try:
+                contents = path.read_text(encoding="utf-8-sig")
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(.05)
+        guides = json.loads(contents)
+        if not isinstance(guides, dict):
+            raise ValueError("形式が不正")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        notes.append("raw/guides.json を読めないため、中央線を自動で探す")
+        return {}
+    return {shot: x for shot, x in guides.items() if type(x) in (int, float) and 0 <= x <= 1}
+
+
+def guide_for(raw_dir: Path, shot: str) -> float | None:
+    return read_guides(raw_dir, []).get(shot)
+
+
+def write_guide(raw_dir: Path, shot: str, guide: float | None) -> None:
+    path = raw_dir / "guides.json"
+    with _GUIDES_LOCK:
+        try:
+            guides = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            guides = {}
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("中央線の記録の形式が不正") from exc
+        if not isinstance(guides, dict):
+            raise ValueError("中央線の記録の形式が不正")
+        if guide is None:
+            if shot not in guides:
+                return
+            del guides[shot]
+        else:
+            current = guides.get(shot)
+            if type(current) in (int, float) and current == guide:
+                return
+            guides[shot] = guide
+
+        with tempfile.NamedTemporaryFile(dir=raw_dir, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            temporary.write_text(json.dumps(guides, ensure_ascii=False, allow_nan=False) + "\n",
+                                 encoding="utf-8", newline="\n")
+            for attempt in range(4):
+                try:
+                    temporary.replace(path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 3:
+                        raise
+                    time.sleep(.05)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -619,18 +694,20 @@ def run(args: argparse.Namespace) -> int:
     skipped: list[str] = []
     failed: list[dict[str, str]] = []
     notes: list[str] = []
+    guides = read_guides(raw_dir, notes)
     for raw_path in shots:
         try:
             stem = raw_path.stem
+            guide = guides.get(stem)
             initial_stat = source_stat(raw_path)
             source = source_fingerprint(raw_path)
             if not args.force:
-                page_ids = existing_page_ids(stem, pages_dir, metadata.get(stem), source)
+                page_ids = existing_page_ids(stem, pages_dir, metadata.get(stem), source, guide)
                 if page_ids:
                     pages.extend(page_ids)
                     skipped.extend(page_ids)
                     continue
-            meta, shot_sizes, pending = prepare_crops(raw_path)
+            meta, shot_sizes, pending = prepare_crops(raw_path, guide)
             metadata[stem] = {**meta, "source": source, "crop_version": CROP_VERSION, "complete": False}
             write_metadata(meta_path, metadata)
             write_crops(stem, pages_dir, pending)

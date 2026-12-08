@@ -74,6 +74,35 @@ def test_edge_bands() -> None:
     assert [(band.side, band.position) for band in single] == [("", "top"), ("", "bottom")]
 
 
+def test_read_capture_uses_saved_guide_for_edge_bands(tmp_path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    shot = "0012"
+    path = raw / f"{shot}.jpg"
+    image = _spread()
+    guide = 0.25
+    # 自動では左、中央線では右になる位置に印を置く。
+    cv2.rectangle(image, (570, 110), (630, 145), (0, 0, 0), -1)
+    assert cv2.imwrite(str(path), image)
+    image = cv2.imread(str(path))
+    assert round(guide * image.shape[1]) < 570 < 630 < correct.find_page_regions(image)["gutter"]
+
+    def marks(bands):
+        return [band.side for band in bands if band.position == "top" and np.any(band.image < 100)]
+
+    assert marks(pagenum.edge_bands(image)) == ["L"]
+    assert marks(pagenum.edge_bands(image, guide)) == ["R"]
+    correct.write_guide(raw, shot, guide)
+    reader = FakeReader()
+    with patch.object(reader, "read", wraps=reader.read) as read:
+        assert pagenum._read_capture(tmp_path, shot, reader)[0] == ["L", "R"]
+    assert marks(read.call_args.args[0]) == ["R"]
+
+    with patch.object(correct, "find_page_regions", wraps=correct.find_page_regions) as find:
+        assert pagenum._read_capture(tmp_path, shot, None) == (["L", "R"], {}, None)
+    assert find.call_args.args[1] == guide
+
+
 def test_read_shot() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "撮影テスト"
