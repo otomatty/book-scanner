@@ -61,9 +61,9 @@ SCHEMA = {
     "additionalProperties": False,
 }
 SYSTEM_PROMPT = """\
-1 枚目の画像は元のページ、2 枚目は再現ページです。
-ブロック一覧の index は識別番号、tag と class は要素の種類です。orig と rendered は上端、下端の順で、ページの高さに対する割合です。orig が null なら元の座標は不明です。
-orig_x と rendered_x は左端の位置で、ページの幅に対する割合です。
+1 枚目の画像は元のページを比較用の枠に合わせたもの、2 枚目は再現ページです。
+ブロック一覧の index は識別番号、tag と class は要素の種類です。orig と rendered は上端、下端の順で、それぞれの画像の高さ（余白を含む）に対する割合です。orig が null なら元の座標は不明です。
+orig_x と rendered_x は左端の位置で、それぞれの画像の幅（余白を含む）に対する割合です。
 font_size はページの文字の大きさに対する倍率、margin_top と margin_left はブロックの文字の大きさを基準にした em、line_height はブロックの文字の大きさに対する倍率です。
 再現ページの文字の大きさ、行間、ブロック間の間隔、左の位置を元のページに近づけてください。特にページからはみ出さないようにしてください。文字は変えないでください。
 下端の差は再現 − 元のページです。fit_scale が 1 未満のときはページ全体の文字を縮小しています。
@@ -317,6 +317,19 @@ def published_changes(css: str, saved: dict | None) -> Changes:
     return changes if render_css(changes) == css else {}
 
 
+def _crop_source(source: np.ndarray, content_box: tuple[int, int, int, int]) -> np.ndarray:
+    margin_x = round(rebuild.PAGE_MARGIN_X_MM * rebuild.PX_PER_MM)
+    margin_y = round(rebuild.PAGE_MARGIN_Y_MM * rebuild.PX_PER_MM)
+    left, top, right, bottom = content_box
+    left, top, right, bottom = left - margin_x, top - margin_y, right + margin_x, bottom + margin_y
+    frame = np.full((bottom - top, right - left, source.shape[2]), 255, dtype=source.dtype)
+    height, width = source.shape[:2]
+    x0, y0, x1, y1 = max(left, 0), max(top, 0), min(right, width), min(bottom, height)
+    if x0 < x1 and y0 < y1:
+        frame[y0 - top:y1 - top, x0 - left:x1 - left] = source[y0:y1, x0:x1]
+    return frame
+
+
 def refine_page(
     path: Path, book: Path, args: argparse.Namespace, get_page: Callable, get_client: Callable,
     notes: list[str], *, run_id: str | None = None,
@@ -370,6 +383,8 @@ def refine_page(
             source = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
             if source is None:
                 raise ValueError("元のページ画像を読めませんでした")
+            if meta.content_box is not None:
+                source = _crop_source(source, meta.content_box)
             original_jpeg, *_ = rebuild.prepare_image(source, args.max_edge)
             if run_id is None:
                 run_id = datetime.now().strftime("%Y%m%d-%H%M%S")

@@ -34,6 +34,8 @@ import llm  # noqa: E402
 import page_input  # noqa: E402
 
 PX_PER_MM = 11.7
+PAGE_MARGIN_X_MM = 15.0
+PAGE_MARGIN_Y_MM = 12.0
 FIGURE_JPEG_QUALITY = 90
 FALLBACK_TILE = 32
 FALLBACK_TILE_PERCENTILE = 90
@@ -500,7 +502,7 @@ def _figure_html(
 
 
 def _document(
-    width: int, height: int, mode: str, content: list[str], css: str, page_style: str = "",
+    width: float, height: float, mode: str, content: list[str], css: str, page_style: str = "",
     *, rebuild_input: str | None = None, extra_meta: tuple[tuple[str, str], ...] = (), load_katex: bool = False,
 ) -> str:
     w, h = f"{width / PX_PER_MM:.1f}", f"{height / PX_PER_MM:.1f}"
@@ -548,17 +550,9 @@ def estimate_font_size_mm(lines: list[dict]) -> float:
     return 3.5
 
 
-def _page_padding(
-    boxes: list[tuple[int, int, int, int]], width: int, height: int,
-) -> tuple[int, int, int, int]:
-    if not boxes:
-        return 0, 0, 0, 0
-    x0, y0, x1, y1 = zip(*boxes)
-    return max(0, min(y0)), max(0, width - max(x1)), max(0, height - max(y1)), max(0, min(x0))
-
-
-def _page_style(padding: tuple[int, int, int, int], font_size: float) -> str:
-    padding_mm = " ".join(f"{value / PX_PER_MM:.2f}mm" for value in padding)
+def _page_style(font_size: float) -> str:
+    padding = (PAGE_MARGIN_Y_MM, PAGE_MARGIN_X_MM) * 2
+    padding_mm = " ".join(f"{value:.2f}mm" for value in padding)
     return f" padding: {padding_mm}; font-size: {font_size:.2f}mm;"
 
 
@@ -699,11 +693,23 @@ def render_haiku(
         if index not in omitted_running and len(block["box"]) == 4 else None
         for index, block in enumerate(blocks)
     ]
-    boxes = [tuple(line["box"]) for line in layout["lines"]]
-    boxes.extend(crop for crop in crops if crop is not None)
-    padding = _page_padding(boxes, width, height)
-    page_left = padding[3]
     boxes_by_block = [[line["box"] for line in block_lines] for block_lines in lines_by_block]
+    boxes = [tuple(box) for line_boxes in boxes_by_block for box in line_boxes]
+    for index, (block, line_boxes, crop) in enumerate(zip(blocks, boxes_by_block, crops)):
+        kind = block["kind"]
+        if crop is not None and (
+            index in figures or kind == "table" or (kind in RUNNING_KINDS and not line_boxes)
+        ):
+            boxes.append(crop)
+    if not boxes:
+        boxes = [tuple(line["box"]) for line in layout["lines"]] or [(0, 0, width, height)]
+    lefts, tops, rights, bottoms = zip(*boxes)
+    page_left, page_top, page_right, page_bottom = min(lefts), min(tops), max(rights), max(bottoms)
+    margin_x = PAGE_MARGIN_X_MM * PX_PER_MM
+    margin_y = PAGE_MARGIN_Y_MM * PX_PER_MM
+    page_width = page_right - page_left + 2 * margin_x
+    page_height = page_bottom - page_top + 2 * margin_y
+
     bounds = []
     footnote_tops, content_bottoms = [], []
     for block, line_boxes, crop in zip(blocks, boxes_by_block, crops):
@@ -759,15 +765,21 @@ def render_haiku(
     def render_block(index: int, styles: list[str]) -> str:
         top, bottom = bounds[index]
         crop = crops[index]
+        kind = blocks[index]["kind"]
+        boxes = position_boxes(index)
+        if kind == "figure" and index not in figures and boxes:
+            top, bottom = min(box[1] for box in boxes), max(box[3] for box in boxes)
+            crop = None
         attributes = f' data-block="{index}"'
         if top is not None:
-            attributes += f' data-orig="{top / height:.4f} {bottom / height:.4f}"'
-            boxes = position_boxes(index)
-            if crop is not None and (blocks[index]["kind"] in ("figure", "table") or not boxes):
+            relative_top = (top - page_top + margin_y) / page_height
+            relative_bottom = (bottom - page_top + margin_y) / page_height
+            attributes += f' data-orig="{relative_top:.4f} {relative_bottom:.4f}"'
+            if crop is not None and (kind in ("figure", "table") or not boxes):
                 left = crop[0]
             else:
                 left = min(box[0] for box in boxes)
-            attributes += f' data-orig-x="{left / width:.4f}"'
+            attributes += f' data-orig-x="{(left - page_left + margin_x) / page_width:.4f}"'
         block_lines = lines_by_block[index]
         if index in figures:
             assert crop is not None
@@ -777,7 +789,6 @@ def render_haiku(
             katex_available=katex_available,
         )
 
-    page_right = width - padding[1]
     row_height_em = DEFAULT_LINE_HEIGHT * SMALL_TEXT_SCALE
     if measured_pitch is not None:
         # A length on .page is inherited as a length, even at the smaller running font size.
@@ -838,12 +849,16 @@ def render_haiku(
         content.append('<div class="footnotes">\n' + "\n".join(footnotes) + "\n</div>")
     if bottom_running:
         content.append('<div class="bottom-running">\n' + "\n".join(bottom_running) + "\n</div>")
-    style = _page_style(padding, font_size)
+    style = _page_style(font_size)
     if measured_pitch is not None:
         style += f" line-height: {measured_pitch / PX_PER_MM:.2f}mm;"
-    extra_meta = (("haiku-response", response_sha256),) if response_sha256 is not None else ()
+    content_box = f"{page_left} {page_top} {page_right} {page_bottom}"
+    extra_meta = (("content-box", content_box),)
+    if response_sha256 is not None:
+        extra_meta += (("haiku-response", response_sha256),)
     return _document(
-        width, height, "haiku", content, FLOW_CSS, style, rebuild_input=rebuild_input, extra_meta=extra_meta,
+        page_width, page_height, "haiku", content, FLOW_CSS, style,
+        rebuild_input=rebuild_input, extra_meta=extra_meta,
         load_katex=katex_available and any(_has_math(block) for block in blocks),
     )
 
@@ -1035,6 +1050,7 @@ class RebuildMetaParser(HTMLParser):
         self.rebuild_input: str | None = None
         self.fallback_image: str | None = None
         self.haiku_response: str | None = None
+        self.content_box: tuple[int, int, int, int] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "meta":
@@ -1047,6 +1063,13 @@ class RebuildMetaParser(HTMLParser):
                 self.fallback_image = meta.get("content")
             if meta.get("name") == "haiku-response":
                 self.haiku_response = meta.get("content")
+            if meta.get("name") == "content-box":
+                try:
+                    x0, y0, x1, y1 = map(int, (meta.get("content") or "").split())
+                except ValueError:
+                    return
+                if x0 <= x1 and y0 <= y1:
+                    self.content_box = x0, y0, x1, y1
 
 
 def _parse_rebuild_meta(html: str) -> RebuildMetaParser:
@@ -1129,13 +1152,15 @@ def run(args: argparse.Namespace) -> int:
         layout_sha256 = page_input.layout_sha256(layout["lines"])
         input_hashes = {"page_sha256": page_sha256, "layout_sha256": layout_sha256}
         rebuild_input = page_input.html_input(page_sha256, layout["lines"])
+        update_page_geometry = False
         if existing_html:
             try:
                 meta = _read_rebuild_meta(html_path)
             except (ValueError, OSError):
                 notes.append(f"{page_id}: 既存 HTML の入力情報を読めないため作り直します")
             else:
-                if meta.rebuild_input == rebuild_input:
+                update_page_geometry = meta.haiku and meta.content_box is None and not args.no_haiku
+                if meta.rebuild_input == rebuild_input and not update_page_geometry:
                     skipped.append(page_id)
                     try:
                         if _refresh_fallback(html_path, meta, layout, image, page_sha256, rebuild_input):
@@ -1145,14 +1170,19 @@ def run(args: argparse.Namespace) -> int:
                         failed.append({"page": page_id, "reason": failure})
                         notes.append(f"{page_id}: {failure}")
                     continue
-                rebuild_reason = "既存 HTML に入力の記録がない" if not meta.rebuild_input else "入力が変わった"
+                if not meta.rebuild_input:
+                    rebuild_reason = "既存 HTML に入力の記録がない"
+                elif meta.rebuild_input != rebuild_input:
+                    rebuild_reason = "入力が変わった"
+                else:
+                    rebuild_reason = "再現ページの余白の仕様が変わった"
                 notes.append(f"{page_id}: {rebuild_reason}ため作り直します")
         created_figures: list[Path] = []
         try:
             scale = 1.0
             data = None
             response_sha256 = None
-            if args.reuse and not args.no_haiku:
+            if (args.reuse or update_page_geometry) and not args.no_haiku:
                 data, scale, digest_or_reason = _read_saved_response(html_dir, page_id, width, height, input_hashes)
                 if data is None:
                     notes.append(f"{page_id}: {digest_or_reason}")

@@ -18,6 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli  # noqa: E402
@@ -440,6 +442,44 @@ def test_failure_before_acceptance_preserves_published_files() -> None:
         assert sidecar.read_bytes() == published_json
 
 
+def test_refine_frames_the_source_before_resizing() -> None:
+    args = refine.parse_args(["--book", "fixture", "--max-rounds", "1"])
+    page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
+    measured = {"fit_scale": 1, "overflow": False, "blocks": [
+        {"index": 0, "orig": [0.1, 0.8], "rendered": [0.1, 0.6], "exclude_bottom": False},
+    ]}
+    source = np.full((800, 700, 3), 100, dtype=np.uint8)
+    source[:720, :500] = 50
+    with tempfile.TemporaryDirectory() as tmp:
+        book = Path(tmp)
+        (book / "pages").mkdir()
+        (book / "pages" / "0001L.png").write_bytes(b"png")
+        path = book / "0001L.html"
+        for suffix, html in (
+            ("legacy", BASE),
+            ("fixed", BASE.replace("</head>", '<meta name="content-box" content="100 0 510 580"></head>')),
+        ):
+            path.write_text(html, encoding="utf-8")
+            with (
+                patch.object(refine, "open_and_measure", return_value=measured),
+                patch.object(refine.cv2, "imdecode", return_value=source),
+                patch.object(refine.rebuild, "prepare_image", return_value=(b"jpeg", 1, 1, 1)) as prepare,
+                patch.object(refine, "request_haiku", return_value=(True, {})),
+            ):
+                status, _ = refine.refine_page(
+                    path, book, args, lambda: page, lambda: object(), [], run_id=suffix,
+                )
+            assert status == "unchanged"
+            framed = prepare.call_args_list[0].args[0]
+            if suffix == "legacy":
+                assert framed is source
+            else:
+                assert framed.shape == (860, 762, 3)
+                assert np.all(framed[:140] == 255)
+                assert np.all(framed[:, :76] == 255)
+                np.testing.assert_array_equal(framed[140:, 76:], source[:720, :686])
+
+
 def test_round_failure_preserves_accepted_css() -> None:
     args = refine.parse_args(["--book", "fixture", "--force", "--llm", "api"])
     page = SimpleNamespace(locator=lambda selector: SimpleNamespace(screenshot=lambda: b"png"))
@@ -575,7 +615,7 @@ def test_retry_scores_horizontal_changes_against_published_css() -> None:
             payload = create.call_args.kwargs
             sent = json.loads(payload["messages"][0]["content"][-1]["text"])
             assert sent["blocks"][0]["orig_x"] == 0.1 and sent["blocks"][0]["rendered_x"] == 0.2
-            assert "ページの幅に対する割合" in payload["system"]
+            assert "左端の位置で、それぞれの画像の幅（余白を含む）に対する割合" in payload["system"]
             assert status == "improved" and result["rounds"][0]["accepted"] == accepted
             assert result["before"] == refine.measure_metrics(original)
             assert result["after"] == refine.measure_metrics(trial if accepted else published)
@@ -692,6 +732,7 @@ if __name__ == "__main__":
     test_missing_bounds_fails_without_writing_or_reusing()
     test_unavailable_cli_preserves_files_and_warns_once()
     test_failure_before_acceptance_preserves_published_files()
+    test_refine_frames_the_source_before_resizing()
     test_round_failure_preserves_accepted_css()
     test_retry_scores_horizontal_changes_against_published_css()
     test_retry_uses_published_css_without_complete_changes()
