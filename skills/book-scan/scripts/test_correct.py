@@ -207,6 +207,200 @@ def test_straighten_lines_without_fittable_columns() -> None:
         assert np.array_equal(corrected, page)
 
 
+SKEW_LINE_HEIGHT = 24
+SKEW_INDENTED_ROWS = (3, 8, 12)
+
+
+def make_tilted_page(angle: float, count: int = 15) -> np.ndarray:
+    image = np.full((1200, 900, 3), 20, dtype=np.uint8)
+    image[60:1140, 65:835] = 255
+    for row in range(count):
+        y = 160 + row * 60
+        x = 160 + (24 if row in SKEW_INDENTED_ROWS else 0)
+        image[y:y + SKEW_LINE_HEIGHT, x:740] = 0
+    if count == 0:
+        cv2.circle(image, (450, 600), 160, (0, 0, 0), -1)
+    matrix = cv2.getRotationMatrix2D((450, 600), angle, 1.0)
+    return cv2.warpAffine(image, matrix, (900, 1200), borderValue=(20, 20, 20))
+
+
+def line_left_edges(page: np.ndarray) -> np.ndarray:
+    ink = (page[:, :, 0] < 128).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    height, width = ink.shape
+    left, top, box_width, box_height, _ = stats[1:].T
+    # 画像の端に残ったマットを文字の行から除く。
+    interior = (left > 0) & (top > 0) & (left + box_width < width) & (top + box_height < height)
+    lines = stats[1:][interior & (box_width >= 500)]
+    assert len(lines) == 15
+    return lines[np.argsort(lines[:, cv2.CC_STAT_TOP]), cv2.CC_STAT_LEFT]
+
+
+def test_prepare_crops_deskews_tilted_page() -> None:
+    for angle in (2.0, -3.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = Path(tmp) / "0001.png"
+            source = make_tilted_page(angle)
+            ok, encoded = cv2.imencode(".png", source)
+            assert ok
+            shot.write_bytes(encoded.tobytes())
+            meta, _, pending = correct.prepare_crops(shot)
+            [entry] = meta["pages"]
+            assert abs(entry["skew_deg"] + angle) < 0.15
+            assert "margin_shear" in entry
+            assert entry["lines"] >= 15
+            corrected = cv2.imdecode(np.frombuffer(pending["0001.png"], dtype=np.uint8), cv2.IMREAD_COLOR)
+
+        x0, y0, x1, y1 = entry["box"]
+        legacy, _ = correct.straighten_lines(source[y0:y1, x0:x1])
+        legacy = correct.whiten_outside_paper(legacy)
+        indented = np.isin(np.arange(15), SKEW_INDENTED_ROWS)
+        left_edges = line_left_edges(corrected)
+        assert np.ptp(left_edges[~indented]) <= SKEW_LINE_HEIGHT / 2
+        assert left_edges[indented].min() - left_edges[~indented].max() >= 16
+        assert np.ptp(line_left_edges(legacy)[~indented]) > SKEW_LINE_HEIGHT / 2
+        assert (corrected[[0, -1], :] >= 128).all()
+        assert (corrected[:, [0, -1]] >= 128).all()
+        for rows in (slice(0, 20), slice(-20, None)):
+            for columns in (slice(0, 20), slice(-20, None)):
+                assert corrected[rows, columns].mean() >= 240
+
+
+def test_deskew_page_skips_unsuitable_angles() -> None:
+    for angle, count in ((0.0, 15), (2.0, 2), (2.0, 0), (15.0, 15)):
+        page = make_tilted_page(angle, count)
+        corrected, skew_deg = correct.deskew_page(page)
+        assert skew_deg == 0.0, (angle, count)
+        assert np.array_equal(corrected, page)
+
+    estimated = correct.estimate_skew(make_tilted_page(15.0))
+    assert estimated is not None and abs(estimated + 15.0) < 0.5
+
+
+def test_estimate_skew_skips_inconsistent_lines() -> None:
+    page = np.full((1200, 900, 3), 255, dtype=np.uint8)
+    for row in range(12):
+        y = 100 + row * 90
+        end_y = y + (28 if row % 2 == 0 else -28)
+        line = np.array([(150, y), (750, end_y), (750, end_y + 24), (150, y + 24)], dtype=np.int32)
+        cv2.fillConvexPoly(page, line, (0, 0, 0))
+
+    curves, _ = correct._line_curves(correct._line_detection_gray(page))
+    assert len(curves) == 12
+    assert correct.estimate_skew(page) is None
+
+
+def make_margin_shear_page(slope: float, count: int = 15) -> np.ndarray:
+    page = np.full((1200, 900, 3), 255, dtype=np.uint8)
+    for row, y in enumerate(np.linspace(155, 995, count, dtype=int)):
+        x = 155 + round(y * slope) + (32 if row in SKEW_INDENTED_ROWS else 0)
+        page[y:y + SKEW_LINE_HEIGHT, x:750] = 0
+    return page
+
+
+def test_prepare_crops_aligns_left_margin() -> None:
+    for angle in (1.5, -1.5):
+        slope = float(np.tan(np.deg2rad(angle)))
+        page = make_margin_shear_page(slope)
+        # 行検出に拾われる幅の見出しを、本文から離れた中央に置く。
+        page[75:75 + SKEW_LINE_HEIGHT, 310:590] = 0
+        indented = np.isin(np.arange(15), SKEW_INDENTED_ROWS)
+        assert np.ptp(line_left_edges(page)[~indented]) > SKEW_LINE_HEIGHT / 2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = Path(tmp) / "0001.png"
+            ok, encoded = cv2.imencode(".png", page)
+            assert ok
+            shot.write_bytes(encoded.tobytes())
+            meta, _, pending = correct.prepare_crops(shot)
+
+        [entry] = meta["pages"]
+        assert entry["skew_deg"] == 0.0
+        assert abs(entry["margin_shear"] - slope) < 0.003
+        corrected = cv2.imdecode(np.frombuffer(pending["0001.png"], dtype=np.uint8), cv2.IMREAD_COLOR)
+        left_edges = line_left_edges(corrected)
+        assert np.ptp(left_edges[~indented]) <= SKEW_LINE_HEIGHT / 2
+        assert left_edges[indented].min() - left_edges[~indented].max() >= 24
+        heading_rows, heading_columns = np.nonzero(corrected[:125, :, 0] < 128)
+        assert np.ptp(heading_rows) == SKEW_LINE_HEIGHT - 1
+        assert heading_columns.min() - left_edges.max() > 75
+
+
+def test_align_left_margin_preserves_marks_near_right_edge() -> None:
+    for angle, y in ((1.5, 160), (-1.5, 1000)):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        mark = page[y:y + 5, 891:896]
+        mark[:] = 0
+        dark_pixels_before = np.count_nonzero(mark[:, :, 0] <= 128)
+
+        aligned, slope = correct.align_left_margin(page)
+
+        assert slope * angle > 0
+        dark_pixels_after = np.count_nonzero(aligned[y:y + 5, 850:, 0] <= 128)
+        assert dark_pixels_after >= dark_pixels_before, angle
+
+
+def test_align_left_margin_does_not_stretch_edge_marks_into_extension() -> None:
+    for angle, y, columns in ((1.5, 160, slice(895, 900)), (-1.5, 1000, slice(0, 5)), (1.5, 1000, slice(0, 5)), (-1.5, 160, slice(895, 900))):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        page[y:y + 5, columns] = 0
+        dark_pixels_before = np.count_nonzero(page[y:y + 5, columns, 0] <= 128)
+
+        aligned, slope = correct.align_left_margin(page)
+
+        assert slope * angle > 0
+        assert aligned.shape[1] > page.shape[1]
+        # 印は元の画像の外へ引き伸ばされず、印のない紙との差は元の大きさ程度に収まる。
+        reference, _ = correct.align_left_margin(make_margin_shear_page(float(np.tan(np.deg2rad(angle)))))
+        assert reference.shape == aligned.shape
+        added = (aligned[:, :, 0] <= 128) & (reference[:, :, 0] > 128)
+        assert np.count_nonzero(added) <= dark_pixels_before * 1.5, (angle, y, columns)
+
+
+def test_align_left_margin_extends_dark_mat_into_extension() -> None:
+    for angle in (1.5, -1.5):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        page[:, :60] = 20
+        page[:, -60:] = 20
+        aligned, _ = correct.align_left_margin(page)
+        assert aligned.shape[1] > page.shape[1]
+        assert (aligned[:, :20] <= 40).all() and (aligned[:, -20:] <= 40).all()
+
+
+def test_align_left_margin_skips_aligned_and_sparse_pages() -> None:
+    for slope, count in ((0.0, 15), (0.026, 4)):
+        page = make_margin_shear_page(slope, count)
+        aligned, margin_shear = correct.align_left_margin(page)
+        assert margin_shear == 0.0
+        assert np.array_equal(aligned, page)
+
+
+def test_align_left_margin_skips_clipped_lines() -> None:
+    height, width = 1200, 900
+    slope = float(np.tan(np.deg2rad(2.0)))
+    left_padding = int(np.ceil(height * slope))
+    crop_edge = np.rint(np.arange(height) * slope).astype(int)
+    page = np.full((height, width, 3), 255, dtype=np.uint8)
+    for y in range(120, 1120, 55):
+        for row in range(y, y + SKEW_LINE_HEIGHT):
+            page[row, crop_edge[row]:750] = 0
+
+    # 白い回転余白の中にも、画像の左端から離れた見かけの行頭がある。
+    curves, char_height = correct._line_curves(correct._line_detection_gray(page))
+    lefts = [x0 for x0, _, _ in curves if x0 > char_height]
+    assert len(lefts) >= correct.MIN_MARGIN_LINES
+    assert np.ptp([x0 for x0, _, _ in curves]) > char_height
+    aligned, margin_shear = correct.align_left_margin(page, left_padding=left_padding)
+    assert margin_shear == 0.0
+    assert np.array_equal(aligned, page)
+
+    # 写真にマットがなく、斜めの切り出しの外が暗い画素で埋まる場合。
+    page[np.arange(width) < crop_edge[:, None]] = 20
+    aligned, margin_shear = correct.align_left_margin(page)
+    assert margin_shear == 0.0
+    assert np.array_equal(aligned, page)
+
+
 def test_whiten_outside_paper() -> None:
     page = np.zeros((800, 600, 3), dtype=np.uint8)
     # 四隅を落とした紙を描き、外接矩形の四隅に背景を残す。
@@ -392,7 +586,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 10
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 12
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -403,6 +597,8 @@ def test_main() -> None:
             height, width = image.shape[:2]
             assert 0 < width <= x1 - x0 and 0 < height <= y1 - y0
             assert entry["lines"] == 0
+            assert entry["skew_deg"] == 0.0
+            assert entry["margin_shear"] == 0.0
             assert summary["sizes"][page_id] == entry["size"] == [width, height]
 
         summary = run_correct(args)
@@ -487,6 +683,13 @@ if __name__ == "__main__":
     test_straighten_lines()
     test_straighten_lines_with_two_lines()
     test_straighten_lines_without_fittable_columns()
+    test_prepare_crops_deskews_tilted_page()
+    test_deskew_page_skips_unsuitable_angles()
+    test_estimate_skew_skips_inconsistent_lines()
+    test_prepare_crops_aligns_left_margin()
+    test_align_left_margin_preserves_marks_near_right_edge()
+    test_align_left_margin_skips_aligned_and_sparse_pages()
+    test_align_left_margin_skips_clipped_lines()
     test_whiten_outside_paper()
     test_whiten_outside_paper_keeps_shadow_and_text()
     test_whiten_outside_paper_removes_dark_edge_pixels()

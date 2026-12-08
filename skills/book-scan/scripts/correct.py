@@ -17,7 +17,8 @@ import sys
 import tempfile
 import threading
 import time
-from math import ceil
+from itertools import combinations
+from math import atan, ceil, degrees, radians, sin
 from pathlib import Path
 
 import cli
@@ -28,13 +29,18 @@ import numpy as np
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 _GUIDES_LOCK = threading.Lock()
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 10
+CROP_VERSION = 12
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 # 紙の高さや幅の大半にわたる肌色は、端から入る手より黄ばみと考えられる。
 MIN_YELLOWED_SPAN_FRACTION = 0.6
 LINE_DETECTION_SCALE = 0.5
 MIN_STRAIGHTEN_LINES = 3
+MIN_SKEW_DEG = 0.15
+MAX_SKEW_DEG = 10.0
+MAX_SKEW_IQR_DEG = 2.0
+MIN_MARGIN_LINES = 5
+MIN_MARGIN_HEIGHT_FRACTION = 0.4
 LINE_MODEL_STEP = 8
 LINE_MODEL_ITERATIONS = 8
 LINE_MODEL_SIGMA = 3.0
@@ -297,15 +303,65 @@ def _fit_line_model(
     return grid, a, s
 
 
-def straighten_lines(page: np.ndarray) -> tuple[np.ndarray, int]:
-    """文字の行を補正した画像と、補正に使った行数を返す。"""
-    height, width = page.shape[:2]
-    if round(min(height, width) * LINE_DETECTION_SCALE) < 1:
-        return page, 0
+def _line_detection_gray(page: np.ndarray) -> np.ndarray | None:
+    if round(min(page.shape[:2]) * LINE_DETECTION_SCALE) < 1:
+        return None
     small = cv2.resize(
         page, None, fx=LINE_DETECTION_SCALE, fy=LINE_DETECTION_SCALE, interpolation=cv2.INTER_AREA,
     )
-    gray = _to_gray(small)
+    return _to_gray(small)
+
+
+def estimate_skew(page: np.ndarray) -> float | None:
+    """文字の行を水平にする回転角を度で返す。"""
+    gray = _line_detection_gray(page)
+    if gray is None:
+        return None
+    curves, _ = _line_curves(gray)
+    if len(curves) < MIN_STRAIGHTEN_LINES:
+        return None
+
+    angles_and_widths = []
+    for x0, x1, coefficients in curves:
+        width = x1 - x0
+        # 曲線の全幅に直線を当て、端の曲がりの影響を抑える。
+        columns = np.linspace(x0, x1 - 1, 17)
+        slope, _ = np.polyfit(columns, np.polyval(coefficients, columns), 1)
+        angles_and_widths.append((degrees(atan(slope)), width))
+    angles, widths = np.array(sorted(angles_and_widths)).T
+    cumulative = np.cumsum(widths)
+    quartiles = angles[np.searchsorted(cumulative, cumulative[-1] * np.array([0.25, 0.5, 0.75]))]
+    lower, median, upper = quartiles
+    return float(median) if upper - lower <= MAX_SKEW_IQR_DEG else None
+
+
+def deskew_page(page: np.ndarray) -> tuple[np.ndarray, float]:
+    """ページを回転させ、適用した角度を返す。"""
+    angle = estimate_skew(page)
+    if angle is None or not MIN_SKEW_DEG <= abs(angle) <= MAX_SKEW_DEG:
+        return page, 0.0
+
+    height, width = page.shape[:2]
+    center = ((width - 1) / 2, (height - 1) / 2)
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    cos_angle, sin_angle = abs(matrix[0, 0]), abs(matrix[0, 1])
+    rotated_width = ceil(width * cos_angle + height * sin_angle)
+    rotated_height = ceil(height * cos_angle + width * sin_angle)
+    matrix[:, 2] += ((rotated_width - width) / 2, (rotated_height - height) / 2)
+    # 紙が切り出しの端に触れている場合も、その端の色で補う。
+    rotated = cv2.warpAffine(
+        page, matrix, (rotated_width, rotated_height), flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return rotated, angle
+
+
+def straighten_lines(page: np.ndarray) -> tuple[np.ndarray, int]:
+    """文字の行を補正した画像と、補正に使った行数を返す。"""
+    height, width = page.shape[:2]
+    gray = _line_detection_gray(page)
+    if gray is None:
+        return page, 0
     curves, char_height = _line_curves(gray)
     if len(curves) < MIN_STRAIGHTEN_LINES:
         return page, 0
@@ -325,6 +381,82 @@ def straighten_lines(page: np.ndarray) -> tuple[np.ndarray, int]:
     map_x = np.tile(np.arange(width, dtype=np.float32), (height, 1))
     corrected = cv2.remap(page, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     return corrected, len(curves)
+
+
+def align_left_margin(page: np.ndarray, *, left_padding: int = 0) -> tuple[np.ndarray, float]:
+    """回転で広がった左側の幅 (元の解像度の px) を除き、本文の左端をそろえる。"""
+    gray = _line_detection_gray(page)
+    if gray is None:
+        return page, 0.0
+    curves, char_height = _line_curves(gray)
+    min_left = left_padding * LINE_DETECTION_SCALE + char_height
+    margin_points = []
+    for x0, x1, coefficients in curves:
+        if x0 <= min_left:
+            continue
+        # 行の左に紙の余白が見えるか、その行の左端付近で確かめる。
+        left_y = round(float(np.polyval(coefficients, x0)))
+        top = max(0, left_y - char_height // 2)
+        bottom = min(gray.shape[0], left_y + char_height // 2 + 1)
+        margin = gray[top:bottom, x0 - char_height:x0]
+        if margin.size and np.median(margin) >= BACKGROUND_MAX_VALUE:
+            center_y = np.polyval(coefficients, (x0 + x1 - 1) / 2)
+            margin_points.append((x0, center_y))
+    if len(margin_points) < MIN_MARGIN_LINES:
+        return page, 0.0
+
+    lefts, centers_y = np.array(margin_points).T
+    tolerance = char_height / 2
+    best_inliers = np.zeros(len(lefts), dtype=bool)
+    best_score = (0, 0.0)
+    # すべての行の組を試し、字下げや見出しより本文の左端に多く合う直線を選ぶ。
+    for i, j in combinations(range(len(lefts)), 2):
+        dy = centers_y[j] - centers_y[i]
+        if dy == 0:
+            continue
+        slope = (lefts[j] - lefts[i]) / dy
+        residuals = np.abs(lefts - (lefts[i] + slope * (centers_y - centers_y[i])))
+        inliers = residuals <= tolerance
+        score = (np.count_nonzero(inliers), -float(residuals[inliers].sum()))
+        if score > best_score:
+            best_score, best_inliers = score, inliers
+
+    inlier_y = centers_y[best_inliers]
+    min_span = page.shape[0] * LINE_DETECTION_SCALE * MIN_MARGIN_HEIGHT_FRACTION
+    if len(inlier_y) < MIN_MARGIN_LINES or np.ptp(inlier_y) < min_span:
+        return page, 0.0
+    slope, intercept = np.polyfit(inlier_y, lefts[best_inliers], 1)
+    angle = degrees(atan(slope))
+    if not MIN_SKEW_DEG <= abs(angle) <= MAX_SKEW_DEG:
+        return page, 0.0
+    inlier_y = centers_y[np.abs(lefts - (slope * centers_y + intercept)) <= tolerance]
+    if len(inlier_y) < MIN_MARGIN_LINES or np.ptp(inlier_y) < min_span:
+        return page, 0.0
+
+    height, width = page.shape[:2]
+    y_ref = np.median(inlier_y) / LINE_DETECTION_SCALE
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    shifts = np.float32(slope) * (rows - np.float32(y_ref))
+    top_shift, bottom_shift = shifts[[0, -1], 0]
+    left = ceil(max(0, top_shift, bottom_shift))
+    right = ceil(max(0, -top_shift, -bottom_shift))
+    output_width = width + left + right
+    columns = np.arange(output_width, dtype=np.float32)
+    map_x = columns - left + shifts
+    map_y = np.repeat(rows, output_width, axis=1)
+    aligned = cv2.remap(page, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    if left or right:
+        # 広げた部分には、端の小さな黒い印を引き伸ばさず、文字の高さ程度の暗い印を消した背景を複製する。
+        # 大きな紙の外のマットは残るので、広げた部分もマットの色で埋まる。
+        size = max(3, round(char_height / LINE_DETECTION_SCALE))
+        background = cv2.dilate(page, np.ones((size, size), dtype=np.uint8))
+        filled = cv2.remap(background, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        inside = np.full((height, width), 255, dtype=np.uint8)
+        outside = cv2.remap(
+            inside, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        ) == 0
+        aligned[outside] = filled[outside]
+    return aligned, float(slope)
 
 
 def _paper_region(page: np.ndarray) -> np.ndarray | None:
@@ -404,7 +536,11 @@ def prepare_crops(raw_path: Path, guide: float | None = None) -> tuple[dict, dic
         page_id = raw_path.stem + region["id_suffix"]
         x0, y0, x1, y1 = region["box"]
         crop = image[y0:y1, x0:x1]
+        crop, skew_deg = deskew_page(crop)
         crop, lines = straighten_lines(crop)
+        # 回転で斜めになった元の左端が入り得る範囲を、余白の候補から外す。
+        left_padding = ceil((y1 - y0) * abs(sin(radians(skew_deg))))
+        crop, margin_shear = align_left_margin(crop, left_padding=left_padding)
         crop = whiten_outside_paper(crop)
         height, width = crop.shape[:2]
         size = [width, height]
@@ -412,7 +548,10 @@ def prepare_crops(raw_path: Path, guide: float | None = None) -> tuple[dict, dic
         if not ok:
             raise ValueError(f"{page_id} を PNG に符号化できませんでした")
         pending[f"{page_id}.png"] = encoded.tobytes()
-        entries.append({"id": page_id, "box": region["box"], "lines": lines, "size": size})
+        entries.append({
+            "id": page_id, "box": region["box"], "lines": lines, "size": size,
+            "skew_deg": skew_deg, "margin_shear": margin_shear,
+        })
         sizes[page_id] = size
 
     meta = {"paper": regions["paper"], "gutter": regions["gutter"], "guide": guide,
