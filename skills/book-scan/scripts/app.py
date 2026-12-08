@@ -33,6 +33,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -1206,6 +1207,16 @@ def read_json(path, default):
     return data if type(data) is type(default) else default
 
 
+def _read_json_for_update(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("JSON の形式が不正")
+    return data
+
+
 def write_json(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
         temporary = Path(file.name)
@@ -1223,6 +1234,10 @@ def write_json(path, data):
                 break
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def valid_gutter(x):
+    return type(x) in (int, float) and 0.05 <= x <= 0.95
 
 
 def _write_cover_file(path: Path, data: bytes):
@@ -1644,6 +1659,7 @@ class Reading:
     final: dict | None = None
     unplaced: list = field(default_factory=list)
     side: str | None = None
+    gutter: float | None = None
 
     def __post_init__(self):
         if self.kind is None:
@@ -1957,7 +1973,25 @@ class App:
         new |= self._requeue_changes(reading)
         reading.fed = names
         if new:
-            processor.enqueue([Path(name).stem for name in sorted(new)])
+            shots = [Path(name).stem for name in sorted(new)]
+            self._record_guides(reading, shots)
+            processor.enqueue(shots)
+
+    def _record_guides(self, reading, shots):
+        path = self.root / reading.id / "raw" / "guides.json"
+        gutter = reading.gutter
+        try:
+            previous = _read_json_for_update(path)
+            guides = previous.copy()
+            for shot in shots:
+                if gutter is None:
+                    guides.pop(shot, None)
+                else:
+                    guides[shot] = gutter
+            if guides != previous:
+                write_json(path, guides)
+        except (OSError, ValueError, RecursionError) as exc:
+            self.warnings.append(f"撮影の中央線を記録できませんでした（{cli.safe_message(exc)}）")
 
     def _requeue_changes(self, reading):
         """スキャナーが画像を置き換えた撮影（improved）と、取り消して撮り直した撮影（retaken）のうち、
@@ -2010,11 +2044,14 @@ class App:
             self._register_and_place(reading, shot, previous, last=True)
             with reading.result_lock:
                 result["shots"].append(shot)
+            self._record_guides(reading, [shot])
             self.processor(reading.id).enqueue([shot])
         # 撮り足し中に置き換えられた画像も入れ直す（台帳の順には入れ直さない）。
         again = sorted(self._requeue_changes(reading))
         if again:
-            self.processor(reading.id).enqueue([Path(name).stem for name in again])
+            shots = [Path(name).stem for name in again]
+            self._record_guides(reading, shots)
+            self.processor(reading.id).enqueue(shots)
 
     def _register_and_place(self, reading, shot, previous, *, last):
         """撮り足した撮影を台帳に登録し、置き場所を書く。どちらかが失敗したら、止めるときにもう一度試す。"""
@@ -2149,6 +2186,7 @@ class App:
                 result.update(error=f"撮り直しを反映できませんでした（{reason}）。新しい画像は raw/{new}.jpg に残っています",
                               done=False)
             self.warnings.append(result["error"])
+            self._record_guides(reading, [new])
             processor.enqueue([new])
             return None
         archived = None
@@ -2188,6 +2226,7 @@ class App:
                     self._restore_ledger(path, before)
                 except Exception:
                     self.warnings.append("撮り直しの差し替えの途中で台帳を戻せませんでした。台帳を確かめてください")
+            self._record_guides(reading, [new])
             processor.enqueue([new])
             reason = cli.safe_message(exc)
             with reading.result_lock:
@@ -2195,6 +2234,7 @@ class App:
             self.warnings.append(result["error"])
             return None
         # N の保留と成果物を外し（N は S に変わった）、S を処理し直す。
+        self._record_guides(reading, [old, *shots[1:]])
         processor.discard([new])
         processor.update_pending(add=[old])
         for extra in shots[1:]:
@@ -2457,8 +2497,10 @@ class App:
                     result = {"kind": kind, "shot": target["shot"], "pages": [], "done": False}
                 elif kind == "fill":
                     result = {"kind": kind, **target, "shots": [], "done": False}
+                gutter = book.meta.get("gutter")
                 reading = Reading(id, book.title, kind, scanner, guard,
-                                  kind=kind, target=target, result=result, detector=detector)
+                                  kind=kind, target=target, result=result, detector=detector,
+                                  gutter=gutter if valid_gutter(gutter) else None)
                 self.active = reading
                 self.last_capture = None
                 self.camera.open(self.finished)
@@ -2507,7 +2549,7 @@ class App:
         if active is None or active.kind == "register":
             return {"phase": "shelf" if active is None else "register", "book": None, "session": None, "mode": None, "scanner": None,
                     "attention": None, "today_pages": 0, "state": None, "count": 0, "improvements": 0,
-                    "bookmark": None, "camera": self.camera.state, "note": None, "latest": None,
+                    "bookmark": None, "camera": self.camera.state, "note": None, "latest": None, "gutter": None,
                     "processing": None, "kind": None if active is None else "register", "target": None,
                     "armed": None if active is None else (True if getattr(active, "side", None) == "mat"
                                                           else getattr(active.detector, "armed", None)),
@@ -2522,6 +2564,7 @@ class App:
             "today_pages": session_group(derived, session).get("pages", 0),
             "state": status.get("state"), "count": status.get("count", 0),
             "improvements": status.get("improvements", 0),
+            "gutter": active.gutter if active.kind in ("reading", "batch") else None,
             "bookmark": derived.get("bookmark"), "camera": self.camera.state,
             "note": status.get("note"), "latest": next(iter(status.get("shots") or []), None),
             "error": cli.safe_message(error) if error is not None else None,
@@ -2530,6 +2573,73 @@ class App:
             "result": active.snapshot() or None,
             "armed": getattr(active.detector, "armed", None) if active.kind in CAPTURE_KINDS else None,
         }
+
+    def set_reading_gutter(self, data):
+        with self.mutations:
+            reading = self.active
+            if reading is None or reading.kind not in ("reading", "batch"):
+                raise ValueError("読書中の本がありません")
+            x = data.get("x")
+            if "x" not in data or (x is not None and not valid_gutter(x)):
+                raise ValueError("中央線は 5% から 95% の範囲で指定する")
+            path = self.path(reading.id) / "book.json"
+            try:
+                meta = _read_json_for_update(path)
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ValueError("book.json を読めないため中央線を保存できません") from exc
+            meta["gutter"] = x
+            write_json(path, meta)
+            reading.gutter = x
+        return {"gutter": x}
+
+    def reading_strip(self):
+        reading = self.active
+        if reading is None or reading.kind not in ("reading", "batch"):
+            return {"items": [], "latest": None}
+        scanner = reading.scanner
+        names = [row["file"] for row in list(scanner.shots)]
+        latest = Path(names[-1]).stem if names else None
+        path = self.root / reading.id
+        versions = {}
+        for image in sorted((path / "raw").glob("*.jpg")):
+            if not SHOT_ID_RE.fullmatch(image.stem) or not image.is_file():
+                continue
+            try:
+                versions[image.stem] = image.stat().st_mtime_ns
+            except OSError:
+                continue
+        try:
+            derived = ledger.load(path)["derived"]
+        except (OSError, ValueError):
+            derived = {}
+        session = set(session_group(derived, scanner.session).get("shots", []))
+        session.update(Path(name).stem for name in names)
+        duplicates = {shot for row in derived.get("duplicates", []) for shot in row["shots"]}
+
+        def item(shot, labels, inferred):
+            return {"shot": shot, "labels": labels, "inferred": inferred, "session": shot in session,
+                    "duplicate": shot in duplicates, "v": versions.get(shot)}
+
+        spreads = []
+        for shot, pages in groupby(derived.get("pages", []), key=lambda page: page["shot"]):
+            rows = list(pages)
+            spreads.append(item(shot, [row["label"] for row in rows], any(row["inferred"] for row in rows)))
+        order = [row["shot"] for row in spreads]
+        adjacent = set(zip(order, order[1:]))
+        gaps = defaultdict(list)
+        tail = []
+        for row in (*derived.get("missing", []), *derived.get("skipped", [])):
+            gap = {"gap": True, **{key: row.get(key) for key in ("kind", "label", "message", "cause")}}
+            pair = (row.get("after_shot"), row.get("before_shot"))
+            (gaps[pair] if pair in adjacent else tail).append(gap)
+        items = []
+        for index, spread in enumerate(spreads):
+            if index:
+                items.extend(gaps.get((order[index - 1], order[index]), ()))
+            items.append(spread)
+        items.extend(tail)
+        items.extend({**item(shot, [], False), "pending": True} for shot in sorted(versions.keys() - set(order)))
+        return {"items": items, "latest": latest}
 
     # ---- 表紙で本を登録する ----
 
@@ -3523,7 +3633,9 @@ class App:
             if cached is not None and cached[0] == signature:
                 return cached[1]
             data = np.fromfile(file, dtype=np.uint8)
-            image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+            image = cv2.imdecode(data, cv2.IMREAD_REDUCED_COLOR_4) if data.size else None
+            if image is not None and image.shape[1] < RAW_THUMB_WIDTH:
+                image = cv2.imdecode(data, cv2.IMREAD_COLOR)
             if image is None:
                 return None
             height, width = image.shape[:2]
@@ -3841,6 +3953,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 self._json(200, data)
             elif path == "/api/shelf":
                 self._json(200, app.shelf())
+            elif path == "/api/reading/strip":
+                self._json(200, app.reading_strip())
             elif path == "/api/book":
                 item = app.book(book)
                 self._json(200, {**item.page_map(app.current_sessions.get(book)),
@@ -3949,6 +4063,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.start(data.get("book"), data.get("mode"))
             elif path == "/api/reading/stop":
                 result = app.stop(timeout=60)
+            elif path == "/api/reading/gutter":
+                result = app.set_reading_gutter(data)
             elif path == "/api/capture/start":
                 result = app.start_capture(data)
             elif path == "/api/capture/stop":

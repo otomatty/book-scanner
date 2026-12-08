@@ -211,7 +211,7 @@ dialog::backdrop { background: #10191860; }
 
 body.dark { color-scheme: dark; background: #0b0c0d; }
 .dark :focus-visible { outline-color: #727d76; }
-.reading { min-height: 100vh; color: #858b88; }
+.reading { height: 100dvh; overflow: hidden; color: #858b88; }
 .reading-controls {
   position: fixed;
   z-index: 2;
@@ -325,25 +325,78 @@ dialog input, dialog select {
 .reading-controls.menu-open { opacity: 1; pointer-events: auto; }
 .camera-note { position: fixed; left: 25px; bottom: 26px; max-width: 65vw; font-size: .83rem; }
 .camera-view {
+  --preview-height: max(0px, calc(100dvh - 164px));
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(155px, 240px);
-  align-content: start;
+  grid-template-rows: minmax(0, 1fr);
   gap: 18px;
   max-width: 1140px;
+  height: 100%;
   margin: auto;
   padding: 68px 32px 60px;
 }
-.camera-view img { display: block; width: 100%; object-fit: contain; }
-.camera-preview { max-height: calc(100vh - 135px); background: #151817; border-radius: 4px; box-shadow: 0 0 0 2px transparent; }
+.camera-feed { grid-column: 1; grid-row: 1; min-width: 0; }
+.camera-image {
+  position: relative;
+  width: min(100%, calc(var(--preview-height) * var(--preview-ratio)));
+  margin-inline: auto;
+}
+.camera-preview { display: block; width: 100%; object-fit: contain; background: #151817; border-radius: 4px; box-shadow: 0 0 0 2px transparent; }
+.gutter-handle {
+  position: absolute;
+  inset-block: 0;
+  width: 20px;
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  touch-action: none;
+}
+.gutter-handle::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 50%;
+  border-left: 2px solid #c9f6acba;
+}
+.gutter-handle.automatic::before { border-left: 1px dashed #f0f2e9a6; }
+.gutter-controls { display: flex; align-items: center; justify-content: center; min-height: 32px; color: #a2aba5; }
+.gutter-controls button {
+  min-height: 24px;
+  padding: 0 .5rem;
+  color: inherit;
+  background: #151817;
+  border-color: #323a35;
+  font-size: .8rem;
+}
 .camera-preview.captured { animation: frame-capture .6s ease-out both; }
 @keyframes frame-capture {
   from { box-shadow: 0 0 0 3px #8bac97, 0 0 18px 2px rgba(139, 172, 151, .55); }
   to { box-shadow: 0 0 0 2px transparent; }
 }
 #camera-state { color: #a2aba5; font-size: .88rem; }
-#camera-shot { color: #858d87; font-variant-numeric: tabular-nums; }
-#camera-shot:empty { display: none; }
-.camera-view aside { display: grid; align-content: start; gap: .7rem; }
+.camera-view aside { grid-column: 2; grid-row: 1; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: .7rem; }
+.camera-state { display: grid; gap: .3rem; }
+.shot-strip {
+  list-style: none;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.shot-strip li {
+  margin-bottom: .5rem;
+  padding: 5px;
+  border: 1px solid #323a35;
+  border-left-width: 3px;
+  border-radius: 4px;
+  background: #151817;
+}
+.shot-strip .strip-session { border-left-color: #8bac97; }
+.shot-strip .strip-latest { box-shadow: 0 0 0 2px #8bac97; }
+.shot-strip img { display: block; width: 100%; aspect-ratio: auto 4 / 3; }
+.strip-caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .45rem; color: #a2aba5; font-size: .8rem; }
+.strip-caption small { font-variant-numeric: tabular-nums; }
+.strip-duplicate { padding-inline: .25em; border: 1px solid #5b5346; border-radius: 3px; color: #d2bc9c; }
+.shot-strip .strip-gap { border-color: #714a44; background: #382724; color: #e8b8af; font-size: .8rem; }
+.shot-strip .strip-gap.skipped { border-color: #323a35; background: #191d1b; color: #a2aba5; }
 #connection, #message {
   position: fixed;
   z-index: 3;
@@ -379,9 +432,17 @@ dialog input, dialog select {
   .ledger-map .ribbon { grid-template-columns: repeat(15, minmax(0, 1fr)); }
   .chapter .ribbon button { font-size: .65rem; }
   .reading-controls { flex-wrap: wrap; padding-inline: 12px; gap: 8px; }
-  .camera-view { grid-template-columns: 1fr; }
-  .camera-preview { max-height: 55vh; }
-  .camera-view aside img { width: min(45vw, 220px); }
+  .camera-view {
+    --preview-height: max(0px, calc((100dvh - 174px) * .57 - 32px));
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 10px;
+    padding: 104px 12px 60px;
+  }
+  .camera-view aside { grid-column: 1; grid-row: 2; }
+  .camera-state { display: flex; flex-wrap: wrap; gap: .3rem .7rem; }
+  .shot-strip { display: flex; align-items: start; gap: .5rem; overflow-x: auto; }
+  .shot-strip li { flex: 0 0 min(40vw, 200px); }
 }
 
 /* 確認の場面 */
