@@ -48,6 +48,7 @@ let controlsTimer;
 let quitTimer;
 let flashTimer, frameTimer;
 let count = null;
+let readingPanel;
 let lastNotice = "";
 let captureSound = false;
 let audio;
@@ -843,11 +844,22 @@ function readingView(info, opening = false) {
       </div>
     </div>
     <div class="camera-view">
-      <img class="camera-preview" alt="カメラのプレビュー" hidden>
-      <aside><span id="camera-state" role="status"></span>
-        <b>${batch ? "撮影" : "この回"} <span id="camera-count">0</span> 枚</b>
-        <img id="camera-thumb" alt="最後に撮影した見開き" hidden>
-        <small id="camera-shot"></small></aside>
+      <div class="camera-feed" hidden>
+        <div class="camera-image">
+          <img class="camera-preview" alt="カメラのプレビュー">
+          <div class="gutter-handle" tabindex="0" role="slider" aria-label="本の中央線"
+            aria-valuemin="5" aria-valuemax="95" aria-valuenow="50"></div>
+        </div>
+        <div class="gutter-controls">
+          <small>中央線: 自動</small>
+          <button type="button" hidden>自動に戻す</button>
+        </div>
+      </div>
+      <aside>
+        <div class="camera-state"><span id="camera-state" role="status"></span>
+          <b>${batch ? "撮影" : "この回"} <span id="camera-count">0</span> 枚</b></div>
+        <ol class="shot-strip" aria-label="撮れた見開き" tabindex="0"></ol>
+      </aside>
     </div>
     <div class="camera-note" role="status">${opening ? "カメラを準備しています" : ""}</div>
     <div class="warning" role="status" hidden><strong></strong><span></span></div>
@@ -864,8 +876,241 @@ function mountReading(info, opening = false) {
   captureSound = info.mode === "batch";
   document.body.classList.add("dark");
   app.innerHTML = readingView(info, opening);
+  readingPanel = {
+    gutter: mountGutter(info.gutter ?? null, info.book, info.session, info.reading_id),
+    strip: mountShotStrip(info.book),
+  };
   updateSoundButton();
   showControls();
+}
+
+function mountGutter(initial, book, session, readingId) {
+  const handle = app.querySelector(".gutter-handle");
+  const automatic = app.querySelector(".gutter-controls small");
+  const reset = app.querySelector(".gutter-controls button");
+  let value = initial;
+  let saved = initial;
+  let pointer, origin, offset, resumeKeys;
+  let keyTimer;
+  let sending;
+  let queued;
+  let revision = 0;
+
+  function draw(x) {
+    value = x;
+    const percent = Number(((x ?? 0.5) * 100).toFixed(2));
+    handle.style.left = `${percent}%`;
+    handle.classList.toggle("automatic", x === null);
+    handle.setAttribute("aria-valuenow", percent);
+    automatic.hidden = x !== null;
+    reset.hidden = x === null;
+  }
+
+  function move(x) {
+    revision++;
+    draw(Number(Math.max(0.05, Math.min(0.95, x)).toFixed(4)));
+  }
+
+  function send(x) {
+    if (!handle.isConnected || session == null || readingId == null) return;
+    revision++;
+    queued = x;
+    sending ??= drain();
+  }
+
+  async function drain() {
+    while (queued !== undefined && handle.isConnected) {
+      const x = queued;
+      queued = undefined;
+      try {
+        const result = await request("/api/reading/gutter", { book, session, reading_id: readingId, x });
+        saved = result.gutter;
+      } catch (error) {
+        if (handle.isConnected) report(error);
+      }
+      revision++;
+    }
+    sending = undefined;
+    if (handle.isConnected && pointer === undefined && keyTimer === undefined) draw(saved);
+  }
+
+  function saveKeys() {
+    clearTimeout(keyTimer);
+    keyTimer = setTimeout(() => {
+      keyTimer = undefined;
+      void send(value);
+    }, 400);
+  }
+
+  handle.addEventListener("pointerdown", event => {
+    if (busy || event.button !== 0 || pointer !== undefined) return;
+    pointer = event.pointerId;
+    origin = value;
+    offset = event.clientX - handle.getBoundingClientRect().left - handle.offsetWidth / 2;
+    handle.setPointerCapture(pointer);
+    handle.focus({ preventScroll: true });
+    resumeKeys = keyTimer !== undefined;
+    clearTimeout(keyTimer);
+    keyTimer = undefined;
+  });
+  handle.addEventListener("pointermove", event => {
+    if (event.pointerId !== pointer) return;
+    const image = handle.parentElement.getBoundingClientRect();
+    move((event.clientX - offset - image.left) / image.width);
+  });
+  handle.addEventListener("pointerup", event => {
+    if (event.pointerId !== pointer) return;
+    pointer = undefined;
+    if (value !== origin || resumeKeys) void send(value);
+  });
+  handle.addEventListener("lostpointercapture", event => {
+    if (event.pointerId !== pointer) return;
+    pointer = undefined;
+    draw(origin);
+    if (resumeKeys) saveKeys();
+  });
+  handle.addEventListener("keydown", event => {
+    if (busy || pointer !== undefined || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 0.01 : 0.001;
+    move((value ?? 0.5) + (event.key === "ArrowRight" ? step : -step));
+    saveKeys();
+  });
+  reset.addEventListener("click", () => {
+    if (busy) return;
+    clearTimeout(keyTimer);
+    keyTimer = undefined;
+    draw(null);
+    handle.focus({ preventScroll: true });
+    void send(null);
+  });
+  draw(initial);
+  return {
+    async flush() {
+      const pending = keyTimer !== undefined || (pointer !== undefined && (value !== origin || resumeKeys));
+      clearTimeout(keyTimer);
+      keyTimer = undefined;
+      if (pointer !== undefined) {
+        const id = pointer;
+        pointer = undefined;
+        if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+      }
+      if (pending) send(value);
+      await sending;
+    },
+    // 読書を始めた直後など、後から届いた撮影の回と読書の ID を使う。
+    identify(nextSession, nextReadingId) {
+      if (typeof nextSession === "string" && typeof nextReadingId === "string") {
+        session = nextSession;
+        readingId = nextReadingId;
+      }
+    },
+    pollVersion: () => sending || pointer !== undefined || keyTimer !== undefined ? null : revision,
+    update(x, version) {
+      if (version === revision && !sending && pointer === undefined && keyTimer === undefined) {
+        saved = x;
+        draw(x);
+      }
+    },
+  };
+}
+
+function mountShotStrip(book) {
+  const strip = app.querySelector(".shot-strip");
+  const cards = new Map();
+  let signature;
+  let latest;
+  let lastRequest = -Infinity;
+  let lastCount;
+  let shownCount = 0;
+  let lastImprovements;
+  let manualScroll = -Infinity;
+  let loading = false;
+  const markManualScroll = () => { manualScroll = performance.now(); };
+  for (const event of ["wheel", "touchmove", "pointerdown"]) {
+    strip.addEventListener(event, markManualScroll, { passive: true });
+  }
+  strip.addEventListener("keydown", event => {
+    if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)) {
+      markManualScroll();
+    }
+  });
+
+  function render(result) {
+    const nodes = [];
+    const seen = new Set();
+    const occurrences = new Map();
+    latest = undefined;
+    for (const row of result.items) {
+      if (row.gap) {
+        const gap = document.createElement("li");
+        gap.className = row.kind === "skipped" ? "strip-gap skipped" : "strip-gap";
+        gap.title = row.message ?? "";
+        gap.textContent = `${row.label} ${row.kind === "skipped" ? "は未読" : "が抜けています"}`;
+        nodes.push(gap);
+        continue;
+      }
+      const version = `${row.shot}/${row.v}`;
+      const occurrence = occurrences.get(version) ?? 0;
+      occurrences.set(version, occurrence + 1);
+      const key = `${version}/${occurrence}`;
+      seen.add(key);
+      let card = cards.get(key);
+      if (!card) {
+        card = document.createElement("li");
+        card.innerHTML = `<img src="/book/${encodeURIComponent(book)}/raw/${encodeURIComponent(row.shot)}.jpg?v=${row.v}"
+          loading="lazy" decoding="async" alt="見開き ${escape(row.shot)}">
+          <div class="strip-caption"><span></span><small>${escape(row.shot)}</small><small class="strip-duplicate">二重</small></div>`;
+        cards.set(key, card);
+      }
+      const isLatest = row.shot === result.latest;
+      card.classList.toggle("strip-latest", isLatest);
+      card.classList.toggle("strip-session", row.session);
+      card.querySelector(".strip-duplicate").hidden = !row.duplicate;
+      const labels = row.labels.map(label => label ?? "?").join("–");
+      card.querySelector(".strip-caption span").textContent = row.pending ? "番号を読んでいます"
+        : `p.${labels}${row.inferred ? "（推定）" : ""}`;
+      if (isLatest) latest = card;
+      nodes.push(card);
+    }
+    for (const key of cards.keys()) {
+      if (!seen.has(key)) cards.delete(key);
+    }
+    const keep = new Set(nodes);
+    for (const child of Array.from(strip.children)) {
+      if (!keep.has(child)) child.remove();
+    }
+    nodes.forEach((node, index) => {
+      if (strip.children[index] !== node) strip.insertBefore(node, strip.children[index] ?? null);
+    });
+  }
+
+  return async info => {
+    const now = performance.now();
+    if (loading || (info.count === lastCount && info.improvements === lastImprovements && now - lastRequest < 3000)) return;
+    loading = true;
+    lastRequest = now;
+    lastCount = info.count;
+    lastImprovements = info.improvements;
+    try {
+      const result = await request("/api/reading/strip");
+      if (!strip.isConnected) return;
+      const next = JSON.stringify(result);
+      const changed = next !== signature;
+      if (changed) {
+        render(result);
+        signature = next;
+      }
+      if ((changed || info.count > shownCount) && performance.now() - manualScroll >= 5000) {
+        latest?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      shownCount = info.count;
+    } catch (error) {
+      if (strip.isConnected) report(error);
+    } finally {
+      loading = false;
+    }
+  };
 }
 
 function showControls() {
@@ -900,7 +1145,7 @@ function noticeText(attention) {
     attention.instruction || attention.action || attention.detail || fallback[1]];
 }
 
-function updateReading(info) {
+function updateReading(info, gutterVersion = readingPanel.gutter.pollVersion()) {
   const warning = document.querySelector(".warning");
   const [title, instruction] = noticeText(info.attention);
   const notice = title ? JSON.stringify([title, instruction]) : "";
@@ -935,18 +1180,16 @@ function updateReading(info) {
   setText("#camera-count", info.count);
   const preview = document.querySelector(".camera-preview");
   if (info.camera === "ready" && info.state !== null) {
-    preview.onload = () => { preview.hidden = false; };
+    preview.onload = () => {
+      const feed = preview.closest(".camera-feed");
+      feed.style.setProperty("--preview-ratio", preview.naturalWidth / preview.naturalHeight);
+      feed.hidden = false;
+    };
     preview.src = `/preview.jpg?t=${Date.now()}`;
   }
-  const thumbnail = document.querySelector("#camera-thumb");
-  if (info.latest) {
-    const src = `/thumb/${encodeURIComponent(info.latest)}?v=${info.improvements ?? 0}`;
-    if (thumbnail.getAttribute("src") !== src) {
-      thumbnail.onload = () => { thumbnail.hidden = false; };
-      thumbnail.src = src;
-      setText("#camera-shot", String(info.latest).replace(/\.[^./]*$/, ""));
-    }
-  }
+  readingPanel.gutter.identify(info.session, info.reading_id);
+  readingPanel.gutter.update(info.gutter ?? null, gutterVersion);
+  void readingPanel.strip(info);
 }
 
 // 表紙で本を登録する（8-62）。段はサーバーの状態（/api/register）から描き分ける。
@@ -1511,13 +1754,14 @@ async function poll() {
       const info = await request("/api/reading");
       if (view === scene && !busy) updateCapture(info);
     } else if (name === "reading") {
+      const gutterVersion = readingPanel.gutter.pollVersion();
       const info = await request("/api/reading");
       if (view !== scene || busy) return;
       if (info.phase !== "reading") {
         active = null;
         go("shelf", null, null, true);
       } else {
-        updateReading(info);
+        updateReading(info, gutterVersion);
       }
     } else if (name === "register") {
       const info = await request("/api/register");
@@ -1550,6 +1794,7 @@ function enter(next, begin = false) {
   clearTimeout(returnTimer);
   returnTimer = null;
   if (next.name !== "capture") capture = null;
+  if (next.name !== "reading") readingPanel = undefined;
   data = null;
   dataKey = "";
   detailUi = { face: "front", editing: false };
@@ -1590,6 +1835,7 @@ function syncHash() {
     let next = locationScene();
     if (active && next.name !== "reading") {
       try {
+        await readingPanel?.gutter?.flush();
         await request("/api/reading/stop", {});
         active = null;
       } catch (error) {
@@ -1790,6 +2036,7 @@ app.addEventListener("click", event => {
     }
     case "stop":
       if (active) action(async () => {
+        await readingPanel?.gutter?.flush();
         const result = await request("/api/reading/stop", {});
         active = null;
         go("close", result.book, result.session);

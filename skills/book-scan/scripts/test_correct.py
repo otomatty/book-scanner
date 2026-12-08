@@ -59,6 +59,21 @@ def test_find_page_regions() -> None:
     assert result["pages"] == [{"id_suffix": "", "box": result["paper"]}]
 
 
+def test_find_page_regions_with_guide() -> None:
+    spread, _, _ = make_spread()
+    result = correct.find_page_regions(spread, 0.41)
+    x0, y0, x1, y1 = result["paper"]
+    gx = 492
+    assert result["gutter"] == gx and result["gutter_source"] == "guide"
+    assert [page["box"] for page in result["pages"]] == [[x0, y0, gx, y1], [gx, y0, x1, y1]]
+
+    auto = correct.find_page_regions(spread)
+    assert auto["gutter_source"] == "auto"
+    for x in (0.05, 0.13, 0.87, 0.95):
+        assert correct.find_page_regions(spread, x) == auto
+    assert correct.find_page_regions(make_single()[0], 0.5)["gutter_source"] is None
+
+
 def test_find_page_regions_with_hands_and_no_gutter_shadow() -> None:
     spread = np.zeros((800, 1200, 3), dtype=np.uint8)
     x0, y0, x1, y1 = (100, 120, 1100, 640)
@@ -465,6 +480,89 @@ def run_correct(args: list[str], expected_code: int = 0) -> dict:
     summary = json.loads(stdout.getvalue())
     assert_summary(summary, "correct", args[args.index("--book") + 1], expected_code)
     return summary
+
+
+def test_write_guide_adds_and_removes_entries(tmp_path) -> None:
+    path = tmp_path / "guides.json"
+    correct.write_guide(tmp_path, "0001", None)
+    assert not path.exists()
+    correct.write_guide(tmp_path, "0001", 0.45)
+    correct.write_guide(tmp_path, "0002", 0.51)
+    assert correct.read_guides(tmp_path, []) == {"0001": 0.45, "0002": 0.51}
+    correct.write_guide(tmp_path, "0001", None)
+    assert correct.read_guides(tmp_path, []) == {"0002": 0.51}
+
+    with patch.object(Path, "replace", side_effect=AssertionError("unchanged file")):
+        correct.write_guide(tmp_path, "0002", 0.51)
+        correct.write_guide(tmp_path, "0001", None)
+
+
+def test_write_guide_preserves_unreadable_file(tmp_path) -> None:
+    path = tmp_path / "guides.json"
+    for contents in (b'{"0001": 0.51,', b'[]', b'\xff'):
+        path.write_bytes(contents)
+        with np.testing.assert_raises(ValueError):
+            correct.write_guide(tmp_path, "0002", 0.51)
+        assert path.read_bytes() == contents
+        assert correct.guide_for(tmp_path, "0002") is None
+
+
+def test_run_retries_guides_after_permission_error(tmp_path, monkeypatch) -> None:
+    raw = tmp_path / "sample" / "raw"
+    raw.mkdir(parents=True)
+    write_jpeg(raw / "0001.jpg", make_spread()[0])
+    guides = raw / "guides.json"
+    guides.write_text('{"0001": 0.41}', encoding="utf-8")
+    read_text = Path.read_text
+    attempts = 0
+
+    def blocked_read(path, *args, **kwargs):
+        nonlocal attempts
+        if path == guides:
+            attempts += 1
+            if attempts <= 2:
+                raise PermissionError
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", blocked_read)
+    summary = run_correct(["--book", "sample", "--books-dir", str(tmp_path)])
+    metadata = json.loads((raw.parent / "pages" / "pages.json").read_text(encoding="utf-8"))
+    assert attempts == 3
+    assert not summary["warnings"]
+    assert metadata["0001"]["guide"] == 0.41
+    assert metadata["0001"]["gutter_source"] == "guide"
+
+
+def test_run_with_guides(tmp_path) -> None:
+    book = tmp_path / "sample"
+    raw = book / "raw"
+    raw.mkdir(parents=True)
+    write_jpeg(raw / "0001.jpg", make_spread()[0])
+    write_jpeg(raw / "0002.jpg", make_spread()[0])
+    guides = raw / "guides.json"
+    metadata = book / "pages" / "pages.json"
+    args = ["--book", book.name, "--books-dir", str(tmp_path)]
+
+    # 項目がない古いメタデータは、自動のままなら作り直さない。
+    run_correct(args)
+    entries = json.loads(metadata.read_text(encoding="utf-8"))
+    entries["0002"].pop("guide")
+    entries["0002"].pop("gutter_source")
+    metadata.write_text(json.dumps(entries), encoding="utf-8")
+
+    for guide in (0.41, 0.63):
+        guides.write_text(json.dumps({"0001": guide, "0002": True}), encoding="utf-8")
+        assert run_correct(args)["skipped"] == ["0002L", "0002R"]
+        entry = json.loads(metadata.read_text(encoding="utf-8"))["0001"]
+        assert (entry["guide"], entry["gutter"], entry["gutter_source"]) == (guide, round(guide * 1200), "guide")
+        assert run_correct(args)["skipped"] == ["0001L", "0001R", "0002L", "0002R"]
+
+    guides.write_text("{", encoding="utf-8")
+    summary = run_correct(args)
+    assert any("guides.json" in note for note in summary["warnings"])
+    assert summary["skipped"] == ["0002L", "0002R"]
+    entry = json.loads(metadata.read_text(encoding="utf-8"))["0001"]
+    assert entry["guide"] is None and entry["gutter_source"] == "auto"
 
 
 def test_main() -> None:
