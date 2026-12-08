@@ -572,7 +572,8 @@ function reviewSummary() {
   const base = review.queue.length
     ? `確認 ${outcomes.length} ページ: OK ${count("ok")}、あとで ${count("later")}、撮り直し ${count("retake")}`
     : "確認が必要なページはありません";
-  const text = review.resolved ? `${base}、解消 ${review.resolved}` : base;
+  const text = base + (review.resolved ? `、解消 ${review.resolved}` : "")
+    + (review.excluded ? `、除外 ${review.excluded}` : "");
   return frame(`<section class="review review-summary">
     ${heading("確認", escape(data.title))}
     <p class="review-result" role="status">${escape(text)}</p>
@@ -586,6 +587,7 @@ function reviewView() {
   const page = queue[index];
   const size = review.sizes[page.page];
   const locked = page.can_decide === false ? "disabled" : "";
+  const excludedLabels = page.shot_pages.map(row => row.label == null ? row.page : `p.${row.label}`).join(" と ");
   const list = page.items.map((item, number) => `<li><button type="button" data-action="issue" data-index="${number}"
     aria-pressed="${review.active === number}"><b>${circled(number + 1)}</b>
     <span class="issue-kind">${escape(reasonNames[item.kind] ?? item.kind)}</span>
@@ -603,6 +605,7 @@ function reviewView() {
         <button type="button" data-action="decide" data-decision="ok" class="primary" aria-label="OK" ${locked}>OK <kbd>Enter</kbd></button>
         <button type="button" data-action="decide" data-decision="retake" aria-label="撮り直す" ${locked}>撮り直す <kbd>R</kbd></button>
         <button type="button" data-action="decide" data-decision="later" aria-label="あとで" ${locked}>あとで <kbd>S</kbd></button>
+        <button type="button" data-action="review-exclude" class="danger" aria-label="この撮影を除く">この撮影を除く <kbd>X</kbd></button>
       </div>
       <span class="review-note" role="status">${escape(page.can_decide === false ? "撮り直した画像を処理しています。終わると判定できます" : review.note)}</span>
       <button type="button" data-action="review-next" aria-label="次のページ" ${index === queue.length - 1 ? "disabled" : ""}>次 →</button>
@@ -612,6 +615,13 @@ function reviewView() {
       <div class="actions">
         <button type="button" class="primary" data-action="retake-go" aria-label="進む" autofocus>進む <kbd>Enter</kbd></button>
         <button type="button" data-action="retake-cancel" aria-label="戻る">戻る <kbd>Esc</kbd></button>
+      </div>
+    </dialog>
+    <dialog id="exclude-confirm" aria-labelledby="exclude-title"><h2 id="exclude-title">この撮影を除く</h2>
+      <p>撮影 ${escape(page.shot)} を除きます。${escape(excludedLabels)} が本から外れます。写真は消さずに退避します。</p>
+      <div class="actions">
+        <button type="button" class="danger-solid" data-action="exclude-go">除く</button>
+        <button type="button" data-action="exclude-cancel" aria-label="戻る" autofocus>戻る <kbd>Esc</kbd></button>
       </div>
     </dialog>
   </section>`);
@@ -666,7 +676,7 @@ window.addEventListener("resize", () => layoutReview());
 function initReview(result, wanted) {
   const queue = result.pages.map(page => ({ ...page }));
   const found = queue.findIndex(page => page.page === wanted);
-  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, resolved: 0, finished: false, note: "" };
+  review = { queue, index: Math.max(0, found), active: 0, sizes: {}, outcomes: {}, resolved: 0, excluded: 0, finished: false, note: "" };
 }
 
 function updateReview(result) {
@@ -685,29 +695,33 @@ function updateReview(result) {
   // 裏の処理で問題が解消したページ（返ってこず、この画面で判定もしていない）は列から外す。
   const returned = new Set(result.pages.map(page => page.page));
   const gone = review.queue.filter(page => !returned.has(page.page) && !(page.page in review.outcomes));
-  if (gone.length) {
-    const dropped = new Set(gone.map(page => page.page));
-    const current = review.queue[review.index];
-    const after = review.queue.slice(review.index + 1).filter(page => !dropped.has(page.page));
-    review.queue = review.queue.filter(page => !dropped.has(page.page));
-    review.resolved += gone.length;
-    if (!current || !dropped.has(current.page)) {
-      review.index = Math.max(0, review.queue.findIndex(page => page.page === current?.page));
+  dropReviewPages(gone);
+  if (JSON.stringify([review.queue[review.index], review.queue.length, review.resolved]) !== before) renderReview();
+}
+
+function dropReviewPages(gone, { excluded = false } = {}) {
+  if (!gone.length) return;
+  const dropped = new Set(gone.map(page => page.page));
+  const current = review.queue[review.index];
+  const after = review.queue.slice(review.index + 1).filter(page => !dropped.has(page.page));
+  review.queue = review.queue.filter(page => !dropped.has(page.page));
+  if (excluded) review.excluded += gone.length;
+  else review.resolved += gone.length;
+  if (!current || !dropped.has(current.page)) {
+    review.index = Math.max(0, review.queue.findIndex(page => page.page === current?.page));
+  } else {
+    // 表示中のページが外れたら、次の未判定のページへ移る。なければまとめを出す。
+    const undecided = page => !(page.page in review.outcomes);
+    const next = after.find(undecided) ?? review.queue.find(undecided);
+    if (next) {
+      review.index = review.queue.indexOf(next);
+      review.active = 0;
+      review.note = "";
     } else {
-      // 表示中のページが外れたら、次の未判定のページへ移る。なければまとめを出す。
-      const undecided = page => !(page.page in review.outcomes);
-      const next = after.find(undecided) ?? review.queue.find(undecided);
-      if (next) {
-        review.index = review.queue.indexOf(next);
-        review.active = 0;
-        review.note = "";
-      } else {
-        review.finished = true;
-        review.index = Math.min(review.index, Math.max(0, review.queue.length - 1));
-      }
+      review.finished = true;
+      review.index = Math.min(review.index, Math.max(0, review.queue.length - 1));
     }
   }
-  if (JSON.stringify([review.queue[review.index], review.queue.length, review.resolved]) !== before) renderReview();
 }
 
 function reviewMove(delta) {
@@ -743,6 +757,31 @@ function reviewGoRetake() {
     captureIntent = true;
     go("capture", data.book, null, false, null,
       { kind: "retake", shot: page.shot, return: hash("review", data.book, null, page.page) });
+  });
+}
+
+function reviewExclude() {
+  const page = review?.queue[review.index];
+  if (busy || !page) return;
+  const dialog = document.querySelector("#exclude-confirm");
+  if (dialog && !dialog.open) dialog.showModal();
+}
+
+function reviewGoExclude() {
+  const dialog = document.querySelector("#exclude-confirm");
+  const page = review?.queue[review.index];
+  if (busy || !dialog?.open || !page) return;
+  dialog.close();
+  action(async () => {
+    const { shot } = await request("/api/review/exclude", { book: data.book, shot: page.shot });
+    const gone = review.queue.filter(row => row.shot === shot);
+    for (const row of gone) {
+      delete review.outcomes[row.page];
+      delete review.sizes[row.page];
+    }
+    dropReviewPages(gone, { excluded: true });
+    renderReview();
+    showToast(`撮影 ${shot} を除きました`);
   });
 }
 
@@ -1792,7 +1831,14 @@ app.addEventListener("click", event => {
       reviewGoRetake();
       break;
     case "retake-cancel":
+    case "exclude-cancel":
       control.closest("dialog").close();
+      break;
+    case "review-exclude":
+      reviewExclude();
+      break;
+    case "exclude-go":
+      reviewGoExclude();
       break;
     case "mark":
     case "issue":
@@ -1826,11 +1872,12 @@ document.addEventListener("keydown", event => {
   if (event.target.closest("input, textarea, select, dialog")) return;
   const key = event.key.toLowerCase();
   if (key === "enter" && event.target.closest("a, button, summary")) return;
-  const name = { arrowleft: "previous", arrowright: "next", enter: "ok", r: "retake", s: "later" }[key];
+  const name = { arrowleft: "previous", arrowright: "next", enter: "ok", r: "retake", s: "later", x: "exclude" }[key];
   if (!name) return;
   event.preventDefault();
   if (name === "previous") reviewMove(-1);
   else if (name === "next") reviewMove(1);
+  else if (name === "exclude") reviewExclude();
   else reviewDecide(name);
 });
 
