@@ -63,6 +63,8 @@ BOOK_HTML_CSP = (
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
 DECISIONS = ("ok", "later", "retake")
+PAPER_NAMES = ("A4", "A5", "B5", "Letter")
+DEFAULT_PAPER = "A4"
 BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw|pdf|md|katex/fonts|katex)/([^/]+)")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 CAPTURE_KINDS = ("retake", "fill")
@@ -118,6 +120,10 @@ NDL_UNREACHABLE_MESSAGE = "国立国会図書館サーチにつながらなか�
 PROCESSING_LOCK = "processing.lock"  # 古い名前（読むだけ）。今は持ち主ごとの processing-<pid>.lock
 PROCESSING_MARKS = "processing-*.lock"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
+
+
+def _effective_paper(value):
+    return value if value in PAPER_NAMES else DEFAULT_PAPER
 
 
 def attention_notice(status: dict):
@@ -3178,6 +3184,8 @@ class App:
             "metadata_source": book.meta.get("metadata_source"),
             "uncertain": [name for name in uncertain if isinstance(name, str)] if isinstance(uncertain, list) else [],
             "covers": {side: book.cover_url(side) for side in COVER_SIDES},
+            "paper": _effective_paper(book.meta.get("paper")),
+            "papers": PAPER_NAMES,
             "has_pdf": (path / "pdf" / "book.pdf").is_file(),
             "has_markdown": (path / "md" / "book.md").is_file(),
             "shot_count": shots,
@@ -3196,15 +3204,25 @@ class App:
                 changes[key] = self._clean_field(data[key], label)
         if "total_pages" in data:
             changes["total_pages"] = self._clean_total(data["total_pages"])
+        if "paper" in data:
+            paper = data["paper"]
+            if paper not in PAPER_NAMES:
+                raise ValueError(f"PDF の用紙は {', '.join(PAPER_NAMES)} のいずれかを指定してください")
+            changes["paper"] = paper
         with self.mutations:
             path = self.path(id)
             meta = read_json(path / "book.json", {})
+            finalize_requested = (not self.no_process and "paper" in changes
+                                  and changes["paper"] != _effective_paper(meta.get("paper"))
+                                  and self._shot_count(path) > 0)
             uncertain = meta.get("uncertain")
             uncertain = ([name for name in uncertain if isinstance(name, str) and name not in changes]
                          if isinstance(uncertain, list) else [])
             meta = {**meta, **changes, "uncertain": uncertain}
             write_json(path / "book.json", meta)
-        return {"book": id, "uncertain": uncertain, **{key: meta.get(key) for key in changes}}
+            if finalize_requested:
+                self.processor(id).finalize()
+        return {"book": id, "uncertain": uncertain, "finalize_requested": finalize_requested, **changes}
 
     def book_rename(self, data):
         id, new = data.get("book"), data.get("new_id")

@@ -362,6 +362,7 @@ function detailView(item) {
   const file = (label, url, has) => has
     ? `<a class="button" href="${escape(url)}" target="_blank" rel="noopener" aria-label="${label}を開く">${label}</a>`
     : `<button type="button" disabled>${label}（まだありません）</button>`;
+  const papers = item.papers.map(paper => `<option value="${escape(paper)}"${paper === item.paper ? " selected" : ""}>${escape(paper === "B5" ? "B5（JIS）" : paper)}</option>`).join("");
   const reason = item.deletable ? ""
     : `<p class="reason" id="delete-reason">削除できません: ${escape(item.delete_reason ?? "いまは操作できません")}。終わってから削除してください。</p>`;
   return frame(`<section class="detail">
@@ -394,6 +395,7 @@ function detailView(item) {
       </div>
       <section class="files" aria-label="書き出したファイル"><h2>書き出したファイル</h2>
         <div class="actions">${file("PDF", `/book/${id}/pdf/book.pdf`, item.has_pdf)}${file("Markdown", `/book/${id}/md/book.md`, item.has_markdown)}</div>
+        <label class="pdf-paper">PDF の用紙<select name="paper">${papers}</select></label>
       </section>
       <div class="actions edit-actions">
         ${button("edit", "書誌を直す", "", "", `aria-pressed="${detailUi.editing}"`)}${button("cover-retake", "表紙を撮り直す", "", item.id)}
@@ -1402,10 +1404,11 @@ function preserveView(render) {
   const scroller = document.querySelector(".ledger-map, .close-rows");
   const scroll = scroller?.scrollTop ?? 0;
   const pageY = window.scrollY;
-  const focused = app.contains(document.activeElement) && document.activeElement.matches("button, a")
+  const focusable = 'button, a, .pdf-paper select';
+  const focused = app.contains(document.activeElement) && document.activeElement.matches(focusable)
     ? document.activeElement : null;
   const signature = element => [element.dataset.action, element.dataset.book, element.dataset.index,
-    element.getAttribute("href")].join("|");
+    element.getAttribute("href"), element.name].join("|");
   const focus = focused ? signature(focused) : null;
   const confirming = quitTimer && scene.name === "shelf";
   app.innerHTML = render(data);
@@ -1413,7 +1416,7 @@ function preserveView(render) {
   if (updated) updated.scrollTop = scroll;
   window.scrollTo(0, pageY);
   if (confirming) setQuitPrompt();
-  if (focus) [...app.querySelectorAll("button, a")].find(element => signature(element) === focus)?.focus({ preventScroll: true });
+  if (focus) [...app.querySelectorAll(focusable)].find(element => signature(element) === focus)?.focus({ preventScroll: true });
 }
 
 function updatePage(result) {
@@ -1837,6 +1840,34 @@ document.addEventListener("keydown", event => {
 app.addEventListener("change", event => {
   if (event.target.id === "capture-sound") captureSound = event.target.checked;
   if (event.target.closest("#delete-book")) updateDeleteDialog();
+  if (event.target.matches(".pdf-paper select")) {
+    const select = event.target;
+    const item = data;
+    const paper = select.value;
+    if (busy || quitting) {
+      select.value = item.paper;
+      return;
+    }
+    action(async () => {
+      const focused = document.activeElement === select;
+      select.disabled = true;
+      let result;
+      try {
+        result = await request("/api/book/update", { book: item.id, paper });
+      } catch (error) {
+        select.value = item.paper;
+        throw error;
+      } finally {
+        select.disabled = false;
+        if (focused && document.activeElement === document.body) select.focus({ preventScroll: true });
+      }
+      const changed = result.paper !== item.paper;
+      item.paper = result.paper;
+      if (result.finalize_requested) showToast(`PDF を ${result.paper} で作り直しています`);
+      else if (changed && item.shot_count > 0) showToast("PDF は process.py で作り直してください");
+      await reloadPage();
+    });
+  }
   if (event.target.matches("[data-sort]")) {
     shelfSort = event.target.value;
     try {

@@ -462,11 +462,11 @@ dialog .actions { margin-top: .5rem; }
 .small { min-height: 26px; padding: .15rem .55rem; font-size: .84rem; font-weight: 500; }
 .big-button { min-height: 44px; padding: .5rem 1.4rem; font-size: 1.05rem; }
 .actions.end { justify-content: flex-end; }
-.sort select, .edit-grid input, .nb-field input, .f-row input, .perm-box input {
+.sort select, .pdf-paper select, .edit-grid input, .nb-field input, .f-row input, .perm-box input {
   font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: 5px; padding: .38rem .55rem; min-height: 34px;
 }
-.sort select:focus-visible, .edit-grid input:focus-visible, .nb-field input:focus-visible, .f-row input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sort select:focus-visible, .pdf-paper select:focus-visible, .edit-grid input:focus-visible, .nb-field input:focus-visible, .f-row input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .cv {
   --w: 9rem;
@@ -563,6 +563,7 @@ button.add-link { min-height: 0; padding: 0; border: 0; background: none; font: 
 .meta dt, .counts dt { color: var(--muted); font-size: .78rem; }
 .meta dd, .counts dd { margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .d-main h2 { font-size: .95rem; margin: 0 0 8px; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+.pdf-paper { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; }
 .progress-line { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
 .progress-line strong { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
 .progress-line span { color: var(--muted); }
