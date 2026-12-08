@@ -128,11 +128,13 @@
 | `figures/` | 再現 HTML に使う切り出し画像 |
 | `katex/` | 数式のある再現 HTML と PDF の書き出しに使う KaTeX のファイル |
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
-| `pdf/book.pdf` | 全ページをまとめた PDF。`pdf/book.pages.json` にページごとの印刷方式を記録する |
+| `pdf/book.pdf` | 全ページの本文を指定の用紙に流し込んだ PDF。`--layout page` では元の 1 ページを PDF の 1 ページにする |
+| `pdf/book.flow.html` | 流し込みの印刷に使った HTML |
+| `pdf/book.pages.json` | 印刷の記録。バージョン 1 の `pages` に元のページ ID、`source`（再現は `haiku`、画像は `fallback`、`page` でのはみ出しによる差し替えは `overflow_fallback`）、再現 HTML の `html_sha256` を記録する。`layout` は `flow` または `page` で、`flow` のときは `paper` に用紙名も入る |
 | `review/issues.json` | 要確認の理由と箇所 |
 | `review/decisions.json` | 画面の確認での判定。`pages` にページ ID ごとの `decision`（`ok`、`later`、`retake`）、`at`、`items_sig`（判定したときの確認箇所の署名）を持つ。`ok` で、箇所が変わっていないページは確認の列から外れる |
 | `reading.json` | 読書の回の記録（開始、終了、読書時間、読み終えを見たか） |
-| `book.json` | 書名、総ページ数、作成日時 |
+| `book.json` | 書名、総ページ数、作成日時、PDF の用紙 `paper`。用紙は `A4`、`A5`、`B5`（JIS）、`Letter` から選ぶ。省略時は A4 |
 | `md/book.md` | 全ページをまとめた Markdown。図は `md/figures/` の画像を `![](figures/...)` の形で参照する |
 | `logs/process.jsonl` | `process.py` 1 回につき 1 行。全体の要約と各工程の要約を記録する |
 | `scan_log.jsonl` | 撮影の要約。撮影画像ごとのぶれの記録を含む |
@@ -210,6 +212,10 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/ledger.py" --book BOOK_ID place --shot 0051 
 | `--no-haiku` | Haiku を呼ばず、新たに再現するページを画像のページにする。見た目の工程は測定だけ行う。既存の HTML も画像のページとして作り直すときは `--force` を併用する |
 | `--no-export` | `export` と `markdown` の工程を飛ばす。`app.py` が読書中に裏で流すときに使う。要約に `pdf` と `markdown` は出ない |
 | `--pdf-name scan.pdf` | 本の `pdf/` に別名で出力する。ファイル名だけを渡す。既定は `book.pdf` |
+| `--layout {flow,page}` | PDF の印刷方式。`flow` が既定で、本文を指定の用紙に流し込む。`page` では元の 1 ページを PDF の 1 ページにする |
+| `--paper {A4,A5,B5,Letter}` | `flow` の用紙。省略時は `book.json` の有効な `paper`、それもなければ A4 |
+
+`process.py` は指定された `--layout` と `--paper` を `export.py` に渡す。`app.py` が本を閉じるときの仕上げでは、この 2 つの引数を渡さないので、`export.py` が `book.json` の `paper` を読み、用紙を決める。
 
 `--pages` を付けずに `--force` を使うと全ページをやり直し、全ページ分の API 費用またはサブスクリプションの利用枠を使う。ふつうは `--pages` で対象を絞る。
 
@@ -284,5 +290,12 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/scan.py" --book BOOK_ID
 | PDF の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/export.py" --book BOOK_ID --output book.pdf` |
 | 要確認ページの一覧 | `uv run "${CLAUDE_SKILL_DIR}/scripts/issues.py" --book BOOK_ID --pdf-name book.pdf` |
 | Markdown の出力 | `uv run "${CLAUDE_SKILL_DIR}/scripts/markdown.py" --book BOOK_ID` |
+
+| `export.py` の引数 | 使う場面 |
+| --- | --- |
+| `--layout {flow,page}` | `flow` が既定で、本文を指定の用紙に流し込む。`page` では元の 1 ページを PDF の 1 ページにする |
+| `--paper {A4,A5,B5,Letter}` | `flow` の用紙。省略時は `book.json` の有効な `paper`、それもなければ A4。不正な `paper` は要約の警告に出る |
+| `--keep-page-size` | `--layout page` で元のページごとの用紙寸法を維持する |
+| `--output scan.pdf` | 本の `pdf/` に保存するファイル名。既定は `book.pdf` |
 
 `export.py` に `--output` で指定したファイル名を `issues.py` の `--pdf-name` にも渡すと、その PDF の印刷記録を参照して画像に差し替わったページを一覧に反映する。

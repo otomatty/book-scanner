@@ -187,6 +187,18 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual([step for step, _ in self.calls][-4:], ["ledger", "export", "issues", "markdown"])
         self.assertEqual(summary["ledger"], ledger_summary)
 
+    def test_pdf_options_are_forwarded_only_to_export(self):
+        for flags in ([], ["--layout", "page"], ["--paper", "A5"], ["--layout", "flow", "--paper", "B5"]):
+            with self.subTest(flags=flags):
+                self.calls.clear()
+                code, _, _ = self.invoke(self.base_args + flags)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.calls[-3:], [
+                    ("export", self.base_args + ["--output", "book.pdf"] + flags),
+                    ("issues", self.base_args + ["--pdf-name", "book.pdf"]),
+                    ("markdown", self.base_args),
+                ])
+
     def test_fallback_pages_follow_print_record_order(self):
         self.results["rebuild"][1]["fallback"] = []
         self.pages_record = json.dumps({"pages": [

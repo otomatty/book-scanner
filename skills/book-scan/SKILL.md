@@ -67,6 +67,8 @@ description: iOCHOW S5 で紙の本を自動撮影し、補正、OCR、HTML の�
    uv run "${CLAUDE_SKILL_DIR}/scripts/process.py" --book BOOK_ID
    ```
 
+   PDF は既定で本文を用紙に流し込む。`--paper A5` のように用紙を指定できる。省略時は `book.json` の `paper`、それもなければ A4 を使う。`--layout page` では元の 1 ページを PDF の 1 ページにする。
+
    バックグラウンドで起動し、終了を待つ。Claude Code ではコマンドが終わると通知されるので、その通知を待ってから出力の JSON を読む。バックグラウンドで実行できなければ、実行ツールのタイムアウトを最長にする。続きから撮った場合など、作り直しが要らないページは自動で飛ばす。
 
    `app.py` が読書中と本を閉じるときに裏で処理するので、手順 2 の最後の 3 つの条件（本を閉じている、`processing_left` が 0、`finalize_pending` が `false` で `last_error` がない）がそろっていれば、この手順は省いてよい。`app.py` を使わずに `scan.py` などで撮った本や、裏の処理が止まった本はここで処理する。
