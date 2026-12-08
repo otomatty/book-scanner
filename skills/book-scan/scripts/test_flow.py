@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import flow
+import page_input
 from test_issues import block, line, make_page as replace_response
 from test_markdown import FIGURE_NAME, add_html, make_figure, make_page
 
@@ -94,6 +95,10 @@ def test_fallback_image_and_searchable_ocr(tmp_path: Path) -> None:
     book = tmp_path / "sample"
     make_page(book, "0001L", [line("body", "OCR <文字>", [0, 0, 20, 10])], mode="fallback")
     make_page(book, "0002R", [line("body", "PNG & OCR", [0, 0, 20, 10])], mode="fallback")
+    for page in ("0001L", "0002R"):
+        digest = page_input.page_sha256(book / "pages" / f"{page}.png")
+        meta = page_input.fallback_image_input(digest)
+        add_html(book, page, f'<meta name="fallback-image" content="{meta}">')
     make_figure(book).replace(book / "html" / "0001L.fallback.jpg")
 
     html, summary = flow.build_flow_html(book)
@@ -110,6 +115,23 @@ def test_fallback_image_and_searchable_ocr(tmp_path: Path) -> None:
         '<span class="ocr-hidden">PNG &amp; OCR</span></figure>'
     ) in html
     assert ".ocr-hidden { position: absolute; inset: 0; color: transparent;" in html
+
+
+@pytest.mark.parametrize("metadata", ["old-digest", "old-version", "missing"])
+def test_fallback_ignores_jpeg_without_current_input(tmp_path: Path, metadata: str) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001L", [], mode="fallback")
+    make_figure(book).replace(book / "html" / "0001L.fallback.jpg")
+    if metadata != "missing":
+        digest = page_input.page_sha256(book / "pages" / "0001L.png")
+        meta = (page_input.fallback_image_input("0" * len(digest)) if metadata == "old-digest"
+                else f"{page_input.FALLBACK_IMAGE_VERSION - 1}:{digest}")
+        add_html(book, "0001L", f'<meta name="fallback-image" content="{meta}">')
+
+    html, summary = flow.build_flow_html(book)
+    assert summary["error"] is None and summary["warnings"] == []
+    assert '<img src="../pages/0001L.png"' in html
+    assert "0001L.fallback.jpg" not in html
 
 
 @pytest.mark.parametrize(("paper", "size"), [

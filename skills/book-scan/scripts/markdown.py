@@ -298,10 +298,13 @@ def _render_haiku(
     return result
 
 
-def _render_fallback(book: Path, page: str, lines: list[dict]) -> Page:
+def _render_fallback(
+    book: Path, page: str, lines: list[dict], *, fallback_image: str | None, image_sha256: str,
+) -> Page:
     source = PageSource(page)
     jpeg = f"html/{page}.fallback.jpg"
-    image = jpeg if (book / jpeg).is_file() else f"pages/{page}.png"
+    use_jpeg = fallback_image == page_input.fallback_image_input(image_sha256) and (book / jpeg).is_file()
+    image = jpeg if use_jpeg else f"pages/{page}.png"
     block = Block("fallback", source, image=image)
     result = Page(source, [block])
     if not lines:
@@ -468,7 +471,9 @@ def book_blocks(book: Path, *, output_name: str = "Markdown") -> BookBlocks:
                     continue
             if data is None:
                 result.fallback.append(cli.failure(page, reason))
-                pages.append(_render_fallback(book, page, lines))
+                pages.append(_render_fallback(
+                    book, page, lines, fallback_image=html.fallback_image, image_sha256=image_sha256,
+                ))
             else:
                 pages.append(_render_haiku(page, lines, data["blocks"], html, source_figures, result, output_name))
         if not result.failed:
