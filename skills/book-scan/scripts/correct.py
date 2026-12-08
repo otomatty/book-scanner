@@ -436,6 +436,17 @@ def align_left_margin(page: np.ndarray, *, left_padding: int = 0) -> tuple[np.nd
     map_x = columns - left + shifts
     map_y = np.repeat(rows, output_width, axis=1)
     aligned = cv2.remap(page, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    if left or right:
+        # 広げた部分には、端の小さな黒い印を引き伸ばさず、文字の高さ程度の暗い印を消した背景を複製する。
+        # 大きな紙の外のマットは残るので、広げた部分もマットの色で埋まる。
+        size = max(3, round(char_height / LINE_DETECTION_SCALE))
+        background = cv2.dilate(page, np.ones((size, size), dtype=np.uint8))
+        filled = cv2.remap(background, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        inside = np.full((height, width), 255, dtype=np.uint8)
+        outside = cv2.remap(
+            inside, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        ) == 0
+        aligned[outside] = filled[outside]
     return aligned, float(slope)
 
 

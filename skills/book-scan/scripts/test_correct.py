@@ -325,6 +325,33 @@ def test_align_left_margin_preserves_marks_near_right_edge() -> None:
         assert dark_pixels_after >= dark_pixels_before, angle
 
 
+def test_align_left_margin_does_not_stretch_edge_marks_into_extension() -> None:
+    for angle, y, columns in ((1.5, 160, slice(895, 900)), (-1.5, 1000, slice(0, 5)), (1.5, 1000, slice(0, 5)), (-1.5, 160, slice(895, 900))):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        page[y:y + 5, columns] = 0
+        dark_pixels_before = np.count_nonzero(page[y:y + 5, columns, 0] <= 128)
+
+        aligned, slope = correct.align_left_margin(page)
+
+        assert slope * angle > 0
+        assert aligned.shape[1] > page.shape[1]
+        # 印は元の画像の外へ引き伸ばされず、印のない紙との差は元の大きさ程度に収まる。
+        reference, _ = correct.align_left_margin(make_margin_shear_page(float(np.tan(np.deg2rad(angle)))))
+        assert reference.shape == aligned.shape
+        added = (aligned[:, :, 0] <= 128) & (reference[:, :, 0] > 128)
+        assert np.count_nonzero(added) <= dark_pixels_before * 1.5, (angle, y, columns)
+
+
+def test_align_left_margin_extends_dark_mat_into_extension() -> None:
+    for angle in (1.5, -1.5):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        page[:, :60] = 20
+        page[:, -60:] = 20
+        aligned, _ = correct.align_left_margin(page)
+        assert aligned.shape[1] > page.shape[1]
+        assert (aligned[:, :20] <= 40).all() and (aligned[:, -20:] <= 40).all()
+
+
 def test_align_left_margin_skips_aligned_and_sparse_pages() -> None:
     for slope, count in ((0.0, 15), (0.026, 4)):
         page = make_margin_shear_page(slope, count)
