@@ -134,7 +134,7 @@
 | `katex/` | 数式のある再現 HTML と PDF の書き出しに使う KaTeX のファイル |
 | `html/0001L.html` | ページの再現 HTML。Haiku の応答や差し替え用の画像ページも `html/` に入る |
 | `pdf/book.pdf` | 全ページの本文を指定の用紙に流し込んだ PDF。`--layout page` では元の 1 ページを PDF の 1 ページにする |
-| `pdf/book.flow.html` | 流し込みの印刷に使った HTML |
+| `pdf/book.flow.html` | 流し込みの印刷に使った HTML（実行ごとの一時ファイルで印刷し、成功したら置き換える。本文の幅を超える数式は縮め、`warnings` に個数を出す） |
 | `pdf/book.pages.json` | 印刷の記録。バージョン 1 の `pages` に元のページ ID、`source`（再現は `haiku`、画像は `fallback`、`page` でのはみ出しによる差し替えは `overflow_fallback`）、再現 HTML の `html_sha256` を記録する。`layout` は `flow` または `page` で、`flow` のときは `paper` に用紙名も入る |
 | `review/issues.json` | 要確認の理由と箇所 |
 | `review/decisions.json` | 画面の確認での判定。`pages` にページ ID ごとの `decision`（`ok`、`later`、`retake`）、`at`、`items_sig`（判定したときの確認箇所の署名）を持つ。`ok` で、箇所が変わっていないページは確認の列から外れる |

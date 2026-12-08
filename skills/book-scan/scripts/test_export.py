@@ -93,6 +93,92 @@ def test_flow_pdf_in_chromium(tmp_path, capsys, options, paper, size) -> None:
     assert notes == []
 
 
+def _mock_chromium(print_html, scaled=0, fail=False):
+    """印刷に渡った HTML のパスを print_html に記録する、Chromium の代わり。"""
+    page = Mock()
+
+    def goto(url, **_kwargs):
+        from urllib.parse import unquote, urlparse
+        path = Path(unquote(urlparse(url).path.lstrip("/") if sys.platform == "win32" else urlparse(url).path))
+        print_html.append(path)
+        assert path.is_file()
+
+    def pdf(path, **_kwargs):
+        if fail:
+            raise TimeoutError("印刷できません")
+        writer = PdfWriter()
+        writer.add_blank_page(100, 100)
+        with open(path, "wb") as handle:
+            writer.write(handle)
+
+    page.goto.side_effect = goto
+    page.pdf.side_effect = pdf
+    page.evaluate.return_value = scaled
+    browser = Mock()
+    browser.new_page.return_value = page
+    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+    return {
+        "playwright.sync_api": SimpleNamespace(
+            Error=RuntimeError, TimeoutError=TimeoutError,
+            sync_playwright=Mock(return_value=nullcontext(playwright)),
+        ),
+    }
+
+
+@pytest.mark.parametrize("scaled", [0, 3])
+def test_flow_prints_per_run_html(tmp_path, capsys, scaled) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [line("body", "A paragraph.", [0, 0, 20, 10])], [block("paragraph", ("body",))])
+    printed = []
+    with patch.dict(sys.modules, _mock_chromium(printed, scaled)):
+        code = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    summary = json.loads(capsys.readouterr().out)
+    assert code == 0, summary
+    assert len(printed) == 1
+    assert printed[0].parent == book / "pdf"
+    assert printed[0].name.startswith("_flow_print_") and printed[0].name != "book.flow.html"
+    assert (book / "pdf/book.flow.html").is_file()
+    assert sorted(path.name for path in (book / "pdf").iterdir()) == [
+        "book.flow.html", "book.pages.json", "book.pdf",
+    ]
+    warned = [note for note in summary["warnings"] if "縮めて載せました" in note]
+    assert warned == ([f"本文の幅を超える数式を {scaled} 個縮めて載せました"] if scaled else [])
+
+
+def test_flow_print_failure_leaves_no_temp_html(tmp_path, capsys) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [line("body", "A paragraph.", [0, 0, 20, 10])], [block("paragraph", ("body",))])
+    printed = []
+    with patch.dict(sys.modules, _mock_chromium(printed, fail=True)):
+        code = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    assert code == 1 and json.loads(capsys.readouterr().out)["error"]
+    assert len(printed) == 1
+    assert not list((book / "pdf").glob("_flow_print_*"))
+    assert not (book / "pdf/book.flow.html").exists()
+    assert not (book / "pdf/book.pdf").exists()
+
+
+def test_flow_wide_math_fits_in_chromium(tmp_path, capsys) -> None:
+    book = tmp_path / "sample"
+    rows = [" & ".join(f"a_{{{r}{c}}}" for c in range(20)) for r in range(3)]
+    latex = r"\begin{pmatrix}" + r" \\ ".join(rows) + r"\end{pmatrix}"
+    make_page(book, "0001", [line("ocr", "m", [0, 0, 30, 10])], [block("equation", ("ocr",), latex=latex)])
+    code = export.main(["--books-dir", str(tmp_path), "--book", book.name, "--paper", "A5"])
+    summary = json.loads(capsys.readouterr().out)
+    if summary.get("error") == export.INSTALL_NOTE:
+        pytest.skip("Chromium を起動できません")
+    if any("KaTeX を取得できなかった" in note for note in summary["warnings"]):
+        pytest.skip("KaTeX を取得できません")
+    assert code == 0, summary
+    assert any("本文の幅を超える数式を 1 個縮めて載せました" in note for note in summary["warnings"])
+    left, right = 18 / 25.4 * 72, (148 - 18) / 25.4 * 72
+    with (book / summary["pdf"]).open("rb") as handle:
+        page = PdfReader(handle).pages[0]
+        xs = []
+        page.extract_text(visitor_text=lambda text, cm, tm, font, size: xs.append(tm[4] * cm[0] + cm[4]) if text.strip() else None)
+    assert xs and min(xs) >= left - 2 and max(xs) <= right + 2
+
+
 @pytest.mark.parametrize(("settings", "paper", "warns"), [
     (None, "A4", False),
     ('{}', "A4", False),

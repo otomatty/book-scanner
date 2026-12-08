@@ -189,6 +189,16 @@ def test_katex_only_for_latex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert summary["warnings"] == []
 
 
+def test_math_fit_script_and_raw_latex_wrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    book = tmp_path / "sample"
+    monkeypatch.setattr(flow.katex_assets, "install_for_book", lambda _book: None)
+    make_page(book, "0001", [line("ocr", "x", [0, 0, 30, 10])], [block("equation", ("ocr",), latex="x")])
+    html, _summary = flow.build_flow_html(book)
+    assert "function fitMath()" in html and "el.dataset.scaled" in html and "zoom" in html
+    assert html.index("fitMath();") < html.index(".then(ready, ready)")
+    assert ".math { white-space: pre-wrap; overflow-wrap: anywhere; }" in html
+
+
 def test_cli_preserves_output_when_response_changes(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     book = tmp_path / "sample"
     make_page(book, "0001L", [], [])

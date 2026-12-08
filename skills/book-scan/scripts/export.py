@@ -20,6 +20,7 @@ import re
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime
 from html import escape
 from html.parser import HTMLParser
@@ -361,25 +362,41 @@ def _run_flow(args: argparse.Namespace, book: Path, started: float) -> int:
     timeout = max(PAGE_READY_TIMEOUT_MS, len(page_ids) * 1000)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         staged = Path(tmp) / output.name
-        staged_html = Path(tmp) / path.name
-        staged_html.write_text(html, encoding="utf-8", newline="\n")
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(headless=True)
-            except (PlaywrightError, OSError):
-                notes.append(INSTALL_NOTE)
-                return cli.emit_summary("export", args.book, started, error=INSTALL_NOTE, **summary)
-            try:
-                page = browser.new_page()
-                staged_html.replace(path)
-                page.goto(path.resolve().as_uri(), timeout=timeout)
-                page.wait_for_function("window.__pageReady === true", timeout=timeout)
-                page.pdf(path=staged, prefer_css_page_size=True, print_background=True)
-            except PlaywrightTimeoutError:
-                error = f"{flow.OUTPUT} の準備が {timeout / 1000:g} 秒以内に完了しませんでした"
-                return cli.emit_summary("export", args.book, started, error=error, **summary)
-            finally:
-                browser.close()
+        # 印刷の入力は実行ごとのファイル。同じ本の別の出力が並行して走っても、互いの HTML を印刷しない。
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+            prefix="_flow_print_", suffix=".html", delete=False,
+        )
+        print_html = Path(handle.name)
+        published = False
+        try:
+            with handle:
+                handle.write(html)
+            with sync_playwright() as playwright:
+                try:
+                    browser = playwright.chromium.launch(headless=True)
+                except (PlaywrightError, OSError):
+                    notes.append(INSTALL_NOTE)
+                    return cli.emit_summary("export", args.book, started, error=INSTALL_NOTE, **summary)
+                try:
+                    page = browser.new_page()
+                    page.goto(print_html.resolve().as_uri(), timeout=timeout)
+                    page.wait_for_function("window.__pageReady === true", timeout=timeout)
+                    scaled = page.evaluate("document.querySelectorAll('.math[data-scaled]').length")
+                    if isinstance(scaled, int) and scaled > 0:
+                        notes.append(f"本文の幅を超える数式を {scaled} 個縮めて載せました")
+                    page.pdf(path=staged, prefer_css_page_size=True, print_background=True)
+                except PlaywrightTimeoutError:
+                    error = f"{flow.OUTPUT} の準備が {timeout / 1000:g} 秒以内に完了しませんでした"
+                    return cli.emit_summary("export", args.book, started, error=error, **summary)
+                finally:
+                    browser.close()
+            print_html.replace(path)
+            published = True
+        finally:
+            if not published:
+                with suppress(OSError):
+                    print_html.unlink()
 
         with staged.open("rb") as handle:
             printed = PdfReader(handle).pages

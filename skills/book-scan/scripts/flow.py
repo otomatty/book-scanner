@@ -52,6 +52,9 @@ figure {{ position: relative; margin: 0 0 0.75em; break-inside: avoid; }}
 figure img {{ display: block; max-width: 100%; max-height: var(--content-height); height: auto; }}
 .fallback {{ margin: 0; }}
 .fallback img {{ width: 100%; object-fit: contain; }}
+.math {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+.math .katex-display, .math .katex {{ white-space: nowrap; overflow-wrap: normal; }}
+.math-fit {{ display: block; }}
 .ocr-hidden {{ position: absolute; inset: 0; color: transparent; font-size: 1px; white-space: pre-wrap; }}
 """
 
@@ -142,7 +145,22 @@ def _ready_script(load_katex: bool) -> str:
     clearTimeout(timeout);
     window.__pageReady = true;
   }}
+  // 本文の幅を超える数式は、収まるまで縮めて印（data-scaled）を付ける。KaTeX が使えず文字のままの数式は触らない。
+  function fitMath() {{
+    for (const el of document.querySelectorAll(".math")) {{
+      if (!el.querySelector(".katex") || el.scrollWidth <= el.clientWidth + 1) continue;
+      const scale = Math.floor(el.clientWidth / el.scrollWidth * 1000) / 1000;
+      if (!(scale > 0)) continue;
+      const fit = document.createElement("span");
+      fit.className = "math-fit";
+      fit.style.zoom = String(scale);
+      fit.append(...el.childNodes);
+      el.append(fit);
+      el.dataset.scaled = scale.toFixed(2);
+    }}
+  }}
   {render}.catch(() => {{}}).then(() => {{
+    try {{ fitMath(); }} catch (error) {{}}
     const images = Array.from(document.images, img => img.decode().catch(() => {{}}));
     return Promise.all([document.fonts.ready, ...images]);
   }}).then(ready, ready);
@@ -186,6 +204,7 @@ def build_flow_html(
 <style>
 @page {{ size: {width}mm {height}mm; margin: {VERTICAL_MARGIN_MM}mm {HORIZONTAL_MARGIN_MM}mm; }}
 :root {{ --content-height: {height - 2 * VERTICAL_MARGIN_MM:g}mm; }}
+body {{ width: {width - 2 * HORIZONTAL_MARGIN_MM:g}mm; }}
 {CSS}</style>
 </head>
 <body>
