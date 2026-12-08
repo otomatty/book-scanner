@@ -64,6 +64,8 @@ BOOK_HTML_CSP = (
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 REVIEW_PAGE_RE = re.compile(r"[0-9]{4}[LR]?")
 DECISIONS = ("ok", "later", "retake")
+PAPER_NAMES = ("A4", "A5", "B5", "Letter")
+DEFAULT_PAPER = "A4"
 BOOK_FILE_ROUTE = re.compile(r"/book/([^/]+)/(pages|html|figures|raw|pdf|md|katex/fonts|katex)/([^/]+)")
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 CAPTURE_KINDS = ("retake", "fill")
@@ -119,6 +121,10 @@ NDL_UNREACHABLE_MESSAGE = "国立国会図書館サーチにつながらなか�
 PROCESSING_LOCK = "processing.lock"  # 古い名前（読むだけ）。今は持ち主ごとの processing-<pid>.lock
 PROCESSING_MARKS = "processing-*.lock"
 _SAVE_UNFINISHED = "撮影の保存が終わらないまま終了しました。本のフォルダの scan.lock が残っていれば削除してください"
+
+
+def _effective_paper(value):
+    return value if value in PAPER_NAMES else DEFAULT_PAPER
 
 
 def attention_notice(status: dict):
@@ -3267,6 +3273,16 @@ class App:
             return 0
         return sum(1 for file in raw.glob("*.jpg") if scan.SHOT_NAME.fullmatch(file.name))
 
+    def _other_instance_processing(self, id):
+        """別のアプリのインスタンスが、その本の裏の処理をしている印（生きている別の pid）があるか。"""
+        folder = self.root / id
+        for mark_path in [*folder.glob(PROCESSING_MARKS), folder / PROCESSING_LOCK]:
+            mark = read_json(mark_path, {})
+            pid = mark.get("pid") if isinstance(mark, dict) else None
+            if type(pid) is int and pid != os.getpid() and _pid_alive(pid):
+                return True
+        return False
+
     def _busy_reason(self, id, *, own_lock=False):
         """その本の撮影や成果物を変更できない理由。own_lock は、自分が scan.lock を取っているとき。"""
         active = self.active
@@ -3281,12 +3297,8 @@ class App:
             if processor.busy():
                 return "裏の処理が動いているか待っている本は変えられません"
         # 別のアプリのインスタンスが裏の処理をしている印（自分の印は processors の判定に任せる）。
-        folder = self.root / id
-        for mark_path in [*folder.glob(PROCESSING_MARKS), folder / PROCESSING_LOCK]:
-            mark = read_json(mark_path, {})
-            pid = mark.get("pid") if isinstance(mark, dict) else None
-            if type(pid) is int and pid != os.getpid() and _pid_alive(pid):
-                return "別のアプリで裏の処理をしている本は変えられません"
+        if self._other_instance_processing(id):
+            return "別のアプリで裏の処理をしている本は変えられません"
         with self.retake_lock:
             reading_numbers = self.pagenum_active.get(id, 0) > 0
         if reading_numbers:
@@ -3313,6 +3325,8 @@ class App:
             "metadata_source": book.meta.get("metadata_source"),
             "uncertain": [name for name in uncertain if isinstance(name, str)] if isinstance(uncertain, list) else [],
             "covers": {side: book.cover_url(side) for side in COVER_SIDES},
+            "paper": _effective_paper(book.meta.get("paper")),
+            "papers": PAPER_NAMES,
             "has_pdf": (path / "pdf" / "book.pdf").is_file(),
             "has_markdown": (path / "md" / "book.md").is_file(),
             "shot_count": shots,
@@ -3331,15 +3345,53 @@ class App:
                 changes[key] = self._clean_field(data[key], label)
         if "total_pages" in data:
             changes["total_pages"] = self._clean_total(data["total_pages"])
+        if "paper" in data:
+            paper = data["paper"]
+            if paper not in PAPER_NAMES:
+                raise ValueError(f"PDF の用紙は {', '.join(PAPER_NAMES)} のいずれかを指定してください")
+            changes["paper"] = paper
         with self.mutations:
             path = self.path(id)
             meta = read_json(path / "book.json", {})
+            finalize_requested = (not self.no_process and "paper" in changes
+                                  and changes["paper"] != _effective_paper(meta.get("paper"))
+                                  and self._shot_count(path) > 0)
             uncertain = meta.get("uncertain")
             uncertain = ([name for name in uncertain if isinstance(name, str) and name not in changes]
                          if isinstance(uncertain, list) else [])
             meta = {**meta, **changes, "uncertain": uncertain}
-            write_json(path / "book.json", meta)
-        return {"book": id, "uncertain": uncertain, **{key: meta.get(key) for key in changes}}
+            if not finalize_requested:
+                write_json(path / "book.json", meta)
+            else:
+                # 別のアプリが同じ本を仕上げている最中に、別の用紙で仕上げを並行させない。
+                if self._other_instance_processing(id):
+                    raise Conflict("別のアプリで裏の処理をしている本は、PDF の用紙を変えられません")
+                # 仕上げを始める間だけ scan.lock を取り、削除・改名と排他にする（取れなければ使用中）。
+                # 読書中・登録中の本は自分が lock を持っているので取らない。
+                held = (self.active is not None and self.active.id == id) or (
+                    self.registration is not None and self.registration.stage != "done"
+                    and self.registration.book == id)
+                try:
+                    guard = None if held else self._lock_existing_book(path)
+                except RuntimeError as exc:
+                    raise ValueError(str(exc)) from None
+                processor = self.processor(id)
+                try:
+                    try:
+                        with processor.changed:
+                            processor.ensure_mark()
+                    except OSError as exc:
+                        raise ValueError(
+                            f"処理中の印を書けなかったので、用紙を変えられませんでした（{cli.safe_message(exc)}）") from None
+                    write_json(path / "book.json", meta)
+                    processor.finalize()
+                finally:
+                    # 仕事が無いまま印だけ残らないようにする。
+                    with processor.changed:
+                        processor._sync_mark()
+                    if guard is not None:
+                        guard.__exit__(None, None, None)
+        return {"book": id, "uncertain": uncertain, "finalize_requested": finalize_requested, **changes}
 
     def book_rename(self, data):
         id, new = data.get("book"), data.get("new_id")

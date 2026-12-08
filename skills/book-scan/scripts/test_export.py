@@ -1,6 +1,16 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pypdf", "pytest"]
+# dependencies = [
+#   "anthropic",
+#   "cv2-enumerate-cameras",
+#   "numpy",
+#   "opencv-python",
+#   "pillow",
+#   "playwright",
+#   "pypdf",
+#   "pytest",
+#   "send2trash",
+# ]
 # ///
 import hashlib
 import io
@@ -20,9 +30,207 @@ from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import export  # noqa: E402
+import issues  # noqa: E402
 import ledger  # noqa: E402
 import page_input  # noqa: E402
+import process  # noqa: E402
 from test_cli import assert_summary  # noqa: E402
+from test_issues import block, line  # noqa: E402
+from test_markdown import make_page  # noqa: E402
+
+
+@pytest.mark.parametrize(("options", "paper", "size"), [
+    ([], "A4", (595, 842)),
+    (["--layout", "flow", "--paper", "A5"], "A5", (420, 595)),
+])
+def test_flow_pdf_in_chromium(tmp_path, capsys, options, paper, size) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [line("body", "A printable paragraph.", [0, 0, 20, 10])], [
+        block("paragraph", ("body",)),
+    ])
+    make_page(book, "0002", [line("body", "Image OCR", [0, 0, 20, 10])], mode="fallback")
+    if options:
+        (book / "book.json").write_text('{"paper": "Letter"}', encoding="utf-8")
+    code = export.main(["--books-dir", str(tmp_path), "--book", book.name, *options])
+    summary = json.loads(capsys.readouterr().out)
+    if summary.get("error") == export.INSTALL_NOTE:
+        pytest.skip("Chromium を起動できません")
+    assert code == 0, summary
+    assert summary["layout"] == "flow"
+    assert summary["paper"] == paper
+    assert summary["pages"] == ["0001", "0002"]
+    assert [item["page"] for item in summary["fallback"]] == ["0002"]
+    assert summary["figures"] == []
+    assert summary["pdf"] == "pdf/book.pdf"
+    pdf = book / summary["pdf"]
+    with pdf.open("rb") as handle:
+        pages = PdfReader(handle).pages
+        assert len(pages) == summary["pdf_pages"] == 1
+        assert (float(pages[0].mediabox.width), float(pages[0].mediabox.height)) == pytest.approx(size, abs=2)
+        assert "A printable paragraph." in pages[0].extract_text()
+        assert len(pages[0].images) == 1
+        assert summary["text_chars_total"] == len(pages[0].extract_text())
+    assert summary["pdf_bytes"] == pdf.stat().st_size
+    assert (book / "pdf/book.flow.html").is_file()
+    assert summary["pages_record"] == "pdf/book.pages.json"
+    record_path = book / summary["pages_record"]
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert datetime.fromisoformat(record["generated_at"]).tzinfo is not None
+    assert record == {
+        "version": 1, "pdf": summary["pdf"], "layout": "flow", "paper": paper,
+        "generated_at": record["generated_at"],
+        "pages": [
+            {
+                "page": page_id, "source": source,
+                "html_sha256": hashlib.sha256((book / "html" / f"{page_id}.html").read_bytes()).hexdigest(),
+            }
+            for page_id, source in (("0001", "haiku"), ("0002", "fallback"))
+        ],
+    }
+    assert process.printed_fallback_pages(record_path) == ["0002"]
+    notes = []
+    assert issues._read_overflow_pages(book, pdf.name, notes) == {}
+    assert notes == []
+
+
+def _mock_chromium(print_html, scaled=0, fail=False):
+    """印刷に渡った HTML のパスを print_html に記録する、Chromium の代わり。"""
+    page = Mock()
+
+    def goto(url, **_kwargs):
+        from urllib.parse import unquote, urlparse
+        path = Path(unquote(urlparse(url).path.lstrip("/") if sys.platform == "win32" else urlparse(url).path))
+        print_html.append(path)
+        assert path.is_file()
+
+    def pdf(path, **_kwargs):
+        if fail:
+            raise TimeoutError("印刷できません")
+        writer = PdfWriter()
+        writer.add_blank_page(100, 100)
+        with open(path, "wb") as handle:
+            writer.write(handle)
+
+    page.goto.side_effect = goto
+    page.pdf.side_effect = pdf
+    page.evaluate.return_value = scaled
+    browser = Mock()
+    browser.new_page.return_value = page
+    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=Mock(return_value=browser)))
+    return {
+        "playwright.sync_api": SimpleNamespace(
+            Error=RuntimeError, TimeoutError=TimeoutError,
+            sync_playwright=Mock(return_value=nullcontext(playwright)),
+        ),
+    }
+
+
+@pytest.mark.parametrize("scaled", [0, 3])
+def test_flow_prints_per_run_html(tmp_path, capsys, scaled) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [line("body", "A paragraph.", [0, 0, 20, 10])], [block("paragraph", ("body",))])
+    printed = []
+    with patch.dict(sys.modules, _mock_chromium(printed, scaled)):
+        code = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    summary = json.loads(capsys.readouterr().out)
+    assert code == 0, summary
+    assert len(printed) == 1
+    assert printed[0].parent == book / "pdf"
+    assert printed[0].name.startswith("_flow_print_") and printed[0].name != "book.flow.html"
+    assert (book / "pdf/book.flow.html").is_file()
+    assert sorted(path.name for path in (book / "pdf").iterdir()) == [
+        "book.flow.html", "book.pages.json", "book.pdf",
+    ]
+    warned = [note for note in summary["warnings"] if "縮めて載せました" in note]
+    assert warned == ([f"本文の幅を超える数式を {scaled} 個縮めて載せました"] if scaled else [])
+
+
+def test_flow_print_failure_leaves_no_temp_html(tmp_path, capsys) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [line("body", "A paragraph.", [0, 0, 20, 10])], [block("paragraph", ("body",))])
+    printed = []
+    with patch.dict(sys.modules, _mock_chromium(printed, fail=True)):
+        code = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    assert code == 1 and json.loads(capsys.readouterr().out)["error"]
+    assert len(printed) == 1
+    assert not list((book / "pdf").glob("_flow_print_*"))
+    assert not (book / "pdf/book.flow.html").exists()
+    assert not (book / "pdf/book.pdf").exists()
+
+
+def test_flow_wide_math_fits_in_chromium(tmp_path, capsys) -> None:
+    book = tmp_path / "sample"
+    rows = [" & ".join(f"a_{{{r}{c}}}" for c in range(20)) for r in range(3)]
+    latex = r"\begin{pmatrix}" + r" \\ ".join(rows) + r"\end{pmatrix}"
+    make_page(book, "0001", [line("ocr", "m", [0, 0, 30, 10])], [block("equation", ("ocr",), latex=latex)])
+    code = export.main(["--books-dir", str(tmp_path), "--book", book.name, "--paper", "A5"])
+    summary = json.loads(capsys.readouterr().out)
+    if summary.get("error") == export.INSTALL_NOTE:
+        pytest.skip("Chromium を起動できません")
+    if any("KaTeX を取得できなかった" in note for note in summary["warnings"]):
+        pytest.skip("KaTeX を取得できません")
+    assert code == 0, summary
+    assert any("本文の幅を超える数式を 1 個縮めて載せました" in note for note in summary["warnings"])
+    left, right = 18 / 25.4 * 72, (148 - 18) / 25.4 * 72
+    with (book / summary["pdf"]).open("rb") as handle:
+        page = PdfReader(handle).pages[0]
+        xs = []
+        page.extract_text(visitor_text=lambda text, cm, tm, font, size: xs.append(tm[4] * cm[0] + cm[4]) if text.strip() else None)
+    assert xs and min(xs) >= left - 2 and max(xs) <= right + 2
+
+
+@pytest.mark.parametrize(("settings", "paper", "warns"), [
+    (None, "A4", False),
+    ('{}', "A4", False),
+    ('{', "A4", False),
+    ('{"paper": "B5"}', "B5", False),
+    ('{"paper": "A3"}', "A4", True),
+    ('{"paper": []}', "A4", True),
+])
+def test_flow_paper_from_book(tmp_path, capsys, settings, paper, warns) -> None:
+    book = tmp_path / "sample"
+    book.mkdir()
+    if settings is not None:
+        (book / "book.json").write_text(settings, encoding="utf-8")
+    assert export.main(["--books-dir", str(tmp_path), "--book", book.name]) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["paper"] == paper
+    assert any("book.json の paper が不正" in note for note in summary["warnings"]) == warns
+    assert summary["pages"] == []
+    assert not (book / "pdf").exists()
+
+
+@pytest.mark.parametrize(("options", "invalid"), [
+    (["--layout", "flow", "--keep-page-size"], "--keep-page-size"),
+    (["--layout", "page", "--paper", "A5"], "--paper"),
+])
+def test_incompatible_layout_options(capsys, options, invalid) -> None:
+    assert export.main(["--book", "sample", *options]) == 2
+    assert invalid in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_flow_input_error_preserves_pdf(tmp_path, capsys, existing) -> None:
+    book = tmp_path / "sample"
+    make_page(book, "0001", [], [])
+    (book / "html/0001.html").unlink()
+    pdf = book / "pdf/book.pdf"
+    record = book / "pdf/book.pages.json"
+    if existing:
+        pdf.parent.mkdir()
+        pdf.write_bytes(b"previous PDF")
+        record.write_bytes(b"previous record")
+    assert export.main(["--books-dir", str(tmp_path), "--book", book.name]) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["missing"] == ["0001"]
+    assert summary["failed"][0]["page"] == "0001"
+    assert not (book / "pdf/book.flow.html").exists()
+    if existing:
+        assert pdf.read_bytes() == b"previous PDF"
+        assert record.read_bytes() == b"previous record"
+    else:
+        assert not pdf.exists()
+        assert not record.exists()
 
 
 def test_page_sort_key() -> None:
@@ -82,7 +290,7 @@ def test_rebuild_guidance() -> None:
 
 
 def test_rebuild_guidance_for_book_id_starting_with_hyphen() -> None:
-    args = export.parse_args(["--book=-sample"])
+    args = export.parse_args(["--book=-sample", "--layout", "page"])
     guidance = export.rebuild_guidance(args, ["0001L"])
     assert "uv run skills/book-scan/scripts/rebuild.py --book=-sample --pages 0001 --force" in guidance
 
@@ -187,7 +395,7 @@ def test_clipped_pages_preserve_existing_pdf() -> None:
         }
         output = io.StringIO()
         with patch.dict(sys.modules, modules), redirect_stdout(output):
-            assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+            assert export.main(["--books-dir", tmp, "--book", book.name, "--layout", "page"]) == 1
         assert page.goto.call_args_list == [call((html / name).resolve().as_uri()) for name in (
             "0001L.html", "0002.html", "0002.fallback.html", "0003R.html", "0004.html",
         )]
@@ -241,7 +449,7 @@ def test_export_pages_record() -> None:
             Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=lambda: nullcontext(playwright),
         )
         output = io.StringIO()
-        args = ["--books-dir", tmp, "--book", book.name, "--output", "print.copy.pdf"]
+        args = ["--books-dir", tmp, "--book", book.name, "--layout", "page", "--output", "print.copy.pdf"]
         with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), redirect_stdout(output):
             assert export.main(args) == 0, output.getvalue()
         summary = json.loads(output.getvalue())
@@ -253,7 +461,14 @@ def test_export_pages_record() -> None:
         assert generated_at.microsecond == 0 and generated_at.tzinfo is not None
         assert record == {
             "version": 1, "pdf": "pdf/print.copy.pdf", "generated_at": record["generated_at"], "pages": expected,
+            "layout": "page",
         }
+        assert process.printed_fallback_pages(record_path) == ["0002R", "0003L"]
+        notes = []
+        assert issues._read_overflow_pages(book, "print.copy.pdf", notes) == {
+            "0003L": expected[2]["html_sha256"],
+        }
+        assert notes == []
         pdf = book / record["pdf"]
         assert len(PdfReader(pdf).pages) == 3
         original_pdf, original_record = pdf.read_bytes(), record_path.read_bytes()
@@ -309,7 +524,7 @@ def test_fallback_with_missing_jpeg_or_outdated_meta_is_stale() -> None:
                 path.write_text('<meta name="rebuild" content="fallback">' + html, encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output):
-                assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+                assert export.main(["--books-dir", tmp, "--book", book.name, "--layout", "page"]) == 1
             summary = json.loads(output.getvalue())
             assert summary["stale"] == ["0001"]
             assert "rebuild.py --book=sample --pages 0001 --force" in summary["error"]
@@ -346,7 +561,7 @@ def test_invalid_inputs_preserve_existing_pdf() -> None:
                 "pypdf": SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock()),
             }
             with patch.dict(sys.modules, modules), redirect_stdout(output):
-                assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+                assert export.main(["--books-dir", tmp, "--book", book.name, "--layout", "page"]) == 1
             sync_playwright.assert_not_called()
             assert original.read_bytes() == b"original PDF"
             assert list(pdf.iterdir()) == [original]
@@ -373,7 +588,7 @@ def test_export_reports_missing_when_no_html() -> None:
         (html / "0001L.fallback.html").touch()
         output = io.StringIO()
         with redirect_stdout(output):
-            assert export.main(["--books-dir", tmp, "--book", book.name]) == 1
+            assert export.main(["--books-dir", tmp, "--book", book.name, "--layout", "page"]) == 1
         summary = json.loads(output.getvalue())
         assert_summary(summary, "export", book.name, 1)
         assert summary["pages"] == summary["missing"]
@@ -461,7 +676,7 @@ def test_export_page_sizes_in_chromium() -> None:
                 encoding="utf-8",
             )
 
-        args = ["--books-dir", tmp, "--book", book.name]
+        args = ["--books-dir", tmp, "--book", book.name, "--layout", "page"]
         output = io.StringIO()
         with redirect_stdout(output):
             result = export.main([*args, "--keep-page-size", "--output", "original.pdf"])
@@ -527,7 +742,7 @@ def test_batch_pdf_order_fallback_and_font_sharing(tmp_path: Path, capsys) -> No
         selected.append(path)
         labels.append(label)
 
-    result = export.main(["--books-dir", str(tmp_path), "--book", book.name])
+    result = export.main(["--books-dir", str(tmp_path), "--book", book.name, "--layout", "page"])
     summary = json.loads(capsys.readouterr().out)
     if summary.get("error") == export.INSTALL_NOTE:
         pytest.skip("Chromium を起動できません")
@@ -610,7 +825,7 @@ def test_batch_retries_or_cleans_up_on_failure(tmp_path: Path, capsys, problem: 
         return buffer.getvalue()
 
     page.pdf.side_effect = print_pdf
-    args = ["--books-dir", str(tmp_path), "--book", book.name]
+    args = ["--books-dir", str(tmp_path), "--book", book.name, "--layout", "page"]
     if problem == "size":
         args.append("--keep-page-size")
     with patch.dict(sys.modules, {"playwright.sync_api": sync_api}), patch.object(export, "PRINT_BATCH_SIZE", 2):

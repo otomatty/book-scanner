@@ -4410,6 +4410,86 @@ def test_book_info_update_and_rename(register_app):
         library.book_rename({"book": "beta", "new_id": "delta"})
 
 
+def test_book_info_paper(register_app):
+    root, make = register_app
+    path = make_book(root, "alpha")
+    library = make()
+    info = library.book_info("alpha")
+    assert info["paper"] == "A4" and tuple(info["papers"]) == ("A4", "A5", "B5", "Letter")
+    meta = app.read_json(path / "book.json", {})
+    for value, expected in (("B5", "B5"), ("A3", "A4"), (["A5"], "A4")):
+        app.write_json(path / "book.json", {**meta, "paper": value})
+        assert library.book_info("alpha")["paper"] == expected
+
+
+def test_book_update_paper_requests_finalize(register_app, monkeypatch):
+    root, make = register_app
+    path = make_book(root, "alpha")
+    make_book(root, "empty")
+    seed_shot(path, "0001", 50, "1")
+    library = make()
+    calls = []
+
+    def finalize(processor):
+        calls.append((processor.book, app.read_json(path / "book.json", {})["paper"]))
+
+    monkeypatch.setattr(app.Processor, "finalize", finalize)
+    assert not library.book_update({"book": "alpha", "paper": "A4"})["finalize_requested"]
+    result = library.book_update({"book": "alpha", "paper": "A5"})
+    assert result["paper"] == "A5" and result["finalize_requested"] is True
+    assert app.read_json(path / "book.json", {})["paper"] == "A5"
+    assert not library.book_update({"book": "alpha", "paper": "A5"})["finalize_requested"]
+    assert not library.book_update({"book": "empty", "paper": "A5"})["finalize_requested"]
+    assert not make(no_process=True).book_update({"book": "alpha", "paper": "Letter"})["finalize_requested"]
+    assert app.read_json(path / "book.json", {})["paper"] == "Letter"
+    assert calls == [("alpha", "A5")]
+
+
+def test_book_update_paper_refuses_other_instance_and_lock(register_app, monkeypatch):
+    root, make = register_app
+    path = make_book(root, "alpha")
+    seed_shot(path, "0001", 50, "1")
+    library = make()
+    calls = []
+    monkeypatch.setattr(app.Processor, "finalize", lambda processor: calls.append(processor.book))
+    before = (path / "book.json").read_bytes()
+    # 別のアプリのインスタンスが裏の処理をしている印（生きている別の pid）。
+    other = os.getpid() + 1
+    mark = path / f"processing-{other}.lock"
+    mark.write_text(json.dumps({"pid": other, "started_at": "x"}), encoding="utf-8")
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: True)
+    with pytest.raises(app.Conflict, match="別のアプリで裏の処理"):
+        library.book_update({"book": "alpha", "paper": "A5"})
+    assert (path / "book.json").read_bytes() == before and calls == []
+    assert not (path / "scan.lock").exists()
+    # 死んだ pid の印は無視する。
+    monkeypatch.setattr(app, "_pid_alive", lambda pid: False)
+    mark.unlink()
+    # scan.lock がある（撮影中など）と、用紙を変えられない。
+    (path / "scan.lock").touch()
+    with pytest.raises(ValueError, match="scan.lock"):
+        library.book_update({"book": "alpha", "paper": "A5"})
+    assert (path / "book.json").read_bytes() == before and calls == []
+    assert (path / "scan.lock").exists()
+    (path / "scan.lock").unlink()
+    # 用紙が変わらない更新と書誌だけの更新は lock を取らない。
+    (path / "scan.lock").touch()
+    assert not library.book_update({"book": "alpha", "paper": "A4"})["finalize_requested"]
+    assert not library.book_update({"book": "alpha", "title": "新しい書名"})["finalize_requested"]
+    (path / "scan.lock").unlink()
+    assert library.book_update({"book": "alpha", "paper": "A5"})["finalize_requested"] is True
+    assert calls == ["alpha"]
+    assert not (path / "scan.lock").exists() and not list(path.glob("processing-*.lock"))
+
+
+def test_book_paper_names_match_flow():
+    try:
+        import flow
+    except ImportError as exc:
+        pytest.skip(f"flow を読み込めません: {exc}")
+    assert app.PAPER_NAMES == tuple(flow.PAPER_SIZES)
+
+
 def test_book_info_pending_and_exported_files(register_app, monkeypatch):
     root, make = register_app
     path = make_book(root, "alpha", "アルファ")
@@ -4761,8 +4841,17 @@ def test_register_and_delete_http(register_app, monkeypatch):
     status, headers_out, body = send("GET", "/api/register/image?side=front")
     assert status == 200 and headers_out["Content-Type"] == "image/jpeg"
     assert post("/api/register/cancel") == (200, {"active": False, "stage": None})
-    make_book(root, "alpha", "アルファ")
+    path = make_book(root, "alpha", "アルファ")
     assert post("/api/book/update", book="alpha", title="ベータ")[0] == 200
+    status, result = post("/api/book/update", book="alpha", paper="A5")
+    assert status == 200 and result["paper"] == "A5" and result["finalize_requested"] is False
+    info = json.loads(send("GET", "/api/book/info?book=alpha")[2])
+    assert info["paper"] == "A5" and info["papers"] == ["A4", "A5", "B5", "Letter"]
+    before = (path / "book.json").read_bytes()
+    for paper in ("A3", None, ["A5"]):
+        status, result = post("/api/book/update", book="alpha", paper=paper, title="変更しない")
+        assert status == 400 and "PDF の用紙" in result["error"]
+        assert (path / "book.json").read_bytes() == before
     assert post("/api/book/delete", book="alpha", mode="permanent", confirm_title="アルファ")[0] == 400
     status, result = post("/api/book/delete", book="alpha", mode="trash")
     assert status == 200 and post("/api/book/restore", undo=result["undo"]) == (200, {"id": "alpha"})

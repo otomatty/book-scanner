@@ -24,6 +24,7 @@ from pathlib import Path
 import cli
 import correct
 import export
+import flow
 import issues
 import ledger
 import llm
@@ -47,10 +48,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--no-haiku", action="store_true", help="Haiku を使わず画像のページを作る（見た目は測定のみ）")
     parser.add_argument("--no-export", action="store_true", help="PDF と Markdown の工程を飛ばす（本を閉じるときに作る）")
     parser.add_argument("--pdf-name", default="book.pdf", help="pdf/ に保存するファイル名（既定は book.pdf）")
+    parser.add_argument("--layout", choices=("flow", "page"), help="PDF の印刷方式（既定は flow）")
+    parser.add_argument("--paper", choices=flow.PAPER_SIZES, help="flow の用紙（省略時は book.json の指定か A4）")
     llm.add_llm_args(parser)
     args = parser.parse_args(argv)
     if args.pdf_name in ("", ".", "..") or re.search(r'[/\\:<>"|?*\x00-\x1f]', args.pdf_name):
         parser.invalid("--pdf-name は pdf/ に保存するファイル名で指定してください")
+    if args.layout == "page" and args.paper is not None:
+        parser.invalid("--paper は --layout flow のときだけ指定できます")
     return args
 
 
@@ -96,13 +101,18 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
     page_args = book_args + (["--pages", args.pages] if args.pages is not None else [])
     work_args = page_args + (["--force"] if args.force else [])
     llm_args = ["--llm", args.llm] if args.llm is not None else []
+    export_args = book_args + option_args("--output", args.pdf_name)
+    if args.layout is not None:
+        export_args += option_args("--layout", args.layout)
+    if args.paper is not None:
+        export_args += option_args("--paper", args.paper)
     steps = (
         ("correct", correct.main, work_args),
         ("ocr", ocr.main, work_args),
         ("rebuild", rebuild.main, work_args + llm_args + (["--no-haiku"] if args.no_haiku else [])),
         ("refine", refine.main, work_args + llm_args + (["--max-rounds", "0"] if args.no_haiku else [])),
         ("ledger", ledger.main, book_args + ["check"]),
-        ("export", export.main, book_args + option_args("--output", args.pdf_name)),
+        ("export", export.main, export_args),
         ("issues", issues.main, page_args + option_args("--pdf-name", args.pdf_name)),
         # Markdown は副産物なので、失敗しても PDF と確認の一覧が残るよう最後に作る。
         ("markdown", markdown.main, book_args),

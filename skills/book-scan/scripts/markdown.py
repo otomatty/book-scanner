@@ -76,10 +76,57 @@ class PageHTMLParser(rebuild.RebuildMetaParser):
 
 
 @dataclass
+class PageSource:
+    page_id: str
+    number: str = ""
+
+
+@dataclass
+class PageBreak:
+    offset: int
+    source: PageSource
+
+
+@dataclass
+class Block:
+    kind: str
+    source: PageSource
+    text: str = ""
+    heading_level: int = 0
+    latex: str = ""
+    rows: list[list[str]] = field(default_factory=list)
+    ocr_lines: list[str] = field(default_factory=list)
+    image: str = ""
+    alt: str = ""
+    page_breaks: list[PageBreak] = field(default_factory=list)
+
+
+@dataclass
 class Page:
-    marker: str
-    body: list[tuple[str, str]] = field(default_factory=list)
-    tail: list[tuple[str, str]] = field(default_factory=list)
+    source: PageSource
+    body: list[Block] = field(default_factory=list)
+    tail: list[Block] = field(default_factory=list)
+
+
+@dataclass
+class BookBlocks:
+    page_ids: list[str]
+    blocks: list[Block] = field(default_factory=list)
+    figures: set[str] = field(default_factory=set)
+    warnings: list[str] = field(default_factory=list)
+    failed: list[dict[str, str]] = field(default_factory=list)
+    fallback: list[dict[str, str]] = field(default_factory=list)
+    unverified: list[str] = field(default_factory=list)
+    problems: dict[str, list[str]] = field(
+        default_factory=lambda: {status: [] for status in FAILURE_REASONS},
+    )
+    invalid_images: list[str] = field(default_factory=list)
+    invalid_layouts: list[str] = field(default_factory=list)
+    read_error: str | None = None
+
+    def fail(self, page: str, status: str) -> None:
+        self.problems[status].append(page)
+        self.failed.append(cli.failure(page, FAILURE_REASONS[status]))
 
 
 def ordered_pages(book: Path) -> list[str]:
@@ -149,21 +196,28 @@ def _escape(text: str) -> str:
     return MARKDOWN_LINE_START_RE.sub(r"\1\\\2", _escape_inline(text))
 
 
-def _page_marker(page: str, number: str = "") -> str:
-    number = " ".join(_lf(number).strip().split("\n"))
+def _page_marker(source: PageSource) -> str:
+    page = source.page_id
+    number = " ".join(_lf(source.number).strip().split("\n"))
     if number and "--" not in number and ">" not in number:
         return f"<!-- {page} p.{number} -->"
     return f"<!-- {page} -->"
 
 
-def _list_item(text: str) -> str:
+def list_item_parts(text: str) -> tuple[str, str]:
+    """箇条の印と本文を分ける。番号の印は元の表記を残す。"""
     text = _lf(text)
     if text[0] in BULLET_MARKS:
-        return "- " + _escape(text[1:].lstrip())
+        return "- ", text[1:].lstrip()
     match = ORDERED_ITEM_RE.match(text)
     if match:
-        return match[0] + _escape(text[match.end():])
-    return "- " + _escape(text)
+        return match[0], text[match.end():]
+    return "- ", text
+
+
+def _list_item(text: str) -> str:
+    marker, content = list_item_parts(text)
+    return marker + _escape(content)
 
 
 def _code_block(text: str) -> str:
@@ -191,13 +245,13 @@ def _table(rows: list[list[str]], texts: list[str]) -> str:
 def _figure_alt(blocks: list[dict], texts: list[str], index: int) -> str:
     for adjacent in (index + 1, index - 1):
         if 0 <= adjacent < len(blocks) and blocks[adjacent]["kind"] == "caption":
-            return re.sub(r"[\\\[\]&]", r"\\\g<0>", _lf(texts[adjacent]).replace("\n", " "))
+            return _lf(texts[adjacent]).replace("\n", " ")
     return ""
 
 
 def _render_haiku(
     page: str, lines: list[dict], blocks: list[dict], html: PageHTMLParser,
-    source_figures: Path, figures: set[str], warnings: list[str],
+    source_figures: Path, book: BookBlocks, output_name: str,
 ) -> Page:
     line_texts = {line["id"]: line["text"] for line in lines}
     block_lines = [
@@ -205,52 +259,54 @@ def _render_haiku(
         for block in blocks
     ]
     texts = [rebuild._join_lines(group) for group in block_lines]
-    result = Page(_page_marker(page))
+    source = PageSource(page)
+    result = Page(source)
     for index, (block, text) in enumerate(zip(blocks, texts)):
         kind = block["kind"]
         if kind == "page_number":
-            result.marker = _page_marker(page, block["text"].strip() or text)
+            source.number = block["text"].strip() or text
         if kind in rebuild.RUNNING_KINDS:
             continue
-        if kind == "footnote":
-            if text:
-                quote = "\n".join("> " + part for part in _escape(text).split("\n"))
-                result.tail.append(("footnote", quote))
-            continue
+        item = Block(kind, source, text)
         if kind == "heading":
-            number_spaced = rebuild.HEADING_NUMBER_RE.sub(r"\1 ", text)
-            text = "#" * block["heading_level"] + " " + _escape_inline(number_spaced) if text else ""
-        elif kind == "list_item":
-            text = _list_item(text) if text else ""
+            item.heading_level = block["heading_level"]
+            item.text = rebuild.HEADING_NUMBER_RE.sub(r"\1 ", text)
         elif kind == "code":
-            code = block["text"] if block["text"].strip() else "\n".join(block_lines[index])
-            text = _code_block(code) if code else ""
-        elif kind == "equation" and block["latex"].strip():
-            text = f"$$\n{_lf(block['latex']).strip()}\n$$"
+            item.text = block["text"] if block["text"].strip() else "\n".join(block_lines[index])
+        elif kind == "equation":
+            item.latex = _lf(block["latex"]).strip()
         elif kind == "table":
-            text = _table(block["table_rows"], block_lines[index])
+            item.rows = block["table_rows"]
+            item.ocr_lines = block_lines[index]
         elif kind == "figure":
             name = html.figures.get(str(index))
             if name and (source_figures / name).is_file():
-                figures.add(name)
-                alt = _figure_alt(blocks, texts, index)
-                text = f"![{alt}](figures/{name})"
+                book.figures.add(name)
+                item.alt = _figure_alt(blocks, texts, index)
+                item.image = f"figures/{name}"
             elif text:
-                text = _escape(text)
-                warnings.append(f"{page}: 図の画像がないため、図の中の OCR の文字を載せました")
+                book.warnings.append(f"{page}: 図の画像がないため、図の中の OCR の文字を載せました")
             else:
-                warnings.append(f"{page}: 図の画像がないため Markdown に入れませんでした")
-        elif kind != "paragraph":
-            text = _escape(text)
-        result.body.append((kind, text))
+                book.warnings.append(f"{page}: 図の画像がないため {output_name} に入れませんでした")
+        if kind == "footnote":
+            if text:
+                result.tail.append(item)
+        else:
+            result.body.append(item)
     if line_texts:
-        result.tail.append(("comment", "<!-- 未配置の OCR 行 -->"))
-        result.tail.append(("unplaced", _escape(rebuild._join_lines(list(line_texts.values())))))
+        result.tail.append(Block("unplaced", source, rebuild._join_lines(list(line_texts.values()))))
     return result
 
 
-def _render_fallback(page: str, lines: list[dict]) -> Page:
-    result = Page(_page_marker(page), [("note", FALLBACK_NOTE)])
+def _render_fallback(
+    book: Path, page: str, lines: list[dict], *, fallback_image: str | None, image_sha256: str,
+) -> Page:
+    source = PageSource(page)
+    jpeg = f"html/{page}.fallback.jpg"
+    use_jpeg = fallback_image == page_input.fallback_image_input(image_sha256) and (book / jpeg).is_file()
+    image = jpeg if use_jpeg else f"pages/{page}.png"
+    block = Block("fallback", source, image=image)
+    result = Page(source, [block])
     if not lines:
         return result
     height = median(line["box"][3] - line["box"][1] for line in lines)
@@ -258,53 +314,84 @@ def _render_fallback(page: str, lines: list[dict]) -> Page:
     previous_bottom = lines[0]["box"][1]
     for line in lines:
         if line["box"][1] - previous_bottom > height:
-            result.body.append(("ocr", _escape(rebuild._join_lines(group))))
+            block.ocr_lines.append(rebuild._join_lines(group))
             group = []
         group.append(line["text"])
         previous_bottom = line["box"][3]
-    result.body.append(("ocr", _escape(rebuild._join_lines(group))))
+    block.ocr_lines.append(rebuild._join_lines(group))
     return result
 
 
-def _book_markdown(pages: list[Page]) -> str:
-    blocks: list[tuple[str, str]] = []
-    previous = ("", "")
-    # 脚注などを追加した後でも、次ページから続く段落を元の位置で伸ばせるようにする。
-    paragraph_index = None
+def _join_pages(pages: list[Page]) -> list[Block]:
+    blocks: list[Block] = []
+    paragraph = None
     for page in pages:
         body = page.body
-        prev_kind, prev_text = previous
-        first_kind, first_text = body[0] if body else ("", "")
+        first = body[0] if body else None
         if (
-            paragraph_index is not None and first_kind == prev_kind == "paragraph"
-            and first_text and prev_text[-1] not in SENTENCE_ENDINGS
+            paragraph is not None and first is not None and first.kind == "paragraph"
+            and first.text and paragraph.text[-1] not in SENTENCE_ENDINGS
         ):
-            separator = (
-                " " if rebuild.ALNUM_RE.fullmatch(prev_text[-1])
-                and rebuild.ALNUM_RE.fullmatch(first_text[0]) else ""
-            )
-            kind, text = blocks[paragraph_index]
-            blocks[paragraph_index] = (kind, text + separator + page.marker + _escape(first_text))
+            if rebuild.ALNUM_RE.fullmatch(paragraph.text[-1]) and rebuild.ALNUM_RE.fullmatch(first.text[0]):
+                paragraph.text += " "
+            paragraph.page_breaks.append(PageBreak(len(paragraph.text), page.source))
+            paragraph.text += first.text
             remaining = body[1:]
         else:
-            blocks.append(("comment", page.marker))
+            blocks.append(Block("page_marker", page.source))
             remaining = body
-            paragraph_index = None
-        for kind, text in remaining:
-            if text:
-                blocks.append((kind, _escape(text) if kind == "paragraph" else text))
-        previous = body[-1] if body else ("", "")
+            paragraph = None
+        blocks.extend(remaining)
         if remaining:
-            paragraph_index = len(blocks) - 1 if previous[0] == "paragraph" and previous[1] else None
-        blocks.extend((kind, text) for kind, text in page.tail if text)
+            last = remaining[-1]
+            paragraph = last if last.kind == "paragraph" and last.text else None
+        blocks.extend(page.tail)
+    return blocks
 
+
+def _markdown_parts(block: Block) -> list[str]:
+    kind, text = block.kind, block.text
+    if kind == "page_marker":
+        return [_page_marker(block.source)]
+    if kind == "paragraph":
+        parts = []
+        start = 0
+        for boundary in block.page_breaks:
+            parts.extend((_escape(text[start:boundary.offset]), _page_marker(boundary.source)))
+            start = boundary.offset
+        parts.append(_escape(text[start:]))
+        return ["".join(parts)]
+    if kind == "heading" and text:
+        return ["#" * block.heading_level + " " + _escape_inline(text)]
+    if kind == "list_item" and text:
+        return [_list_item(text)]
+    if kind == "code" and text:
+        return [_code_block(text)]
+    if kind == "equation" and block.latex:
+        return [f"$$\n{block.latex}\n$$"]
+    if kind == "table":
+        return [_table(block.rows, block.ocr_lines)]
+    if kind == "figure" and block.image:
+        alt = re.sub(r"[\\\[\]&]", r"\\\g<0>", block.alt)
+        return [f"![{alt}]({block.image})"]
+    if kind == "footnote":
+        return ["\n".join("> " + part for part in _escape(text).split("\n"))]
+    if kind == "unplaced":
+        return ["<!-- 未配置の OCR 行 -->", _escape(text)]
+    if kind == "fallback":
+        return [FALLBACK_NOTE, *(_escape(line) for line in block.ocr_lines)]
+    return [_escape(text)]
+
+
+def _book_markdown(blocks: list[Block]) -> str:
     parts = []
     previous_kind = ""
-    for kind, text in blocks:
-        if parts:
-            parts.append("\n" if kind == previous_kind == "list_item" else "\n\n")
-        parts.append(text)
-        previous_kind = kind
+    for block in blocks:
+        for text in filter(None, _markdown_parts(block)):
+            if parts:
+                parts.append("\n" if block.kind == previous_kind == "list_item" else "\n\n")
+            parts.append(text)
+            previous_kind = block.kind
     return "".join(parts) + "\n"
 
 
@@ -326,60 +413,48 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def run(args: argparse.Namespace) -> int:
-    started = time.perf_counter()
-    book = cli.resolve_books_dir(args.books_dir) / args.book
-    page_ids = ordered_pages(book)
+def book_blocks(book: Path, *, output_name: str = "Markdown") -> BookBlocks:
+    """保存済みの再現結果を検査し、本の順に未エスケープのブロックを返す。"""
+    result = BookBlocks(ordered_pages(book))
     html_dir = book / "html"
     source_figures = book / "figures"
-    failed, warnings, fallback, unverified = [], [], [], []
-    problems = {status: [] for status in FAILURE_REASONS}
-    invalid_images, invalid_layouts = [], []
     pages: list[Page] = []
-    figures: set[str] = set()
-    output = None
-    md_bytes = 0
-    error = None
-
-    def fail(page: str, status: str) -> None:
-        problems[status].append(page)
-        failed.append(cli.failure(page, FAILURE_REASONS[status]))
 
     try:
-        for page in page_ids:
+        for page in result.page_ids:
             image = book / "pages" / f"{page}.png"
             try:
                 width, height = _png_size(image)
                 image_sha256 = page_input.page_sha256(image)
             except (OSError, ValueError):
-                fail(page, "invalid_input")
-                invalid_images.append(page)
+                result.fail(page, "invalid_input")
+                result.invalid_images.append(page)
                 continue
             try:
                 lines = _read_layout(book / "layout" / f"{page}.json", image_sha256)
                 expected_input = page_input.html_input(image_sha256, lines)
             except (OSError, ValueError):
-                fail(page, "invalid_input")
-                invalid_layouts.append(page)
+                result.fail(page, "invalid_input")
+                result.invalid_layouts.append(page)
                 continue
 
             html_path = html_dir / f"{page}.html"
             try:
                 html_text = html_path.read_text(encoding="utf-8-sig")
             except (FileNotFoundError, IsADirectoryError):
-                fail(page, "missing")
+                result.fail(page, "missing")
                 continue
             except (OSError, ValueError):
-                fail(page, "stale")
+                result.fail(page, "stale")
                 continue
             html = PageHTMLParser()
             html.feed(html_text)
             html.close()
             if html.rebuild_input is None:
-                fail(page, "unrecorded")
+                result.fail(page, "unrecorded")
                 continue
             if html.rebuild_input != expected_input:
-                fail(page, "stale")
+                result.fail(page, "stale")
                 continue
 
             data, reason = None, "画像のページ"
@@ -388,62 +463,88 @@ def run(args: argparse.Namespace) -> int:
                 data, _, digest_or_reason = rebuild._read_saved_response(html_dir, page, width, height, hashes)
                 if data is None:
                     reason = digest_or_reason
-                    warnings.append(f"{page}: {reason}。OCR の文字を載せました")
+                    result.warnings.append(f"{page}: {reason}。OCR の文字を載せました")
                 elif html.haiku_response is None:
-                    unverified.append(page)
+                    result.unverified.append(page)
                 elif html.haiku_response != digest_or_reason:
-                    fail(page, "stale")
+                    result.fail(page, "stale")
                     continue
             if data is None:
-                fallback.append(cli.failure(page, reason))
-                pages.append(_render_fallback(page, lines))
+                result.fallback.append(cli.failure(page, reason))
+                pages.append(_render_fallback(
+                    book, page, lines, fallback_image=html.fallback_image, image_sha256=image_sha256,
+                ))
             else:
-                pages.append(_render_haiku(page, lines, data["blocks"], html, source_figures, figures, warnings))
+                pages.append(_render_haiku(page, lines, data["blocks"], html, source_figures, result, output_name))
+        if not result.failed:
+            result.blocks = _join_pages(pages)
+    except Exception as exc:
+        result.read_error = cli.japanese_reason("処理に失敗しました", cli.safe_message(exc))
 
-        if not page_ids:
-            error = f"{args.book}/pages にページ画像がありません"
-        elif failed:
-            error = "ページの入力を確認できないため Markdown を書き出せません。"
-            if invalid_images:
-                command = _repair_command(args, "correct", invalid_images)
-                error += f"{command} から作り直してください。その後、ocr.py と rebuild.py も実行してください。"
-            if invalid_layouts:
-                error += rebuild_guidance(args, invalid_layouts, ocr="ocr.py からやり直し、")
-            invalid = set(problems["invalid_input"])
-            invalid_html = [item["page"] for item in failed if item["page"] not in invalid]
-            if invalid_html:
-                error += rebuild_guidance(args, invalid_html)
-            error += "元の実行で --no-haiku や --llm を指定していた場合は、rebuild.py に同じ指定を付けてください。"
-            if args.books_dir is not None:
-                error += "markdown と同じ --books-dir を付けてください。"
-        else:
-            markdown = _book_markdown(pages)
+    if result.unverified:
+        result.warnings.append(
+            f"{len(result.unverified)} ページの再現 HTML に Haiku の応答の記録がないため、図の対応を確かめていません。"
+            "rebuild.py を --force --reuse で実行すると、費用をかけずに記録を付けられます"
+        )
+    return result
+
+
+def book_input_error(
+    result: BookBlocks, args: argparse.Namespace, *, output_name: str, script: str,
+) -> str | None:
+    if result.read_error:
+        return result.read_error
+    if not result.page_ids:
+        return f"{args.book}/pages にページ画像がありません"
+    if not result.failed:
+        return None
+    error = f"ページの入力を確認できないため {output_name} を書き出せません。"
+    if result.invalid_images:
+        command = _repair_command(args, "correct", result.invalid_images)
+        error += f"{command} から作り直してください。その後、ocr.py と rebuild.py も実行してください。"
+    if result.invalid_layouts:
+        error += rebuild_guidance(args, result.invalid_layouts, ocr="ocr.py からやり直し、")
+    invalid = set(result.problems["invalid_input"])
+    invalid_html = [item["page"] for item in result.failed if item["page"] not in invalid]
+    if invalid_html:
+        error += rebuild_guidance(args, invalid_html)
+    error += "元の実行で --no-haiku や --llm を指定していた場合は、rebuild.py に同じ指定を付けてください。"
+    if args.books_dir is not None:
+        error += f"{script} と同じ --books-dir を付けてください。"
+    return error
+
+
+def run(args: argparse.Namespace) -> int:
+    started = time.perf_counter()
+    book = cli.resolve_books_dir(args.books_dir) / args.book
+    result = book_blocks(book)
+    error = book_input_error(result, args, output_name="Markdown", script="markdown")
+    output = None
+    md_bytes = 0
+    try:
+        if error is None:
+            markdown = _book_markdown(result.blocks)
             path = book / OUTPUT
             destination = path.parent / "figures"
             destination.mkdir(parents=True, exist_ok=True)
-            for name in sorted(figures):
+            for name in sorted(result.figures):
                 target = destination / name
-                data = (source_figures / name).read_bytes()
+                data = (book / "figures" / name).read_bytes()
                 if not target.is_file() or target.read_bytes() != data:
                     rebuild._write_bytes(target, data)
             rebuild._write_text(path, markdown)
             output = OUTPUT
             md_bytes = len(markdown.encode("utf-8"))
             for target in destination.iterdir():
-                if FIGURE_NAME_RE.fullmatch(target.name) and target.name not in figures and target.is_file():
+                if FIGURE_NAME_RE.fullmatch(target.name) and target.name not in result.figures and target.is_file():
                     target.unlink(missing_ok=True)
     except Exception as exc:
         error = cli.japanese_reason("処理に失敗しました", cli.safe_message(exc))
 
-    if unverified:
-        warnings.append(
-            f"{len(unverified)} ページの再現 HTML に Haiku の応答の記録がないため、図の対応を確かめていません。"
-            "rebuild.py を --force --reuse で実行すると、費用をかけずに記録を付けられます"
-        )
     return cli.emit_summary(
-        "markdown", args.book, started, pages=page_ids, failed=failed, warnings=warnings,
-        error=error, output=output, figures=len(figures) if output else 0,
-        fallback=fallback, unverified=unverified, md_bytes=md_bytes, **problems,
+        "markdown", args.book, started, pages=result.page_ids, failed=result.failed, warnings=result.warnings,
+        error=error, output=output, figures=len(result.figures) if output else 0,
+        fallback=result.fallback, unverified=result.unverified, md_bytes=md_bytes, **result.problems,
     )
 
 
