@@ -26,7 +26,7 @@ import numpy as np
 
 SHOT_ID_RE = re.compile(r"[0-9]{4}")
 # find_page_regions やマスクなど、切り出し処理を変更したら上げる。
-CROP_VERSION = 11
+CROP_VERSION = 12
 # 手は紙より小さいため、明部に肌色が多ければ紙の色とみなす。
 MAX_BRIGHT_SKIN_FRACTION = 0.4
 # 紙の高さや幅の大半にわたる肌色は、端から入る手より黄ばみと考えられる。
@@ -427,9 +427,14 @@ def align_left_margin(page: np.ndarray, *, left_padding: int = 0) -> tuple[np.nd
     height, width = page.shape[:2]
     y_ref = np.median(inlier_y) / LINE_DETECTION_SCALE
     rows = np.arange(height, dtype=np.float32)[:, None]
-    columns = np.arange(width, dtype=np.float32)
-    map_x = columns + (np.float32(slope) * (rows - np.float32(y_ref)))
-    map_y = np.repeat(rows, width, axis=1)
+    shifts = np.float32(slope) * (rows - np.float32(y_ref))
+    top_shift, bottom_shift = shifts[[0, -1], 0]
+    left = ceil(max(0, top_shift, bottom_shift))
+    right = ceil(max(0, -top_shift, -bottom_shift))
+    output_width = width + left + right
+    columns = np.arange(output_width, dtype=np.float32)
+    map_x = columns - left + shifts
+    map_y = np.repeat(rows, output_width, axis=1)
     aligned = cv2.remap(page, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     return aligned, float(slope)
 

@@ -311,6 +311,20 @@ def test_prepare_crops_aligns_left_margin() -> None:
         assert heading_columns.min() - left_edges.max() > 75
 
 
+def test_align_left_margin_preserves_marks_near_right_edge() -> None:
+    for angle, y in ((1.5, 160), (-1.5, 1000)):
+        page = make_margin_shear_page(float(np.tan(np.deg2rad(angle))))
+        mark = page[y:y + 5, 891:896]
+        mark[:] = 0
+        dark_pixels_before = np.count_nonzero(mark[:, :, 0] <= 128)
+
+        aligned, slope = correct.align_left_margin(page)
+
+        assert slope * angle > 0
+        dark_pixels_after = np.count_nonzero(aligned[y:y + 5, 850:, 0] <= 128)
+        assert dark_pixels_after >= dark_pixels_before, angle
+
+
 def test_align_left_margin_skips_aligned_and_sparse_pages() -> None:
     for slope, count in ((0.0, 15), (0.026, 4)):
         page = make_margin_shear_page(slope, count)
@@ -447,7 +461,7 @@ def test_main() -> None:
         assert metadata["0001"]["source"] == {
             "bytes": shot_stat.st_size, "sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
         }
-        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 11
+        assert metadata["0001"]["crop_version"] == correct.CROP_VERSION == 12
         assert metadata["0001"]["complete"] is True
         assert [entry["id"] for entry in metadata["0001"]["pages"]] == page_ids
         for entry in metadata["0001"]["pages"]:
@@ -548,6 +562,7 @@ if __name__ == "__main__":
     test_deskew_page_skips_unsuitable_angles()
     test_estimate_skew_skips_inconsistent_lines()
     test_prepare_crops_aligns_left_margin()
+    test_align_left_margin_preserves_marks_near_right_edge()
     test_align_left_margin_skips_aligned_and_sparse_pages()
     test_align_left_margin_skips_clipped_lines()
     test_whiten_outside_paper()
