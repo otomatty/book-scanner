@@ -5587,6 +5587,23 @@ def finish_progress_pages(path, shots=("0001", "0002", "0003", "0004")):
     os.utime(report, (PROGRESS_BASE + 260, PROGRESS_BASE + 260))
 
 
+def progress_page_inputs(path, *, html_at=230):
+    finish_progress_pages(path)
+    png = path / "pages" / "0001.png"
+    png.write_bytes(cv2.imencode(".png", np.zeros((8, 8, 3), np.uint8))[1].tobytes())
+    os.utime(png, (PROGRESS_BASE + 200, PROGRESS_BASE + 200))
+    sha256 = app.page_input.page_sha256(png)
+    lines = [{"id": "l0", "text": "text", "box": [0, 0, 8, 4], "confidence": 1, "vertical": False}]
+    layout = path / "layout" / "0001.json"
+    app.write_json(layout, {"source": {"bytes": png.stat().st_size, "sha256": sha256}, "lines": lines})
+    os.utime(layout, (PROGRESS_BASE + 220, PROGRESS_BASE + 220))
+    html = path / "html" / "0001.html"
+    html.write_text(f"<meta content='{app.page_input.html_input(sha256, lines)}' name='rebuild-input'>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + html_at, PROGRESS_BASE + html_at))
+    put(path, "html", "0001.refine", html_at - 1, "json")
+    return png
+
+
 def test_shelf_json_stays_stable_during_progress(tmp_path, fake_process, monkeypatch):
     library, _ = progress_book(tmp_path, fake_process)
     monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
@@ -5662,6 +5679,89 @@ def test_progress_issues_do_not_hide_old_refine_sidecar(tmp_path):
     put(path, "html", "0001.refine", 220, "json")
     stages = stages_of(library.book_progress("one"), "0001")
     assert stages["rebuild"] == "done" and stages["refine"] == "stale"
+
+
+@pytest.mark.parametrize("html_at", (215, 230))
+def test_progress_reuses_ocr_and_html_after_identical_correction(tmp_path, html_at):
+    library, path = progress_book(tmp_path)
+    png = progress_page_inputs(path, html_at=html_at)
+    png.write_bytes(png.read_bytes())
+    os.utime(png, (PROGRESS_BASE + 280, PROGRESS_BASE + 280))
+
+    info = library.book_progress("one")
+    assert set(stages_of(info, "0001").values()) == {"done"}
+    assert info["state"] == "done" and info["can_retry"] is False
+    with pytest.raises(app.Conflict):
+        library.progress_retry({"book": "one"})
+
+
+def test_progress_retries_ocr_and_html_when_corrected_image_changes(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path)
+    png = progress_page_inputs(path)
+    os.utime(png, (PROGRESS_BASE + 280, PROGRESS_BASE + 280))
+    assert stages_of(library.book_progress("one"), "0001")["ocr"] == "done"
+    png.write_bytes(cv2.imencode(".png", np.full((8, 8, 3), 255, np.uint8))[1].tobytes())
+    os.utime(png, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    enqueued = []
+    monkeypatch.setattr(library.processor("one"), "enqueue", enqueued.extend)
+
+    info = library.book_progress("one")
+    assert stages_of(info, "0001") == {"correct": "done", "ocr": "stale", "rebuild": "stale",
+                                       "refine": "stale", "issues": "stale"}
+    assert info["state"] == "waiting" and info["can_retry"] is True
+    assert library.progress_retry({"book": "one"})["shots"] == enqueued == ["0001"]
+
+
+def test_progress_only_hashes_older_outputs_and_reuses_hashes(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path)
+    png = progress_page_inputs(path)
+    fingerprint = app.ocr.source_fingerprint
+    html_input = app.page_input.html_input
+    hashed = []
+    hashed_layouts = []
+
+    def record_hash(image):
+        hashed.append(image)
+        return fingerprint(image)
+
+    def record_layout_hash(sha256, lines):
+        hashed_layouts.append(sha256)
+        return html_input(sha256, lines)
+
+    monkeypatch.setattr(app.ocr, "source_fingerprint", record_hash)
+    monkeypatch.setattr(app.page_input, "html_input", record_layout_hash)
+    assert library.book_progress("one")["state"] == "done"
+    assert hashed == [] and hashed_layouts == []
+
+    os.utime(png, (PROGRESS_BASE + 280, PROGRESS_BASE + 280))
+    html = path / "html" / "0001.html"
+    os.utime(html, (PROGRESS_BASE + 215, PROGRESS_BASE + 215))
+    assert library.book_progress("one")["state"] == "done" and hashed == [png]
+    assert library.book_progress("one")["state"] == "done" and hashed == [png]
+    assert hashed_layouts == [app.page_input.page_sha256(png)]
+
+    raw = path / "raw" / "0001.jpg"
+    os.utime(raw, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    assert stages_of(library.book_progress("one"), "0001")["ocr"] == "stale" and hashed == [png]
+    assert len(hashed_layouts) == 1
+
+
+def test_progress_rejects_mismatched_html_and_malformed_layout(tmp_path):
+    library, path = progress_book(tmp_path)
+    png = progress_page_inputs(path)
+    layout_path = path / "layout" / "0001.json"
+    layout = app.read_json(layout_path, {})
+    layout["lines"][0]["text"] = "different text"
+    app.write_json(layout_path, layout)
+    os.utime(layout_path, (PROGRESS_BASE + 240, PROGRESS_BASE + 240))
+    stages = stages_of(library.book_progress("one"), "0001")
+    assert stages["ocr"] == "done" and stages["rebuild"] == "stale"
+
+    del layout["lines"][0]["box"]
+    app.write_json(layout_path, layout)
+    os.utime(layout_path, (PROGRESS_BASE + 240, PROGRESS_BASE + 240))
+    os.utime(png, (PROGRESS_BASE + 280, PROGRESS_BASE + 280))
+    assert stages_of(library.book_progress("one"), "0001")["ocr"] == "stale"
 
 
 @pytest.mark.parametrize("changed", ("raw", "html"))

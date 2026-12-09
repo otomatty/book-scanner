@@ -32,6 +32,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
@@ -46,6 +47,8 @@ import detect
 import katex_assets
 import ledger
 import numpy as np
+import ocr
+import page_input
 import pagenum
 import scan
 
@@ -882,10 +885,52 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages, report_at):
     return {"correct": png, "ocr": layout, "rebuild": html, "refine": refine, "issues": checked}
 
 
-def _page_stage_states(files, raw):
-    """工程ごとの状態（done / waiting / stale）。前の工程が未了なら waiting、古ければ stale。
+@lru_cache(maxsize=512)
+def _progress_png_source(path, size, mtime_ns):
+    source = ocr.source_fingerprint(path)
+    if source["bytes"] != size or ocr.source_stat(path) != (size, mtime_ns):
+        raise OSError("確認中に補正画像が変わりました")
+    return source
 
-    stale は、撮り直しで raw が新しいか、入力にした前の工程の出力より古い。"""
+
+@lru_cache(maxsize=512)
+def _progress_rebuild_input(path, size, mtime_ns, png_size, png_sha256):
+    source = {"bytes": png_size, "sha256": png_sha256}
+    if not ocr.layout_matches(path, source):
+        return None
+    layout = read_json(path, {})
+    if layout.get("source") != source or ocr.source_stat(path) != (size, mtime_ns):
+        raise OSError("確認中に OCR の記録が変わりました")
+    return page_input.html_input(png_sha256, layout["lines"])
+
+
+def _page_stage_matches(book_dir, page, stage, png_mtime):
+    png_path = book_dir / "pages" / f"{page}.png"
+    layout_path = book_dir / "layout" / f"{page}.json"
+    try:
+        size, mtime_ns = ocr.source_stat(png_path)
+        if mtime_ns != png_mtime:
+            return False
+        source = _progress_png_source(png_path, size, mtime_ns)
+        if stage == "ocr":
+            return ocr.layout_matches(layout_path, source)
+        # 再現を中身で確かめるときだけ、再現用の依存を読み込む。
+        from rebuild import _read_rebuild_meta
+
+        recorded = _read_rebuild_meta(book_dir / "html" / f"{page}.html").rebuild_input
+        if not recorded:
+            return False
+        layout_size, layout_mtime = ocr.source_stat(layout_path)
+        return recorded == _progress_rebuild_input(layout_path, layout_size, layout_mtime,
+                                                   source["bytes"], source["sha256"])
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError):
+        return False
+
+
+def _page_stage_states(book_dir, page, files, raw):
+    """工程ごとの状態（done / waiting / stale）。
+
+    撮り直しで raw が新しければ stale。OCR と再現は時刻が古くても、入力が一致すれば done。"""
     states = {}
     previous = None
     for key, _label in PROGRESS_STAGES:
@@ -898,9 +943,14 @@ def _page_stage_states(files, raw):
                 state = states[previous]
         elif at is None or states[previous] == "waiting":
             state = "waiting"
-        elif states[previous] == "stale" or at < files[previous] - (REFINE_SLACK_NS if key == "refine" else 0):
+        elif states[previous] == "stale":
+            state = "stale"
+        elif at < files[previous] - (REFINE_SLACK_NS if key == "refine" else 0):
             # refine の記録は html を書き換える直前に書くので、少し古くても済みとみなす。
             state = "stale"
+            if key in ("ocr", "rebuild") and _page_stage_matches(book_dir, page, key, files["correct"]):
+                # 中身が同じでも出力時刻は変えない。次の工程は、再利用された出力自身の時刻と比べる。
+                state = "done"
         else:
             state = "done"
         states[key] = state
@@ -920,7 +970,7 @@ def _progress_pages(path, ledger_pages):
         raw = mtime(path / "raw" / f"{page[:4]}.jpg")
         files = _page_stage_files(path, page, issued, raw, checked_pages, report_at)
         return {"page": page, "side": side, "label": label, "inferred": inferred,
-                "stages": _page_stage_states(files, raw),
+                "stages": _page_stage_states(path, page, files, raw),
                 "updated": {key: _iso_ns(at) for key, at in files.items()}}
 
     grouped = {}
