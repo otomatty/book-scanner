@@ -32,6 +32,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
@@ -46,6 +47,8 @@ import detect
 import katex_assets
 import ledger
 import numpy as np
+import ocr
+import page_input
 import pagenum
 import scan
 
@@ -801,16 +804,26 @@ def _pending_on_disk(book_dir, exclude=()):
             if name not in exclude and (book_dir / "raw" / f"{name}.jpg").is_file()]
 
 
-def read_issued(book_dir):
-    """logs/app_issues.json を {撮影番号: 確認一覧まで処理が成功したバッチの開始時刻（秒）} に読む。"""
+def _read_issued_rows(book_dir):
+    """logs/app_issues.json を {撮影番号: (開始秒, 終わり秒 または None)} に読む。
+
+    値は古い形式の開始時刻だけの文字列か、{"start": 開始, "end": 終わり} のどちらでもよい。"""
     data = read_json(Path(book_dir) / "logs" / ISSUED_FILE, {})
     rows = data.get("shots") if isinstance(data, dict) else None
     found = {}
     for shot, value in (rows.items() if isinstance(rows, dict) else ()):
-        at = session_time(value)
-        if at is not None:
-            found[shot] = at
+        if isinstance(value, dict):
+            start, end = session_time(value.get("start")), session_time(value.get("end"))
+        else:
+            start, end = session_time(value), None
+        if start is not None:
+            found[shot] = (start, end)
     return found
+
+
+def read_issued(book_dir):
+    """logs/app_issues.json を {撮影番号: 確認一覧まで処理が成功したバッチの開始時刻（秒）} に読む。"""
+    return {shot: start for shot, (start, _end) in _read_issued_rows(book_dir).items()}
 
 
 def read_pending(book_dir):
@@ -829,6 +842,476 @@ def read_pending(book_dir):
     shots = sorted({name for name in shots if isinstance(name, str) and SHOT_STEM.fullmatch(name)}
                    if isinstance(shots, list) else ())
     return {"finalize": data.get("finalize") is True, "shots": shots}
+
+
+# ---- 処理の進み具合（GET /api/book/progress）----
+
+PROGRESS_STAGES = (("correct", "補正"), ("ocr", "OCR"), ("rebuild", "再現"), ("refine", "見た目の補正"),
+                   ("issues", "確認一覧"))
+PROGRESS_HISTORY_MAX = 10
+PROGRESS_LOG_WINDOW = (256 * 1024, 16 * 1024 * 1024)  # 末尾から読む幅の最初と上限（バイト）
+PROGRESS_ISSUES_LOG_BYTES = 4 * 1024 * 1024
+PROGRESS_LOG_NOTE = "詳細は logs/process.jsonl を見てください"
+# refine は html を書き換えたあと（記録は書き換えの直前）に終わるので、記録が html より少し古くても済みとみなす。
+REFINE_SLACK_NS = 5_000_000_000
+ISO_FIELDS_NS = 1_000_000_000
+
+
+class NotFound(ValueError):
+    """本棚にない本（HTTP 404）。"""
+
+
+def _iso_ns(ns):
+    if ns is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ns / ISO_FIELDS_NS).astimezone().isoformat(timespec="seconds")
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _page_stage_files(book_dir, page, issued, raw, checked_pages):
+    """1 ページの工程ごとの出力の更新時刻（ns）。無ければ None。
+
+    correct は pages/<P>.png、ocr は layout/<P>.json、rebuild は html/<P>.html、
+    refine は html/<P>.refine.json。--no-haiku、Haiku で再現していないページ、
+    補正に必要な Haiku を呼べなかった場合などは記録を残さないことがある。
+    記録がないときだけ、後続の確認一覧が raw 以降なら html の時刻で済んだとみなす。
+    issues はアプリの撮影ごとの記録か、処理ログのページごとの記録。"""
+    shot = page[:4]
+    png = mtime(book_dir / "pages" / f"{page}.png")
+    layout = mtime(book_dir / "layout" / f"{page}.json")
+    html = mtime(book_dir / "html" / f"{page}.html")
+    sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
+    at = issued.get(shot)
+    # issued の値は開始秒、または (開始秒, 終わり秒 または None)。
+    at, at_end = at if isinstance(at, tuple) else (at, None)
+    checked = None if at is None else int(at * ISO_FIELDS_NS)
+    if checked is not None and html is not None:
+        if at_end is not None:
+            if int(at_end * ISO_FIELDS_NS) < html:
+                # 記録のあとに html が作り直された（確認一覧の前で失敗した直接実行など）。この記録は html を覆わない。
+                checked = None
+        elif html > checked:
+            # 古い形式は終わりの時刻を持たず、同じバッチで作った html と区別できない。
+            # html が開始より後なら記録を使わず、処理ログの成功の記録で確かめられる場合だけ済みにする。
+            checked = None
+    # アプリの記録は成功したバッチの開始時刻。処理ログの記録（直接実行も含む）は、
+    # 開始時刻が raw 以降で、終わりの時刻が html 以降なら有効とし、2 つのうち新しい方を使う。
+    logged = checked_pages.get(page)
+    if logged is not None and html is not None:
+        started, finished, html_sha256 = logged
+        if html_sha256 is not None:
+            # 新しい記録は確認した html の識別を持つ。アプリの処理も process.py を通るので、
+            # このページの記録がハッシュを持つなら、それだけで決める。
+            # 一致すれば有効（時刻は比べない）。不一致なら、確認一覧のあとで html が変わったので、
+            # アプリの記録（終わりの時刻が html より前に見える）も使わず、済みにしない。
+            # ハッシュのない古いログは時刻でしか判断できず、直接実行の作り直しを見分けられない制約がある。
+            if _page_html_sha256(book_dir, page) == html_sha256:
+                if (raw is None or started >= raw) and (checked is None or started > checked):
+                    checked = started
+            else:
+                checked = None
+        else:
+            valid = finished >= html
+            if valid and (raw is None or started >= raw) and (checked is None or started > checked):
+                checked = started
+    refine = sidecar
+    if (sidecar is not None and html is not None and sidecar < html - REFINE_SLACK_NS
+            and not _page_is_haiku_html(book_dir / "html" / f"{page}.html")):
+        # Haiku で作った再現でなければ見た目の補正は当てはまらず、古い sidecar は残るだけ。
+        refine = None
+    if refine is None and checked is not None and (raw is None or checked >= raw):
+        refine = html
+    return {"correct": png, "ocr": layout, "rebuild": html, "refine": refine, "issues": checked}
+
+
+@lru_cache(maxsize=512)
+def _html_sha256(path, size, mtime_ns):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _page_html_sha256(book_dir, page):
+    """html 全体の sha256（確認一覧の成功の記録と比べる）。(パス, サイズ, mtime_ns) で使い回す。"""
+    path = book_dir / "html" / f"{page}.html"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _html_sha256(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=512)
+def _html_is_haiku(path, size, mtime_ns):
+    # 再現用の依存は、読むときだけ読み込む。読めないときは Haiku の再現として扱う（今までどおり）。
+    try:
+        from rebuild import _read_rebuild_meta
+
+        return bool(_read_rebuild_meta(Path(path)).haiku)
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError):
+        return True
+
+
+def _page_is_haiku_html(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return True
+    return _html_is_haiku(path, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=512)
+def _progress_png_source(path, size, mtime_ns):
+    source = ocr.source_fingerprint(path)
+    if source["bytes"] != size or ocr.source_stat(path) != (size, mtime_ns):
+        raise OSError("確認中に補正画像が変わりました")
+    return source
+
+
+@lru_cache(maxsize=512)
+def _progress_rebuild_input(path, size, mtime_ns, png_size, png_sha256):
+    source = {"bytes": png_size, "sha256": png_sha256}
+    if not ocr.layout_matches(path, source):
+        return None
+    layout = read_json(path, {})
+    if layout.get("source") != source or ocr.source_stat(path) != (size, mtime_ns):
+        raise OSError("確認中に OCR の記録が変わりました")
+    return page_input.html_input(png_sha256, layout["lines"])
+
+
+def _page_stage_matches(book_dir, page, stage, png_mtime):
+    png_path = book_dir / "pages" / f"{page}.png"
+    layout_path = book_dir / "layout" / f"{page}.json"
+    try:
+        size, mtime_ns = ocr.source_stat(png_path)
+        if mtime_ns != png_mtime:
+            return False
+        source = _progress_png_source(png_path, size, mtime_ns)
+        if stage == "ocr":
+            return ocr.layout_matches(layout_path, source)
+        # 再現を中身で確かめるときだけ、再現用の依存を読み込む。
+        from rebuild import _read_rebuild_meta
+
+        recorded = _read_rebuild_meta(book_dir / "html" / f"{page}.html").rebuild_input
+        if not recorded:
+            return False
+        layout_size, layout_mtime = ocr.source_stat(layout_path)
+        return recorded == _progress_rebuild_input(layout_path, layout_size, layout_mtime,
+                                                   source["bytes"], source["sha256"])
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError):
+        return False
+
+
+@lru_cache(maxsize=512)
+def _refine_base_matches(html_path, html_size, html_mtime_ns, sidecar_path, sidecar_size, sidecar_mtime_ns):
+    # 補正の依存は、読むときだけ読み込む。読めない・壊れているときは一致しない。
+    try:
+        import hashlib
+
+        import refine
+
+        saved = json.loads(Path(sidecar_path).read_text(encoding="utf-8"))
+        recorded = saved.get("base_sha256") if isinstance(saved, dict) else None
+        if not isinstance(recorded, str):
+            return False
+        base = refine.strip_refine(Path(html_path).read_bytes().decode("utf-8"))
+        return hashlib.sha256(base.encode("utf-8")).hexdigest() == recorded
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _page_refine_matches(book_dir, page):
+    """sidecar が html より古くても、sidecar の base_sha256 が今の html（補正を除いた中身）と同じなら True。
+
+    refine は中身が同じなら sidecar を書き直さずに使い回すので、時刻だけでは「古い」ままになる。"""
+    html_path = book_dir / "html" / f"{page}.html"
+    sidecar_path = book_dir / "html" / f"{page}.refine.json"
+    try:
+        html_stat, sidecar_stat = html_path.stat(), sidecar_path.stat()
+    except OSError:
+        return False
+    return _refine_base_matches(str(html_path), html_stat.st_size, html_stat.st_mtime_ns,
+                                str(sidecar_path), sidecar_stat.st_size, sidecar_stat.st_mtime_ns)
+
+
+def _stat_key(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+@lru_cache(maxsize=512)
+def _correct_reusable(book_dir, page, raw_key, pages_key, guides_key):
+    # 補正の依存は app.py が読み込み済みの correct。raw の中身とガイドが記録と一致すれば補正は再利用される。
+    try:
+        book = Path(book_dir)
+        stem = page[:4]
+        source = ocr.source_fingerprint(book / "raw" / f"{stem}.jpg")
+        if source["bytes"] != raw_key[0]:
+            return False
+        guide = correct.read_guides(book / "raw", []).get(stem)
+        metadata = read_json(book / "pages" / "pages.json", {})
+        return page in correct.existing_page_ids(stem, book / "pages", metadata.get(stem), source, guide)
+    except (OSError, ValueError, RecursionError, AssertionError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _page_correct_matches(book_dir, page):
+    """png が raw より古くても、raw の中身とガイドが補正の記録と一致するなら True。
+
+    correct は一致すれば png を書き換えずに成功するので、同じ中身で raw を保存し直しても時刻は古いまま。"""
+    raw_key = _stat_key(book_dir / "raw" / f"{page[:4]}.jpg")
+    if raw_key is None:
+        return False
+    return _correct_reusable(str(book_dir), page, raw_key, _stat_key(book_dir / "pages" / "pages.json"),
+                             _stat_key(book_dir / "raw" / "guides.json"))
+
+
+def _page_stage_states(book_dir, page, files, raw):
+    """工程ごとの状態（done / waiting / stale）。
+
+    撮り直しで raw が新しければ stale。補正・OCR・再現は時刻が古くても、入力が一致すれば done。"""
+    states = {}
+    previous = None
+    for key, _label in PROGRESS_STAGES:
+        at = files[key]
+        if key == "correct":
+            state = "waiting" if at is None else "stale" if raw is not None and at < raw else "done"
+            if state == "stale" and _page_correct_matches(book_dir, page):
+                state = "done"
+        elif key == "issues":
+            state = "waiting" if at is None else "stale" if raw is not None and at < raw else "done"
+            if state == "done" and states[previous] != "done":
+                state = states[previous]
+        elif at is None or states[previous] == "waiting":
+            state = "waiting"
+        elif states[previous] == "stale":
+            state = "stale"
+        elif at < files[previous] - (REFINE_SLACK_NS if key == "refine" else 0):
+            # refine の記録は html を書き換える直前に書くので、少し古くても済みとみなす。
+            state = "stale"
+            if ((key in ("ocr", "rebuild") and _page_stage_matches(book_dir, page, key, files["correct"]))
+                    or (key == "refine" and _page_refine_matches(book_dir, page))):
+                # 中身が同じでも出力時刻は変えない。次の工程は、再利用された出力自身の時刻と比べる。
+                state = "done"
+        else:
+            state = "done"
+        states[key] = state
+        previous = key
+    return states
+
+
+def _progress_pages(path, ledger_pages):
+    """台帳にあるページと、台帳にまだ載っていない撮影の工程を出す。"""
+    issued = _read_issued_rows(path)
+    checked_pages = _read_process_issue_times(path)
+
+    def page_row(page, side, label, inferred):
+        raw = mtime(path / "raw" / f"{page[:4]}.jpg")
+        files = _page_stage_files(path, page, issued, raw, checked_pages)
+        return {"page": page, "side": side, "label": label, "inferred": inferred,
+                "stages": _page_stage_states(path, page, files, raw),
+                "updated": {key: _iso_ns(at) for key, at in files.items()}}
+
+    grouped = {}
+    for row in ledger_pages:
+        grouped.setdefault(row["shot"], []).append(page_row(row["page"], row["side"], row["label"],
+                                                            bool(row["inferred"])))
+    try:
+        on_disk = sorted(file.stem for file in (path / "raw").glob("*.jpg") if scan.SHOT_NAME.fullmatch(file.name))
+    except OSError:
+        on_disk = []
+    for shot in on_disk:
+        if shot in grouped:
+            continue
+        found = sorted(file.stem for file in (path / "pages").glob(f"{shot}*.png")
+                       if PAGE_ID.fullmatch(file.stem))
+        grouped[shot] = [page_row(name, name[4:], None, False) for name in (found or [shot])]
+    return grouped
+
+
+def _spread_label(labels):
+    labels = [label for label in labels if isinstance(label, str)]
+    if not labels:
+        return None
+    first, last = labels[0], labels[-1]
+    if first == last:
+        return f"p.{first}"
+    parsed_first, parsed_last = ledger.parse_page_number(first), ledger.parse_page_number(last)
+    if parsed_first and parsed_last and parsed_first[1] != parsed_last[1]:
+        return f"p.{first}〜p.{last}"
+    return f"p.{first}〜{last}"
+
+
+def _process_log_tail(stream, size, window):
+    start = max(0, size - window)
+    stream.seek(start)
+    lines = stream.read(size - start).split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # 先頭は途中から切れている
+    return reversed(lines)
+
+
+def _process_log_record(line):
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _read_process_issue_times(book_dir):
+    path = book_dir / "logs" / "process.jsonl"
+    try:
+        stat = path.stat()
+        return _process_issue_times(path, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return {}
+
+
+@lru_cache(maxsize=8)
+def _process_issue_times(path, size, mtime_ns):
+    checked = {}
+    with path.open("rb") as stream:
+        # 末尾 4 MiB で打ち切る。それより前の成功はこのログからは判定しない。
+        lines = _process_log_tail(stream, size, PROGRESS_ISSUES_LOG_BYTES)
+        stat = os.fstat(stream.fileno())
+        if (stat.st_size, stat.st_mtime_ns) != (size, mtime_ns):
+            raise OSError("確認中に処理ログが変わりました")
+    for line in lines:
+        record = _process_log_record(line)
+        steps = record.get("steps")
+        issues = steps.get("issues") if isinstance(steps, dict) else None
+        if not isinstance(issues, dict) or issues.get("ok") is not True or not isinstance(issues.get("pages"), list):
+            continue
+        try:
+            # process.py は実行開始時に、UTC オフセット付きで記録する（古い記録は秒まで）。
+            at = datetime.fromisoformat(record.get("time", ""))
+            if at.tzinfo is None:
+                continue
+            stamp = int(at.timestamp() * ISO_FIELDS_NS)
+            # 記録の時刻は開始時刻。同じ実行で作り直した html は後に書かれるので、終わりの時刻も持つ。
+            summary = record.get("summary")
+            elapsed = summary.get("elapsed_s") if isinstance(summary, dict) else None
+            if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not 0 <= elapsed < 86400 * 7:
+                elapsed = 0
+            end = stamp + int(elapsed * ISO_FIELDS_NS)
+            # 新しい記録は、行を書く直前の時刻（finished）を持つ。あればそれを終わりの時刻にする。
+            # 古い秒単位の記録は time が切り捨てなので、開始は raw と比べて同じ秒を済みにせず（そのまま比べる）、
+            # 終わりは time + elapsed_s にする（未確認の入力を誤って済みにしない側）。
+            finished = record.get("finished")
+            if isinstance(finished, str):
+                done_at = datetime.fromisoformat(finished)
+                if done_at.tzinfo is not None:
+                    end = int(done_at.timestamp() * ISO_FIELDS_NS)
+        except (TypeError, ValueError, OSError, OverflowError, AttributeError):
+            continue
+        hashes = issues.get("html_sha256")
+        for page in issues["pages"]:
+            if isinstance(page, str) and PAGE_ID.fullmatch(page):
+                # 並行した実行では行が書かれた順と開始時刻の順が異なる。
+                # (開始, 終わり) のうち、終わりが新しい実行を残す。
+                if page not in checked or (end, stamp) > (checked[page][1], checked[page][0]):
+                    digest = hashes.get(page) if isinstance(hashes, dict) else None
+                    checked[page] = (stamp, end, digest if isinstance(digest, str) and digest else None)
+    return checked
+
+
+def read_process_history(book_dir, limit=PROGRESS_HISTORY_MAX):
+    """logs/process.jsonl の末尾から最大 limit 件（新しい順）。全体は読まず、壊れた行・形の合わない行は飛ばす。"""
+    path = Path(book_dir) / "logs" / "process.jsonl"
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            window = PROGRESS_LOG_WINDOW[0]
+            while True:
+                found = []
+                for line in _process_log_tail(stream, size, window):
+                    entry = _history_entry(line)
+                    if entry is not None:
+                        found.append(entry)
+                        if len(found) >= limit:
+                            return found
+                if size <= window or window >= PROGRESS_LOG_WINDOW[1]:
+                    return found
+                window *= 4
+    except OSError:
+        return []
+
+
+def _number(value):
+    if type(value) in (int, float) and value >= 0:
+        with suppress(OverflowError):
+            if math.isfinite(value):
+                return value
+    return None
+
+
+def _history_entry(line):
+    record = _process_log_record(line)
+    summary = record.get("summary")
+    if not isinstance(summary, dict) or type(summary.get("ok")) is not bool or not isinstance(record.get("time"), str):
+        return None
+    steps = []
+    for row in summary.get("steps") if isinstance(summary.get("steps"), list) else ():
+        if isinstance(row, dict) and isinstance(row.get("step"), str) and type(row.get("ok")) is bool:
+            steps.append({"step": row["step"], "ok": row["ok"], "elapsed_s": _number(row.get("elapsed_s")) or 0})
+    argv = record.get("argv")
+    # 仕上げは export の工程を含む（--no-export を付けないで動かしたもの）。
+    kind = "finalize" if any(row["step"] == "export" for row in steps) else "batch"
+    if isinstance(argv, list):
+        kind = "batch" if "--no-export" in argv else "finalize"
+    pages = summary.get("pages")
+    shots = {name[:4] for name in pages if isinstance(name, str)} if isinstance(pages, list) else set()
+    error = None
+    if not summary["ok"]:
+        raw = summary.get("error")
+        error = " ".join(raw.splitlines()) if isinstance(raw, str) and raw.strip() else "止まりました"
+        if cli.safe_message(ValueError(error)) != error:
+            error = PROGRESS_LOG_NOTE
+    elapsed = _number(summary.get("elapsed_s"))
+    stopped = summary.get("stopped_at")
+    if elapsed is None:
+        elapsed = round(_number(sum(row["elapsed_s"] for row in steps)) or 0, 3)
+    return {"time": record["time"], "kind": kind, "spreads": len(shots), "ok": summary["ok"],
+            "stopped_at": stopped if isinstance(stopped, str) else None,
+            "elapsed_s": elapsed,
+            "cost_usd": _number(summary.get("cost_usd")) or 0, "steps": steps, "error": error}
+
+
+def progress_eta(history, now, queued):
+    """残りの目安（秒）。成功したバッチの工程ごとの「撮影 1 件あたりの秒数」の平均から。記録が無ければ None。"""
+    if now is None:
+        return None
+    if now["kind"] == "finalize":
+        totals = defaultdict(list)
+        for entry in history:
+            if entry["ok"] and entry["kind"] == "finalize":
+                for row in entry["steps"]:
+                    totals[row["step"]].append(row["elapsed_s"])
+        average = {step: sum(values) / len(values) for step, values in totals.items()}
+        count = 1
+    else:
+        per_shot = defaultdict(list)
+        for entry in history:
+            if entry["ok"] and entry["kind"] == "batch" and entry["spreads"] > 0:
+                for row in entry["steps"]:
+                    per_shot[row["step"]].append(row["elapsed_s"] / entry["spreads"])
+        average = {step: sum(values) / len(values) for step, values in per_shot.items()}
+        count = len(now["shots"])
+    steps = now["steps"]
+    if now["step"] not in steps or any(step not in average for step in steps):
+        return None
+    index = steps.index(now["step"])
+    seconds = average[steps[index]] * count / 2 + sum(average[step] for step in steps[index + 1:]) * count
+    if now["kind"] != "finalize":
+        seconds += sum(average[step] for step in steps) * len(queued)
+    return round(seconds) if _number(seconds) is not None else None
 
 
 class NullProcessor:
@@ -894,6 +1377,15 @@ class Processor:
         self.finalize_done = 0
         self.running_generation = 0
         self.marked = False
+        # 処理の進み具合の画面用: 実行の種類と開始時刻（time.monotonic）、直前の失敗の記録。
+        self.kind = None
+        self.steps = []
+        self.started_at = None
+        self.step_started = None
+        # 失敗したバッチの撮影と止まった工程。その撮影が後のバッチ（または仕上げ）で成功したら外す。
+        self.batch_failures = {}
+        # 失敗した仕上げの止まった工程（export / markdown など）。仕上げが成功したら消す。
+        self.finalize_failure = None
 
     def ensure_mark(self):
         """処理中の印を同期的に書く（self.changed の中で呼ぶ）。書けなければ OSError を上げる。
@@ -998,10 +1490,14 @@ class Processor:
         try:
             current = read_json(path, {}).get("shots")
             rows = {shot: value for shot, value in (current.items() if isinstance(current, dict) else ())
-                    if isinstance(value, str)}
+                    if isinstance(value, str) or (isinstance(value, dict) and isinstance(value.get("start"), str))}
+            # 開始時刻と終わりの時刻の両方を持つ。終わりは、あとで作り直した html との比較に使う。
+            ended = timestamp()
             for shot in shots:
-                if shot not in rows or rows[shot] < started:
-                    rows[shot] = started
+                before = rows.get(shot)
+                before = before.get("start") if isinstance(before, dict) else before
+                if before is None or before < started:
+                    rows[shot] = {"start": started, "end": ended}
             path.parent.mkdir(exist_ok=True)
             write_json(path, {"shots": rows})
         except OSError as exc:
@@ -1045,9 +1541,23 @@ class Processor:
 
     def status(self):
         with self.changed:
+            running = self.running and self.started_at is not None
+            now = time.monotonic() if running else None
+            finalize_failure = self.finalize_failure or (None, None)
+            step, message = next(reversed(self.batch_failures.values()), finalize_failure)
+            failed_kind = "batch" if self.batch_failures else "finalize" if self.finalize_failure else None
             return {"running": self.running, "step": self.step, "batch": list(self.batch),
                     "queued": list(self.queue), "done_batches": self.done_batches,
-                    "failed_batches": self.failed_batches, "last_error": self.last_error}
+                    "failed_batches": self.failed_batches, "last_error": self.last_error,
+                    "kind": self.kind if self.running else None,
+                    "steps": list(self.steps) if self.running else [],
+                    "elapsed_s": round(now - self.started_at, 1) if running else None,
+                    "step_elapsed_s": (round(now - self.step_started, 1)
+                                       if running and self.step_started is not None else None),
+                    "failed_shots": sorted(self.batch_failures), "failed_step": step,
+                    "failed_steps": {shot: failure[0] for shot, failure in self.batch_failures.items()},
+                    "failed_message": message, "failed_kind": failed_kind,
+                    "finalize_failed_step": finalize_failure[0]}
 
     def _work(self):
         while True:
@@ -1066,6 +1576,9 @@ class Processor:
                 self.batch = list(shots or [])
                 self.running_full = shots is None
                 self.step = STEPS[0]
+                self.kind = "finalize" if shots is None else "batch"
+                self.steps = list(STEPS) if shots is None else [s for s in STEPS if s not in ("export", "markdown")]
+                self.started_at = self.step_started = time.monotonic()
                 self.terminated = False
             try:
                 # 始める前に記録し、成功したときだけ外す（プロセスごと落ちても残る）。
@@ -1082,6 +1595,11 @@ class Processor:
                         self._finalized()
                         self.done_batches += 1
                         self.last_error = None
+                        self.finalize_failure = None
+                        self.batch_failures = {
+                            shot: failure for shot, failure in self.batch_failures.items()
+                            if (path / "raw" / f"{shot}.jpg").is_file()
+                        }
                 else:
                     self._run(shots)
             finally:
@@ -1089,6 +1607,9 @@ class Processor:
                 with self.changed:
                     self.running = False
                     self.step = None
+                    self.kind = None
+                    self.steps = []
+                    self.started_at = self.step_started = None
                     if not self.terminated:
                         self.batch = []
                         self.running_full = False
@@ -1157,6 +1678,9 @@ class Processor:
                 # 記録も同じロックの中で書く。後続の要求があれば仕上げの保留は残す。
                 if shots is None:
                     self._finalized()
+                    # 全体の処理が通ったので、それまでの失敗の記録は残さない。
+                    self.finalize_failure = None
+                    self.batch_failures.clear()
                     # 全体のジョブ（issues も走る）の成功は、そのとき raw にあるすべての撮影の記録になる。
                     raw = self.books_dir / self.book / "raw"
                     try:
@@ -1167,10 +1691,22 @@ class Processor:
                 else:
                     self.update_pending(remove=shots)
                     self._record_issued(shots, started)
+                    for shot in shots:
+                        self.batch_failures.pop(shot, None)
             else:
                 succeeded = False
                 self.failed_batches += 1
                 self.last_error = reason
+                if shots is None:
+                    self.finalize_failure = (step, reason)
+                else:
+                    for shot in self.discarded:
+                        self.batch_failures.pop(shot, None)
+                    for shot in shots:
+                        if shot not in self.discarded:
+                            # 同じ撮影でまた失敗したら、最後の失敗として末尾に入れ直す。
+                            self.batch_failures.pop(shot, None)
+                            self.batch_failures[shot] = (step, reason)
         if succeeded:
             return
         # 失敗しても、始める前に書いた記録（仕上げ・撮影）がそのまま残る。
@@ -1190,7 +1726,10 @@ class Processor:
                 index = order.index(found[1])
                 with self.changed:
                     # 行は工程が終わったときに出るので、いまの工程は次の工程。
-                    self.step = order[min(index + 1, len(order) - 1)]
+                    following = order[min(index + 1, len(order) - 1)]
+                    if following != self.step:
+                        self.step_started = time.monotonic()
+                    self.step = following
 
     def close(self, timeout=60):
         """新しいバッチを始めず、実行中の処理を待つ。残った撮影の数と、仕上げが未完了かを返す。"""
@@ -1406,6 +1945,17 @@ def mtime(path):
         return None
 
 
+def file_stamps(folder, pattern):
+    """名前を一度列挙し、通常のファイルには更新時刻を付ける。"""
+    files = {}
+    with suppress(FileNotFoundError, NotADirectoryError), os.scandir(folder) as entries:
+        for entry in entries:
+            if pattern.fullmatch(entry.name):
+                with suppress(FileNotFoundError):
+                    files[entry.name] = entry.stat().st_mtime_ns if entry.is_file() else None
+    return files
+
+
 def items_signature(items):
     """判定したときの確認箇所を表す署名（kind と box の並び）。"""
     pairs = [[item.get("kind"), item.get("box")] if isinstance(item, dict) else [None, None]
@@ -1478,12 +2028,15 @@ class Book:
     reading: list
     meta: dict = field(init=False)
     derived: dict = field(init=False)
+    captures: dict = field(init=False)
     review: set = field(init=False)
     processing: set = field(init=False)
 
     def __post_init__(self):
         self.meta = read_json(self.path / "book.json", {})
-        self.derived = ledger.load(self.path)["derived"]
+        data = ledger.load(self.path)
+        self.derived = data["derived"]
+        self.captures = data["shots"]
         report = read_json(self.path / "review" / "issues.json", {})
         pages = report.get("pages")
         self.issue_pages = {
@@ -1495,12 +2048,15 @@ class Book:
         # 確認が必要なページ（判定が ok で、箇所が変わっていないページは除く）。
         self.review_total = {page for page, row in self.issue_pages.items() if row.get("items")}
         self.review = {page for page in self.review_total if not self.reviewed(page)}
+        self.html_files = file_stamps(self.path / "html", BOOK_FILE_NAMES["html"])
+        self.page_images = file_stamps(self.path / "pages", BOOK_FILE_NAMES["pages"])
         self.processing = set()
         for page in self.derived["pages"]:
             name = page["page"]
-            html = mtime(self.path / "html" / f"{name}.html")
-            png = mtime(self.path / "pages" / f"{name}.png")
-            if html is None or (png is not None and html < png):
+            html = self.html_files.get(f"{name}.html")
+            png = self.page_images.get(f"{name}.png")
+            if html is None or (png is not None and html < png
+                                and not _page_stage_matches(self.path, name, "rebuild", png)):
                 self.processing.add(name)
 
     def decision(self, page):
@@ -1564,7 +2120,7 @@ class Book:
         stamp = mtime(self.path / "cover" / f"{side}.jpg")
         return f"/api/cover?book={self.path.name}&side={side}&v={stamp}" if stamp is not None else None
 
-    def shelf_item(self, active_session):
+    def shelf_item(self, active_session, *, has_shots=None):
         numbers = {(page["numbering"], page["number"]) for page in self.derived["pages"]
                    if page["label"] is not None}
         pages = len(numbers) + sum(page["label"] is None for page in self.derived["pages"])
@@ -1578,10 +2134,11 @@ class Book:
                          if not row.get("closed") and row["session"] != active_session), None)
         skipped = self.derived["skipped"]
         unread = sum(gap["count"] for gap in skipped)
-        has_shots = bool(self.derived["sessions"]) or any(
-            path.is_file() and scan.SHOT_NAME.fullmatch(path.name)
-            for path in (self.path / "raw").glob("*.jpg")
-        )
+        if has_shots is None:
+            has_shots = bool(self.derived["sessions"]) or any(
+                path.is_file() and scan.SHOT_NAME.fullmatch(path.name)
+                for path in (self.path / "raw").glob("*.jpg")
+            )
         return {
             "id": self.path.name, "title": self.title, "total_pages": self.total,
             "author": self.text("author"), "isbn": self.text("isbn"), "created_at": self.meta.get("created_at"),
@@ -1614,7 +2171,7 @@ class Book:
                         f" · 確認 {review} ページ · 処理の残り {processing} ページ"),
         }
 
-    def page_map(self, session):
+    def page_map(self, session, *, has_shots=None):
         shots = set(session_group(self.derived, session).get("shots", []))
         by_number = defaultdict(list)
         for page in self.derived["pages"]:
@@ -1662,9 +2219,77 @@ class Book:
             bands.append(band("arabic", first, last, label_range(first, last)))
         return {
             "id": self.path.name, "title": self.title, "total_pages": self.total, "bands": bands,
-            "has_shots": self.shelf_item(session)["has_shots"],
+            "has_shots": self.shelf_item(session)["has_shots"] if has_shots is None else has_shots,
             "unnumbered": sum(page["label"] is None for page in self.derived["pages"]),
         }
+
+    def page_entries(self, session, last_read, raw_files):
+        shots = set(session_group(self.derived, session).get("shots", []))
+        after = defaultdict(list)
+        for kind, rows, fields in (
+            ("missing", self.derived["missing"], ("label", "count", "after_shot", "before_shot", "cause")),
+            ("unread", self.derived["skipped"], ("label", "count")),
+        ):
+            for row in rows:
+                after[row["after_page"]].append({"type": kind, **{key: row[key] for key in fields}})
+        bookmark = self.derived["bookmark"]
+        if bookmark and bookmark["page"]:
+            after[bookmark["page"]].append({
+                "type": "bookmark", "label": bookmark["label"], "next_label": bookmark["next_label"],
+                "date": last_read,
+            })
+
+        def url(kind, name, files):
+            stamp = files.get(name)
+            return f"/book/{self.path.name}/{kind}/{name}?v={stamp}" if stamp is not None else None
+
+        entries = []
+        last_pages = {row["shot"]: row["page"] for row in self.derived["pages"]}
+        pending = {Path(name).stem for name in raw_files} - last_pages.keys()
+        # 台帳にある未確定の撮影は、ページの行がなくても台帳の撮影順に、直前のページのある撮影の後ろへ置く。
+        # 台帳にない raw だけが末尾。
+        order = ledger.shot_order(self.captures)
+        placed = defaultdict(list)
+        current = None
+        for shot in order:
+            if shot in last_pages:
+                current = shot
+            elif shot in pending:
+                placed[current].append(shot)
+        placed["end"] = sorted(pending - set(order))
+
+        def add_pending(anchor):
+            for shot in placed.get(anchor, ()):
+                entries.append({
+                    "type": "page", "page": shot, "shot": shot, "side": "", "label": None, "inferred": False,
+                    "html": None, "image": None, "raw": url("raw", f"{shot}.jpg", raw_files),
+                    "processing": True, "review": False, "today": shot in shots, "number_pending": True,
+                })
+
+        last = None
+        add_pending(None)
+        for row in self.derived["pages"]:
+            page, shot = row["page"], row["shot"]
+            image = url("pages", f"{page}.png", self.page_images)
+            entry = {
+                "type": "page", **{key: row[key] for key in ("page", "shot", "side", "label", "inferred")},
+                "html": url("html", f"{page}.html", self.html_files), "image": image,
+                "processing": page in self.processing, "review": page in self.review, "today": shot in shots,
+            }
+            if image is None:
+                entry["raw"] = url("raw", f"{shot}.jpg", raw_files)
+            entries.append(entry)
+            entries.extend(after[page])
+            if page == last_pages[shot]:
+                add_pending(shot)
+            if row["numbering"] == "arabic":
+                last = max(last or 0, row["number"])
+        add_pending("end")
+        if last is not None and self.total and last < self.total:
+            first = last + 1
+            entries.append({"type": "rest", "label": (f"p.{first}〜{self.total}" if first < self.total else f"p.{first}"),
+                            "count": self.total - last})
+        return entries
 
 
 @dataclass
@@ -1971,6 +2596,14 @@ class App:
             return self.processors[id]
 
     def processing(self, id):
+        """本棚などの表示用の状態。経過時間だけでは画面を描き直さない。"""
+        status = self._processing_status(id)
+        if status is not None:
+            status.pop("elapsed_s", None)
+            status.pop("step_elapsed_s", None)
+        return status
+
+    def _processing_status(self, id):
         with self.processors_lock:
             processor = self.processors.get(id)
         return processor.status() if processor is not None else None
@@ -3310,13 +3943,19 @@ class App:
     def book_info(self, id):
         path = self.path(id)
         book = self.book(id)
+        return self._book_info(path, book)
+
+    def _book_info(self, path, book, *, raw_files=None):
+        id = path.name
         active = self.active
         session = active.scanner.session if active and active.id == id else None
-        item = book.shelf_item(session)
+        has_shots = (None if raw_files is None else
+                     bool(book.derived["sessions"] or any(stamp is not None for stamp in raw_files.values())))
+        item = book.shelf_item(session, has_shots=has_shots)
         item["processing"] = self.processing(id)
         item["finalize_pending"] = self.finalize_pending(id)
         item["pending_shots"] = len(self.interrupted_shots(id))
-        shots = self._shot_count(path)
+        shots = self._shot_count(path) if raw_files is None else len(raw_files)
         reason = self._busy_reason(id)
         uncertain = book.meta.get("uncertain")
         return {
@@ -3334,6 +3973,184 @@ class App:
             "deletable": reason is None, "delete_reason": reason,
             "renamable": reason is None and shots == 0,
         }
+
+    def book_pages(self, id):
+        path = self.path(id, must_exist=False)
+        if not self.is_book(path):
+            raise NotFound("本棚にその本がありません")
+        book = Book(path, self.history(path))
+        raw_files = file_stamps(path / "raw", scan.SHOT_NAME)
+        info = self._book_info(path, book, raw_files=raw_files)
+        session = self.current_sessions.get(id)
+        entries = book.page_entries(session, info["last_read"], raw_files)
+        return {
+            "info": info,
+            "map": book.page_map(session, has_shots=info["has_shots"]),
+            "entries": entries,
+            # 本の中身の「処理中」は、台帳にない撮影も含めて返す項目から数える（本棚の件数は変えない）。
+            "counts": {"unread": info["unread"], "missing": info["missing"], "review": info["review"],
+                       "processing": sum(1 for entry in entries
+                                         if entry["type"] == "page" and entry["processing"])},
+        }
+
+    def _progress_book(self, id):
+        """進み具合の対象の本。ID の形が不正なら ValueError（400）、本棚にない本は NotFound（404）。"""
+        path = self.path(id, must_exist=False)
+        if not self.is_book(path):
+            raise NotFound("本棚にその本がありません")
+        return path, Book(path, self.history(path))
+
+    def _retake_or_fill_active(self, id):
+        active = self.active
+        return active is not None and active.id == id and getattr(active, "kind", None) in CAPTURE_KINDS
+
+    def _retry_plan(self, id, path, status, pending, pages_by_shot):
+        """もう一度処理するときに入れる (理由, 撮影, 仕上げ)。理由が None でなければ押せない。"""
+        shots = set(pending["shots"])
+        shots.update(status.get("failed_steps", {}))
+        # 見た目の補正の記録だけがなくても、そのために再処理しない。
+        shots.update(shot for shot, pages in pages_by_shot.items()
+                     if any(state == "stale" or (state == "waiting" and key != "refine")
+                            for page in pages for key, state in page["stages"].items()))
+        # 撮影の画像がないページは process.py に渡しても処理できない。
+        shots = sorted(shot for shot in shots if (path / "raw" / f"{shot}.jpg").is_file())
+        finalize = pending["finalize"] or bool(status.get("finalize_failed_step"))
+        reg = self.registration
+        reason = None
+        if self.no_process:
+            reason = "この起動では裏の処理をしません"
+        elif status.get("running"):
+            reason = "いま処理している最中です"
+        elif self._other_instance_processing(id):
+            reason = "別のアプリで裏の処理をしている最中です"
+        elif self._retake_or_fill_active(id) or (reg is not None and reg.stage != "done" and reg.book == id):
+            reason = "撮り直し・撮り足しの最中は処理できません"
+        elif not shots and not finalize:
+            reason = "やり直す処理はありません"
+        return reason, shots, finalize
+
+    def book_progress(self, id):
+        path, book = self._progress_book(id)
+        status = self._processing_status(id) or {}
+        queued = list(status.get("queued") or [])
+        interrupted = [] if self.no_process else self.interrupted_shots(id)
+        running = bool(status.get("running"))
+        history = read_process_history(path)
+        now = None
+        if running:
+            now = {"kind": status["kind"], "steps": status["steps"], "step": status["step"],
+                   "elapsed_s": status["elapsed_s"], "step_elapsed_s": status["step_elapsed_s"],
+                   "shots": list(status["batch"]) if status["kind"] == "batch" else []}
+            now["eta_s"] = progress_eta(history, now, queued)
+        stage_keys = [key for key, _label in PROGRESS_STAGES]
+        running_shots = set(now["shots"]) if now else set()
+        running_step = now["step"] if now else None
+        running_stage = "issues" if running_step == "ledger" else running_step
+        failed_steps = status.get("failed_steps", {})
+
+        ledger_pages = book.derived["pages"]
+        grouped = _progress_pages(path, ledger_pages)
+        pending = read_pending(path)
+        reason, remaining, _finalize = self._retry_plan(id, path, status, pending, grouped)
+        for shot, pages in grouped.items():
+            failed_step = failed_steps.get(shot)
+            failed_stage = "issues" if failed_step == "ledger" else failed_step
+            for page in pages:
+                states = page["stages"]
+                if (shot in running_shots and running_stage in states
+                        and (running_step == "ledger" or states[running_stage] != "done")):
+                    states[running_stage] = "running"
+                if failed_stage in states:
+                    state = states[failed_stage]
+                    if state != "running" and (failed_step == "ledger" or state != "done"):
+                        states[failed_stage] = "failed"
+        ledger_ids = {row["page"] for row in ledger_pages}
+        spreads = [{"shot": shot, "label": _spread_label([page["label"] for page in pages]),
+                    "inferred": any(page["inferred"] for page in pages), "pages": pages}
+                   for shot, pages in grouped.items()]
+        counts = {key: sum(1 for spread in spreads for page in spread["pages"]
+                           if page["page"] in ledger_ids and page["stages"][key] == "done") for key in stage_keys}
+
+        finalize_failed = status.get("finalize_failed_step")
+        failed = bool(failed_steps or finalize_failed)
+        pdf, markdown = path / "pdf" / "book.pdf", path / "md" / "book.md"
+        step = status.get("step") if now and now["kind"] == "finalize" else (finalize_failed if finalize_failed else None)
+        final = {"state": "none", "step": step if step in ("export", "markdown") else None,
+                 "pdf": f"/book/{id}/pdf/book.pdf" if pdf.is_file() else None,
+                 "markdown": f"/book/{id}/md/book.md" if markdown.is_file() else None,
+                 "at": _iso_ns(mtime(pdf)), "paper": _effective_paper(book.meta.get("paper"))}
+        if now and now["kind"] == "finalize":
+            final["state"] = "running"
+        elif finalize_failed:
+            final["state"] = "failed"
+        elif pending["finalize"]:
+            final["state"] = "pending"
+        elif pdf.is_file():
+            final["state"] = "done"
+
+        if self.no_process:
+            state = "off"
+        elif running:
+            state = "running"
+        elif failed:
+            state = "failed"
+        elif pending["finalize"]:
+            state = "finalize_pending"
+        elif queued or interrupted or remaining:
+            state = "waiting"
+        else:
+            state = "done"
+        error = None
+        if failed and not self.no_process:
+            step = status.get("failed_step")
+            error = {"step": step, "message": status.get("failed_message") or f"{step} で止まりました",
+                     "shots": sorted(failed_steps), "steps": failed_steps}
+        return {"book": id, "title": book.title, "no_process": self.no_process, "state": state, "now": now,
+                "queued": queued, "interrupted": interrupted, "error": error, "finalize": final,
+                "stages": [{"key": key, "label": label} for key, label in PROGRESS_STAGES],
+                "counts": counts, "total_pages": len(ledger_pages), "spreads": spreads, "history": history,
+                "can_retry": reason is None, "retry_reason": reason}
+
+    def progress_retry(self, data):
+        id = data.get("book")
+        with self.mutations:
+            path = self.path(id, must_exist=False)
+            if not self.is_book(path):
+                raise NotFound("本棚にその本がありません")
+            if self.finished.is_set():
+                raise Conflict("画面を終了しています")
+            # 読書・撮影や登録で自分が持っている scan.lock は取り直さない。
+            held = (self.active is not None and self.active.id == id) or (
+                self.registration is not None and self.registration.stage != "done" and self.registration.book == id)
+            try:
+                guard = None if held else self._lock_existing_book(path)
+            except RuntimeError as exc:
+                raise Conflict(str(exc)) from None
+            try:
+                path, book = self._progress_book(id)
+                processor = self.processor(id)
+                # 処理状態の確認から予約まで、ワーカーに待ち行列を取り出させない。
+                with processor.changed:
+                    status = {} if self.no_process else processor.status()
+                    pending = read_pending(path)
+                    pages = _progress_pages(path, book.derived["pages"])
+                    reason, shots, finalize = self._retry_plan(id, path, status, pending, pages)
+                    if reason is not None:
+                        raise Conflict(reason)
+                    try:
+                        processor.ensure_mark()
+                        if shots:
+                            processor.enqueue(shots)
+                        if finalize:
+                            processor.finalize()
+                    except OSError as exc:
+                        raise Conflict(f"処理を予約できませんでした（{cli.safe_message(exc)}）") from None
+                    finally:
+                        processor._sync_mark()
+            finally:
+                if guard is not None:
+                    guard.__exit__(None, None, None)
+        return {"book": id, "shots": shots, "finalize": finalize}
 
     def book_update(self, data):
         id = data.get("book")
@@ -4151,7 +4968,7 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             self._send(code, "application/json; charset=utf-8", scan.json_text(body).encode("utf-8"))
 
         def _error(self, exc):
-            self._json(409 if isinstance(exc, Conflict) else 400,
+            self._json(409 if isinstance(exc, Conflict) else 404 if isinstance(exc, NotFound) else 400,
                        {"error": cli.japanese_reason("操作に失敗しました", cli.safe_message(exc))})
 
         def do_GET(self):
@@ -4185,6 +5002,10 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                                  "processing": app.processing(book)})
             elif path == "/api/book/info":
                 self._json(200, app.book_info(book))
+            elif path == "/api/book/pages":
+                self._json(200, app.book_pages(book))
+            elif path == "/api/book/progress":
+                self._json(200, app.book_progress(book))
             elif path == "/api/register":
                 self._json(200, app.register_status())
             elif path in {"/api/register/image", "/api/cover"}:
@@ -4307,6 +5128,8 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 result = app.book_update(data)
             elif path == "/api/book/rename":
                 result = app.book_rename(data)
+            elif path == "/api/book/progress/retry":
+                result = app.progress_retry(data)
             elif path == "/api/book/delete":
                 result = app.book_delete(data)
             elif path == "/api/book/restore":

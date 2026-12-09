@@ -157,6 +157,10 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(summary["log"], "logs/process.jsonl")
         record, = self.read_log()
         self.assertIsNotNone(datetime.fromisoformat(record["time"]).tzinfo)
+        # 時刻は秒未満まで持ち、finished は行を書く直前の時刻（開始以降）。
+        self.assertRegex(record["time"], r"T\d\d:\d\d:\d\d\.\d{6}[+-]")
+        self.assertGreaterEqual(datetime.fromisoformat(record["finished"]), datetime.fromisoformat(record["time"]))
+        self.assertRegex(record["finished"], r"T\d\d:\d\d:\d\d\.\d{6}[+-]")
         self.assertEqual(record["argv"], ["--book", "fixture", *flags])
         self.assertEqual(record["summary"], summary)
         self.assertEqual(record["steps"], {step: result for step, (_, result) in self.results.items()})

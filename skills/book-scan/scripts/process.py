@@ -94,7 +94,7 @@ def printed_fallback_pages(path: Path) -> list[str]:
 
 def run(args: argparse.Namespace, argv: list[str]) -> int:
     started = time.perf_counter()
-    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    timestamp = datetime.now().astimezone().isoformat(timespec="microseconds")
     book_args = option_args("--book", args.book)
     if args.books_dir is not None:
         book_args += option_args("--books-dir", args.books_dir)
@@ -197,7 +197,9 @@ def run(args: argparse.Namespace, argv: list[str]) -> int:
         code = cli.emit_summary("process", args.book, started, failed=failed, warnings=warnings, error=error, **details)
     summary = json.loads(stdout.getvalue())
     summary["pages"] = summaries[stopped_at or "correct"].get("pages", [])
-    record = {"time": timestamp, "argv": log_argv(argv), "summary": summary, "steps": summaries}
+    # time は開始時刻、finished は行を書く直前の時刻（どちらも秒未満まで）。
+    finished = datetime.now().astimezone().isoformat(timespec="microseconds")
+    record = {"time": timestamp, "finished": finished, "argv": log_argv(argv), "summary": summary, "steps": summaries}
     log_path = book_dir / log
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)

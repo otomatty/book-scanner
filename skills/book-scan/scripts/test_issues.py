@@ -253,6 +253,23 @@ def test_overflow_fallback_record() -> None:
             assert any("pdf/printed.copy.pages.json" in note for note in summary["warnings"])
 
 
+def test_summary_records_html_sha256() -> None:
+    # 確認一覧の成功の記録は、確認した html 全体の sha256 をページごとに残す。
+    with tempfile.TemporaryDirectory() as directory:
+        book = Path(directory) / "sample"
+        make_page(book, "0001L", [], [])
+        make_page(book, "0001R", [], [])
+        summary, _ = collect(book, "--pages", "1")
+        expected = {
+            page: hashlib.sha256((book / "html" / f"{page}.html").read_bytes()).hexdigest()
+            for page in ("0001L", "0001R")
+        }
+        assert summary["html_sha256"] == expected
+        (book / "html" / "0001R.html").unlink()
+        summary, _ = collect(book, "--pages", "1")
+        assert set(summary["html_sha256"]) == {"0001L"}
+
+
 def test_partial_update_with_different_pdf() -> None:
     with tempfile.TemporaryDirectory() as directory:
         book = Path(directory) / "sample"

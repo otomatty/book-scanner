@@ -335,7 +335,8 @@ def _move_added_shots(order: list[str], keys: dict[str, tuple[str, int]]) -> Non
         series.insert(index, (number, shot))
 
 
-def _order_pages(shots: dict, by_shot: dict[str, list[dict]]) -> list[dict]:
+def _order_shots(shots: dict, by_shot: dict[str, list[dict]]) -> list[str]:
+    """撮影を本の順に並べる（ページの行がない撮影も含む）。"""
     # 並べ替えで読み誤りの前後が崩れると、連続した番号の根拠が失われる。
     capture_order = [page for shot in sorted(shots) for page in by_shot[shot]]
     outliers = _outliers(capture_order)
@@ -350,11 +351,22 @@ def _order_pages(shots: dict, by_shot: dict[str, list[dict]]) -> list[dict]:
     roots.sort(key=lambda shot: ranks[keys[shot][0] if shot in keys else None])
     _move_added_shots(roots, keys)
     stack = roots[::-1]
-    pages = []
+    order = []
     while stack:
         shot = stack.pop()
-        pages.extend(by_shot[shot])
+        order.append(shot)
         stack.extend(reversed(children.get(shot, ())))
+    return order
+
+
+def shot_order(shots: dict) -> list[str]:
+    """台帳の撮影（ledger["shots"]）を本の順に並べる。ページの行がまだない撮影も台帳の置き場所に従う。"""
+    by_shot = _make_pages(shots)[0]
+    return _order_shots(shots, by_shot)
+
+
+def _order_pages(shots: dict, by_shot: dict[str, list[dict]]) -> list[dict]:
+    pages = [page for shot in _order_shots(shots, by_shot) for page in by_shot[shot]]
     for position, page in enumerate(pages):
         page["position"] = position
     return pages
