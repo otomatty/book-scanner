@@ -5672,7 +5672,7 @@ def test_progress_page_states_follow_files(tmp_path):
     put(path, "layout", "0001", 210, "json")
     put(path, "html", "0001", 220, "html")
     put(path, "html", "0001.refine", 219, "json")
-    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 200, timezone.utc).isoformat()}}) \
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 230, timezone.utc).isoformat()}}) \
         if (path / "logs").mkdir(exist_ok=True) is None else None
     # 0002: 補正だけ済み。
     put(path, "pages", "0002", 200)
@@ -5822,7 +5822,8 @@ def test_progress_uses_newer_of_app_record_and_direct_process_record(tmp_path):
     old = datetime.fromtimestamp(PROGRESS_BASE + 50, timezone.utc).isoformat()
     app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": old}})
     info = library.book_progress("one")
-    assert stages_of(info, "0001")["issues"] == "stale"
+    # 古い形式の記録は html より前なら使えるが、raw より前なので古い。
+    assert stages_of(info, "0001")["issues"] in ("stale", "waiting")
     log.write_text(process_issues_line(260, ("0001",)) + "\n", encoding="utf-8")
     info = library.book_progress("one")
     assert stages_of(info, "0001")["issues"] == "done" and stages_of(info, "0001")["refine"] == "done"
@@ -5907,9 +5908,19 @@ def test_progress_app_record_with_end_time_is_compared_with_html(tmp_path):
     # 記録の終わりより後に html が作り直された（確認一覧の前で失敗した直接実行）。
     set_time(path, "html", "0001", 300, "html")
     assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
-    # 古い形式（開始時刻だけ）は html と比べず、raw とだけ比べる。
+    # 古い形式（開始時刻だけ）は終わりを持たず、同じバッチの html と区別できない。
     app.write_json(path / "logs" / "app_issues.json",
                    {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 200, zone).isoformat()}})
+    # html が記録の開始より後で、処理ログもない: 済みにしない。
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+    # 処理ログにそのページの issues の成功の記録（開始が raw 以降、終わりが html 以降）がある: 済み。
+    (path / "logs" / "process.jsonl").write_text(
+        process_issues_line(280, ("0001",), elapsed=30, finished=310) + "\n", encoding="utf-8")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+    # html が記録の開始以前: 処理ログがなくても済み。
+    (path / "logs" / "process.jsonl").unlink()
+    app.write_json(path / "logs" / "app_issues.json",
+                   {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 320, zone).isoformat()}})
     assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
 
 

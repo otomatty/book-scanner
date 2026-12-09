@@ -884,12 +884,18 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     html = mtime(book_dir / "html" / f"{page}.html")
     sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
     at = issued.get(shot)
-    # issued の値は開始秒、または (開始秒, 終わり秒 または None)。終わりがない古い記録は raw とだけ比べる。
+    # issued の値は開始秒、または (開始秒, 終わり秒 または None)。
     at, at_end = at if isinstance(at, tuple) else (at, None)
     checked = None if at is None else int(at * ISO_FIELDS_NS)
-    if checked is not None and at_end is not None and html is not None and int(at_end * ISO_FIELDS_NS) < html:
-        # 記録のあとに html が作り直された（確認一覧の前で失敗した直接実行など）。この記録は html を覆わない。
-        checked = None
+    if checked is not None and html is not None:
+        if at_end is not None:
+            if int(at_end * ISO_FIELDS_NS) < html:
+                # 記録のあとに html が作り直された（確認一覧の前で失敗した直接実行など）。この記録は html を覆わない。
+                checked = None
+        elif html > checked:
+            # 古い形式は終わりの時刻を持たず、同じバッチで作った html と区別できない。
+            # html が開始より後なら記録を使わず、処理ログの成功の記録で確かめられる場合だけ済みにする。
+            checked = None
     # アプリの記録は成功したバッチの開始時刻。処理ログの記録（直接実行も含む）は、
     # 開始時刻が raw 以降で、終わりの時刻が html 以降なら有効とし、2 つのうち新しい方を使う。
     logged = checked_pages.get(page)
