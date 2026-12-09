@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -654,6 +654,39 @@ def test_book_pages_http(map_app, tmp_path, monkeypatch):
     assert send("GET", endpoint + "?book=../map")[0] == 400
     map_app.create({"title": "撮影前", "id": "empty", "total_pages": 42})
     assert json.loads(send("GET", endpoint + "?book=empty")[2])["entries"] == []
+
+
+def test_book_pages_http_includes_retakes_without_page_numbers(tmp_path, monkeypatch):
+    library = app.App(tmp_path, no_process=True)
+    library.create({"title": "撮り直した本", "id": "retaken", "total_pages": 8})
+    path = tmp_path / "retaken"
+    for number in range(1, 6):
+        add_page(path, f"{number:04d}", str(number), TODAY)
+    ledger.set_after(path, "0002", "0001")
+    ledger.record_retake(path, "0002")
+    ledger.record_retake(path, "0004")
+    # 0006 は台帳に記録される前の撮影。
+    make_raw(path, "0001", "0002", "0003", "0004", "0005", "0006")
+    data = ledger.load(path)
+    assert data["shots"]["0002"]["sides"] == data["shots"]["0004"]["sides"] == {}
+    assert data["derived"]["order"] == ["0001", "0003", "0005"]
+
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    status, _, body = send("GET", "/api/book/pages?book=retaken")
+    assert status == 200
+    entries = json.loads(body)["entries"]
+    pages = {row["page"]: row for row in entries if row["type"] == "page"}
+    assert list(pages) == ["0001", "0002", "0003", "0005", "0004", "0006"]
+    assert entries[-1]["type"] == "rest"
+    for shot in ("0002", "0004", "0006"):
+        row = pages[shot]
+        assert row["number_pending"] and row["label"] is None and row["processing"]
+        assert row["html"] is row["image"] is None
+        assert row["raw"].startswith(f"/book/retaken/raw/{shot}.jpg?")
+        status, headers, image = send("GET", row["raw"])
+        assert status == 200 and headers["Content-Type"] == "image/jpeg"
+        assert cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR) is not None
 
 
 def test_cli_summary(tmp_path, monkeypatch, capsys):
@@ -5581,10 +5614,10 @@ def finish_progress_pages(path, shots=("0001", "0002", "0003", "0004")):
         put(path, "pages", shot, 200)
         put(path, "layout", shot, 210, "json")
         put(path, "html", shot, 250, "html")
-    report = path / "review" / "issues.json"
-    report.parent.mkdir(exist_ok=True)
-    app.write_json(report, {"version": 1, "pages_checked": list(shots), "pages": []})
-    os.utime(report, (PROGRESS_BASE + 260, PROGRESS_BASE + 260))
+    log = path / "logs" / "process.jsonl"
+    log.parent.mkdir(exist_ok=True)
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(process_issues_line(260, shots) + "\n")
 
 
 def progress_page_inputs(path, *, html_at=230):
@@ -5765,7 +5798,7 @@ def test_progress_rejects_mismatched_html_and_malformed_layout(tmp_path):
 
 
 @pytest.mark.parametrize("changed", ("raw", "html"))
-def test_progress_direct_process_issues_require_fresh_report(tmp_path, changed):
+def test_progress_direct_process_issues_require_fresh_log_entry(tmp_path, changed):
     library, path = progress_book(tmp_path, no_process=True)
     finish_progress_pages(path, ("0001",))
     assert not (path / "logs" / "app_issues.json").exists()
@@ -5776,6 +5809,64 @@ def test_progress_direct_process_issues_require_fresh_report(tmp_path, changed):
     extension = "jpg" if changed == "raw" else "html"
     put(path, changed, "0001", 300, extension)
     assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
+def test_progress_retries_retake_until_issues_succeed_for_that_page(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path)
+    finish_progress_pages(path)
+    put(path, "raw", "0001", 300, "jpg")
+    put(path, "pages", "0001", 301)
+    put(path, "layout", "0001", 302, "json")
+    put(path, "html", "0001", 303, "html")
+    put(path, "html", "0002", 315, "html")
+    log = path / "logs" / "process.jsonl"
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(process_issues_line(310, ("0001",), ok=False) + "\n")
+        for at in range(320, 332):
+            stream.write(process_issues_line(at, ("0002",)) + "\n")
+        stream.write("{broken\n")
+    report = path / "review" / "issues.json"
+    report.parent.mkdir(exist_ok=True)
+    app.write_json(report, {"version": 1, "pages_checked": ["0001", "0002"], "pages": []})
+    os.utime(report, (PROGRESS_BASE + 350, PROGRESS_BASE + 350))
+    enqueued = []
+    monkeypatch.setattr(library.processor("one"), "enqueue", enqueued.extend)
+
+    info = library.book_progress("one")
+    assert stages_of(info, "0001")["issues"] == "waiting"
+    assert stages_of(info, "0002")["issues"] == "done"
+    assert info["state"] == "waiting" and info["can_retry"]
+    assert library.progress_retry({"book": "one"})["shots"] == enqueued == ["0001"]
+
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(process_issues_line(360, ("0001",)) + "\n")
+        stream.write(process_issues_line(295, ("0001",)) + "\n")
+    info = library.book_progress("one")
+    assert stages_of(info, "0001")["issues"] == "done"
+    assert info["state"] == "done" and not info["can_retry"]
+
+
+def test_progress_caches_issue_times_until_process_log_changes(tmp_path, monkeypatch):
+    log = tmp_path / "logs" / "process.jsonl"
+    log.parent.mkdir()
+    log.write_text(process_issues_line(260, ("0001",)) + "\n", encoding="utf-8")
+    os.utime(log, (PROGRESS_BASE + 260, PROGRESS_BASE + 260))
+    read_tail = app._process_log_tail
+    reads = []
+
+    def track_read(stream, size, window):
+        reads.append(size)
+        return read_tail(stream, size, window)
+
+    monkeypatch.setattr(app, "_process_log_tail", track_read)
+    assert set(app._read_process_issue_times(tmp_path)) == {"0001"}
+    assert set(app._read_process_issue_times(tmp_path)) == {"0001"}
+    assert len(reads) == 1
+
+    log.write_text(process_issues_line(261, ("0002",)) + "\n", encoding="utf-8")
+    os.utime(log, (PROGRESS_BASE + 261, PROGRESS_BASE + 261))
+    assert set(app._read_process_issue_times(tmp_path)) == {"0002"}
+    assert reads == [log.stat().st_size] * 2
 
 
 def test_progress_includes_raw_only_shots_and_skips_excluded(tmp_path):
@@ -5956,6 +6047,13 @@ def process_line(time_text="2026-12-08T10:00:00+09:00", *, ok=True, argv=("--boo
         "ok": ok, "stopped_at": None if ok else "rebuild", "error": error, "pages": list(pages), "cost_usd": cost,
         "elapsed_s": sum(sec for _, sec in steps),
         "steps": [{"step": name, "ok": True, "elapsed_s": sec} for name, sec in steps]}}, ensure_ascii=False)
+
+
+def process_issues_line(when, pages, *, ok=True):
+    recorded = datetime.fromtimestamp(PROGRESS_BASE + when, timezone(timedelta(hours=9))).isoformat()
+    record = json.loads(process_line(recorded, ok=ok, pages=pages, steps=(("issues", 1),)))
+    record["steps"] = {"issues": {"ok": ok, "pages": list(pages)}}
+    return json.dumps(record)
 
 
 def test_progress_history_tail_skips_broken_lines_and_hides_paths(tmp_path):

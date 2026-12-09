@@ -840,6 +840,7 @@ PROGRESS_STAGES = (("correct", "補正"), ("ocr", "OCR"), ("rebuild", "再現"),
                    ("issues", "確認一覧"))
 PROGRESS_HISTORY_MAX = 10
 PROGRESS_LOG_WINDOW = (256 * 1024, 16 * 1024 * 1024)  # 末尾から読む幅の最初と上限（バイト）
+PROGRESS_ISSUES_LOG_BYTES = 4 * 1024 * 1024
 PROGRESS_LOG_NOTE = "詳細は logs/process.jsonl を見てください"
 # refine は html を書き換えたあと（記録は書き換えの直前）に終わるので、記録が html より少し古くても済みとみなす。
 REFINE_SLACK_NS = 5_000_000_000
@@ -859,14 +860,14 @@ def _iso_ns(ns):
         return None
 
 
-def _page_stage_files(book_dir, page, issued, raw, checked_pages, report_at):
+def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     """1 ページの工程ごとの出力の更新時刻（ns）。無ければ None。
 
     correct は pages/<P>.png、ocr は layout/<P>.json、rebuild は html/<P>.html、
     refine は html/<P>.refine.json。--no-haiku、Haiku で再現していないページ、
     補正に必要な Haiku を呼べなかった場合などは記録を残さないことがある。
     記録がないときだけ、後続の確認一覧が raw 以降なら html の時刻で済んだとみなす。
-    issues は logs/app_issues.json の撮影ごとの時刻。アプリの記録がなければ確認一覧の更新時刻。"""
+    issues はアプリの撮影ごとの記録か、処理ログのページごとの記録。"""
     shot = page[:4]
     png = mtime(book_dir / "pages" / f"{page}.png")
     layout = mtime(book_dir / "layout" / f"{page}.json")
@@ -874,11 +875,13 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages, report_at):
     sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
     at = issued.get(shot)
     checked = None if at is None else int(at * ISO_FIELDS_NS)
-    # issues.py の pages_checked は累積で、ページ別の時刻を持たない。別ページだけの実行でも
-    # 一覧の時刻は進むため、直接実行の記録だけではいつ各ページを調べたかまでは分からない。
-    if (checked is None and page in checked_pages and report_at is not None and html is not None
-            and report_at >= html and (raw is None or report_at >= raw)):
-        checked = report_at
+    # アプリの記録は成功したバッチの開始時刻なので、raw 以降なら従来どおり有効とする。
+    # アプリ経由でも直接実行でも、処理ログの issues がこのページで成功し、
+    # その実行の開始時刻が raw と HTML 以降なら、こちらの記録でも済みとみなす。
+    logged = checked_pages.get(page)
+    if (logged is not None and html is not None and logged >= html and (raw is None or logged >= raw)
+            and (checked is None or logged > checked)):
+        checked = logged
     refine = sidecar
     if refine is None and checked is not None and (raw is None or checked >= raw):
         refine = html
@@ -961,14 +964,11 @@ def _page_stage_states(book_dir, page, files, raw):
 def _progress_pages(path, ledger_pages):
     """台帳にあるページと、台帳にまだ載っていない撮影の工程を出す。"""
     issued = read_issued(path)
-    report_path = path / "review" / "issues.json"
-    report_at = mtime(report_path)
-    checked = read_json(report_path, {}).get("pages_checked") if report_at is not None else None
-    checked_pages = {page for page in checked if isinstance(page, str)} if isinstance(checked, list) else set()
+    checked_pages = _read_process_issue_times(path)
 
     def page_row(page, side, label, inferred):
         raw = mtime(path / "raw" / f"{page[:4]}.jpg")
-        files = _page_stage_files(path, page, issued, raw, checked_pages, report_at)
+        files = _page_stage_files(path, page, issued, raw, checked_pages)
         return {"page": page, "side": side, "label": label, "inferred": inferred,
                 "stages": _page_stage_states(path, page, files, raw),
                 "updated": {key: _iso_ns(at) for key, at in files.items()}}
@@ -1003,6 +1003,62 @@ def _spread_label(labels):
     return f"p.{first}〜{last}"
 
 
+def _process_log_tail(stream, size, window):
+    start = max(0, size - window)
+    stream.seek(start)
+    lines = stream.read(size - start).split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # 先頭は途中から切れている
+    return reversed(lines)
+
+
+def _process_log_record(line):
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _read_process_issue_times(book_dir):
+    path = book_dir / "logs" / "process.jsonl"
+    try:
+        stat = path.stat()
+        return _process_issue_times(path, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return {}
+
+
+@lru_cache(maxsize=8)
+def _process_issue_times(path, size, mtime_ns):
+    checked = {}
+    with path.open("rb") as stream:
+        # 末尾 4 MiB で打ち切る。それより前の成功はこのログからは判定しない。
+        lines = _process_log_tail(stream, size, PROGRESS_ISSUES_LOG_BYTES)
+        stat = os.fstat(stream.fileno())
+        if (stat.st_size, stat.st_mtime_ns) != (size, mtime_ns):
+            raise OSError("確認中に処理ログが変わりました")
+    for line in lines:
+        record = _process_log_record(line)
+        steps = record.get("steps")
+        issues = steps.get("issues") if isinstance(steps, dict) else None
+        if not isinstance(issues, dict) or issues.get("ok") is not True or not isinstance(issues.get("pages"), list):
+            continue
+        try:
+            # process.py は実行開始時に、UTC オフセット付きで秒まで記録する。
+            at = datetime.fromisoformat(record.get("time", ""))
+            if at.tzinfo is None:
+                continue
+            stamp = int(at.timestamp() * ISO_FIELDS_NS)
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+        for page in issues["pages"]:
+            if isinstance(page, str) and PAGE_ID.fullmatch(page):
+                # 並行した実行では行が書かれた順と開始時刻の順が異なる。
+                checked[page] = max(stamp, checked.get(page, stamp))
+    return checked
+
+
 def read_process_history(book_dir, limit=PROGRESS_HISTORY_MAX):
     """logs/process.jsonl の末尾から最大 limit 件（新しい順）。全体は読まず、壊れた行・形の合わない行は飛ばす。"""
     path = Path(book_dir) / "logs" / "process.jsonl"
@@ -1011,20 +1067,14 @@ def read_process_history(book_dir, limit=PROGRESS_HISTORY_MAX):
             size = stream.seek(0, os.SEEK_END)
             window = PROGRESS_LOG_WINDOW[0]
             while True:
-                start = max(0, size - window)
-                stream.seek(start)
-                data = stream.read(size - start)
-                lines = data.split(b"\n")
-                if start > 0:
-                    lines = lines[1:]  # 先頭は途中から切れている
                 found = []
-                for line in reversed(lines):
+                for line in _process_log_tail(stream, size, window):
                     entry = _history_entry(line)
                     if entry is not None:
                         found.append(entry)
                         if len(found) >= limit:
                             return found
-                if start == 0 or window >= PROGRESS_LOG_WINDOW[1]:
+                if size <= window or window >= PROGRESS_LOG_WINDOW[1]:
                     return found
                 window *= 4
     except OSError:
@@ -1040,11 +1090,8 @@ def _number(value):
 
 
 def _history_entry(line):
-    try:
-        record = json.loads(line.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None
-    summary = record.get("summary") if isinstance(record, dict) else None
+    record = _process_log_record(line)
+    summary = record.get("summary")
     if not isinstance(summary, dict) or type(summary.get("ok")) is not bool or not isinstance(record.get("time"), str):
         return None
     steps = []
@@ -1814,12 +1861,15 @@ class Book:
     reading: list
     meta: dict = field(init=False)
     derived: dict = field(init=False)
+    captures: dict = field(init=False)
     review: set = field(init=False)
     processing: set = field(init=False)
 
     def __post_init__(self):
         self.meta = read_json(self.path / "book.json", {})
-        self.derived = ledger.load(self.path)["derived"]
+        data = ledger.load(self.path)
+        self.derived = data["derived"]
+        self.captures = data["shots"]
         report = read_json(self.path / "review" / "issues.json", {})
         pages = report.get("pages")
         self.issue_pages = {
@@ -2026,6 +2076,26 @@ class Book:
             return f"/book/{self.path.name}/{kind}/{name}?v={stamp}" if stamp is not None else None
 
         entries = []
+        last_pages = {row["shot"]: row["page"] for row in self.derived["pages"]}
+        pending = {Path(name).stem for name in raw_files} - last_pages.keys()
+        available = pending | last_pages.keys()
+        pending_after = defaultdict(list)
+        for shot in sorted(pending):
+            anchor = self.captures.get(shot, {}).get("after")
+            pending_after[anchor if anchor in available else None].append(shot)
+
+        def add_pending(anchor):
+            # 未確定の撮影を置き場所に指定した場合も、親から順に並べる。
+            stack = list(reversed(pending_after.get(anchor, ())))
+            while stack:
+                shot = stack.pop()
+                entries.append({
+                    "type": "page", "page": shot, "shot": shot, "side": "", "label": None, "inferred": False,
+                    "html": None, "image": None, "raw": url("raw", f"{shot}.jpg", raw_files),
+                    "processing": True, "review": False, "today": shot in shots, "number_pending": True,
+                })
+                stack.extend(reversed(pending_after.get(shot, ())))
+
         last = None
         for row in self.derived["pages"]:
             page, shot = row["page"], row["shot"]
@@ -2039,8 +2109,11 @@ class Book:
                 entry["raw"] = url("raw", f"{shot}.jpg", raw_files)
             entries.append(entry)
             entries.extend(after[page])
+            if page == last_pages[shot]:
+                add_pending(shot)
             if row["numbering"] == "arabic":
                 last = max(last or 0, row["number"])
+        add_pending(None)
         if last is not None and self.total and last < self.total:
             first = last + 1
             entries.append({"type": "rest", "label": (f"p.{first}〜{self.total}" if first < self.total else f"p.{first}"),
