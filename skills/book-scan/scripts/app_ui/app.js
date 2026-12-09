@@ -394,6 +394,7 @@ function bookInfo(item) {
       </section>
       ${notices.join("")}
       <div class="actions main-actions">
+        ${item.review > 0 ? link(hash("review", item.id), `確認が必要なページ（${item.review}）`, "button") : ""}
         ${link(hash("progress", item.id), "処理の進み具合", "button plain")}
         ${item.unclosed ? link(hash("close", item.id, item.unclosed.session), "読み終えの画面を開く", "button plain unclosed") : ""}
       </div>
@@ -562,7 +563,7 @@ function progressNow(item, byShot) {
     <p class="progress-now-meta"><span>対象: ${target}</span><span data-progress-eta hidden></span></p>`;
 }
 
-function progressQueue(item, byShot) {
+function progressQueue(item, byShot, retry) {
   const tags = shots => shots.length
     ? `<ul class="progress-tags">${shots.map(shot => {
       const spread = byShot.get(shot);
@@ -572,7 +573,7 @@ function progressQueue(item, byShot) {
   return `<div class="progress-queue-row"><h3>待ち行列</h3>${tags(item.queued)}</div>
     ${item.interrupted.length ? `<div class="progress-queue-row">
       <h3>前回の残り（アプリを閉じたとき処理が終わっていなかった分）</h3>
-      <div>${tags(item.interrupted)}${progressRetry(item, "処理する", "interrupted")}</div></div>` : ""}`;
+      <div>${tags(item.interrupted)}${retry}</div></div>` : ""}`;
 }
 
 function progressFinish(final) {
@@ -708,13 +709,16 @@ function progressView(item) {
     <div><strong>${escape(progressStepName(item.error.step))}で止まりました: ${escape(item.error.message)}</strong>
       <p>止まった理由を確かめてから、もう一度処理する。</p></div>
     ${progressRetry(item, "もう一度処理する", "error")}</section>` : "";
+  const retry = !error && (item.can_retry || item.retry_reason)
+    ? progressRetry(item, "処理する", item.interrupted.length ? "interrupted" : "now") : "";
   return `<main class="frame progress-scene">
     <header class="heading progress-heading"><div>${link(hash("detail", item.book), "← 本", "button plain")}
       <h1>${escape(item.title)} <span>処理の進み具合</span></h1></div>
       <span class="progress-state is-${escape(item.state)}"><span aria-hidden="true">${mark}</span> ${status}</span></header>
     ${error}
-    <section class="progress-section" aria-labelledby="progress-now"><h2 id="progress-now">いまの処理</h2>${progressNow(item, byShot)}</section>
-    <section class="progress-section" aria-labelledby="progress-queue"><h2 id="progress-queue">待っている撮影</h2>${progressQueue(item, byShot)}</section>
+    <section class="progress-section" aria-labelledby="progress-now"><h2 id="progress-now">いまの処理</h2>
+      ${progressNow(item, byShot)}${item.interrupted.length ? "" : retry}</section>
+    <section class="progress-section" aria-labelledby="progress-queue"><h2 id="progress-queue">待っている撮影</h2>${progressQueue(item, byShot, retry)}</section>
     <section class="progress-section" aria-labelledby="progress-finish"><h2 id="progress-finish">仕上げ（PDF と Markdown）</h2>${progressFinish(item.finalize)}</section>
     ${progressPages(item, byShot)}${progressHistory(item.history)}</main>`;
 }
@@ -790,6 +794,7 @@ function bookHeader({ info, entries, counts }) {
 function bookMap(map, entries, bookmark) {
   const cells = map.bands.flatMap(band => band.cells);
   const positions = new Map(cells.map((cell, index) => [cell.label, index]));
+  const lastMapped = cells.at(-1)?.label;
   const pages = new Map();
   const bands = new Map();
   for (const [key, { entry }] of entries) {
@@ -799,7 +804,10 @@ function bookMap(map, entries, bookmark) {
       pages.set(entry.label, refs);
     } else if (["missing", "unread", "rest"].includes(entry.type)) {
       const [first, last = first] = entry.label.slice(2).split(/[–〜]/);
-      for (let index = positions.get(first); index <= positions.get(last); index++) {
+      const start = positions.get(first);
+      const end = positions.get(last) ?? (Number(last) > Number(lastMapped) ? cells.length - 1 : undefined);
+      if (start === undefined || end === undefined) continue;
+      for (let index = start; index <= end; index++) {
         bands.set(cells[index].label, key);
       }
     }
@@ -879,9 +887,10 @@ function fitBookFrame(paper) {
 function bookMedia(row) {
   const { entry, node } = row;
   const paper = node.querySelector(".book-paper");
-  const original = entry.html && (row.view ?? detailUi.view) === "original" && (entry.image || entry.raw);
-  paper.dataset.mode = entry.html ? (original ? "original" : "reproduction") : "processing";
-  if (!row.near) return;
+  const original = (row.view ?? detailUi.view) === "original" && (entry.image || entry.raw);
+  const mode = entry.processing || !entry.html ? "processing" : original ? "original" : "reproduction";
+  paper.dataset.mode = mode;
+  if (!row.near && !node.contains(document.activeElement)) return;
   const label = bookPageLabel(entry);
   const source = entry.image ?? entry.raw;
   let image = paper.querySelector("img");
@@ -897,14 +906,14 @@ function bookMedia(row) {
   }
   if (source) {
     image.alt = `元ページ ${label}`;
-    image.hidden = paper.dataset.mode === "reproduction";
+    image.hidden = mode === "reproduction";
   }
   let frameElement = paper.querySelector("iframe");
-  if (frameElement && frameElement.getAttribute("src") !== entry.html) {
+  if (frameElement && (mode === "processing" || frameElement.getAttribute("src") !== entry.html)) {
     frameElement.remove();
     frameElement = null;
   }
-  if (paper.dataset.mode === "reproduction" && !frameElement) {
+  if (mode === "reproduction" && !frameElement) {
     frameElement = document.createElement("iframe");
     frameElement.setAttribute("sandbox", "allow-scripts");
     frameElement.src = entry.html;
@@ -912,9 +921,15 @@ function bookMedia(row) {
   }
   if (frameElement) {
     frameElement.title = `再現 ${label}`;
-    frameElement.hidden = Boolean(original);
+    frameElement.hidden = mode === "original";
     fitBookFrame(paper);
   }
+}
+
+function unmountBookMedia(row, paper) {
+  if (row.near || row.node.contains(document.activeElement)) return;
+  for (const media of paper.querySelectorAll("iframe, img")) media.remove();
+  detailUi.resize.unobserve(paper);
 }
 
 function drawBookPage(row, info) {
@@ -922,12 +937,12 @@ function drawBookPage(row, info) {
   const label = bookPageLabel(entry);
   node.setAttribute("aria-label", label + (entry.inferred ? "（推定）" : ""));
   bookMedia(row);
-  const original = node.querySelector(".book-paper").dataset.mode === "original";
-  const toggle = original ? "再現" : "元ページ";
+  const { mode } = node.querySelector(".book-paper").dataset;
+  const toggle = mode === "original" ? "再現" : "元ページ";
   bookMarkup(node.querySelector(".book-page-controls"), `
     ${entry.review ? `<div class="book-review-note"><span class="book-badge state-review">${bookMark("review")} 確認が必要</span>
       ${link(hash("review", info.id, null, entry.page), "確認する", "button book-page-button")}</div>` : ""}
-    ${!entry.html ? `<div class="book-processing-note"><p>${bookMark("processing")} 再現を作っています</p>
+    ${mode === "processing" ? `<div class="book-processing-note"><p>${bookMark("processing")} 再現を作っています</p>
       ${link(progressLink(info), "処理の進み具合")}</div>`
       : entry.image || entry.raw ? button("book-page-view", toggle, "book-page-view book-page-button",
         "", `aria-label="${escape(label + " の" + toggle + "に切り替える")}"`) : ""}`);
@@ -1009,22 +1024,32 @@ function mountBook() {
     if (drawer.isConnected) app.querySelector('[data-action="book-info"]').focus({ preventScroll: true });
   });
   drawer.addEventListener("click", event => {
-    if (event.target === drawer || event.target.closest('a[href^="#scene=progress"]')) drawer.close();
+    if (event.target === drawer || event.target.closest('a[href^="#scene=progress"], a[href^="#scene=review"]')) drawer.close();
   });
   ui.resize = new ResizeObserver(changes => {
     for (const { target } of changes) fitBookFrame(target);
   });
   ui.observer = new IntersectionObserver(changes => {
-    for (const change of changes) {
-      if (!change.isIntersecting || detailUi !== ui) continue;
-      const row = ui.entries.get(change.target.closest(".book-page").dataset.entry);
-      if (!row || row.node.querySelector(".book-paper") !== change.target) continue;
-      row.near = true;
-      bookMedia(row);
-      ui.resize.observe(change.target);
-      ui.observer.unobserve(change.target);
+    if (detailUi !== ui) return;
+    for (const { target, isIntersecting } of changes) {
+      const row = ui.entries.get(target.closest(".book-page").dataset.entry);
+      if (!row || row.node.querySelector(".book-paper") !== target) continue;
+      row.near = isIntersecting;
+      if (row.near) {
+        bookMedia(row);
+        ui.resize.observe(target);
+      } else {
+        unmountBookMedia(row, target);
+      }
     }
   }, { root: reader, rootMargin: "240px 0px" });
+  reader.addEventListener("focusout", event => {
+    const page = event.target.closest(".book-page");
+    const row = ui.entries.get(page?.dataset.entry);
+    if (row) queueMicrotask(() => {
+      if (detailUi === ui && page.isConnected) unmountBookMedia(row, page.querySelector(".book-paper"));
+    });
+  });
 }
 
 function drawBookHeader() {
@@ -2873,10 +2898,16 @@ app.addEventListener("submit", event => {
       break;
     case "rename-book":
       action(async () => {
-        const { id } = await request("/api/book/rename", { book: data.info.id, new_id: values.get("new_id").trim() });
+        const book = data.info.id;
+        const newId = values.get("new_id").trim();
+        const { id } = newId === book ? { id: book } : await request("/api/book/rename", { book, new_id: newId });
         detailUi.renaming = false;
-        if (id === data.info.id) drawBookInfo();
-        else go("detail", id, null, true);
+        if (id !== book) {
+          go("detail", id, null, true);
+          return;
+        }
+        drawBookInfo();
+        app.querySelector('[data-action="edit-book-id"]')?.focus();
       }, fail);
       break;
     case "delete":

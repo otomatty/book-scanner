@@ -683,6 +683,9 @@ if mode == "sleep":
 steps = ["correct", "ocr", "rebuild", "refine", "ledger", "issues"]
 for step in steps:
     print(f"[process] {step}: 1 ページ（済み 0）", file=sys.stderr, flush=True)
+    if mode == "fail_ocr" and step == "ocr":
+        print(json.dumps({"ok": False, "stopped_at": "ocr", "error": "ocr で止まりました: 失敗しました"}))
+        sys.exit(1)
     if mode == "fail" and step == "ocr":
         print(json.dumps({"ok": False, "stopped_at": "rebuild", "error": "rebuild で止まりました: 失敗しました"}))
         sys.exit(1)
@@ -770,7 +773,8 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     status = processor.status()
     assert status == {"running": False, "step": None, "batch": [], "queued": [], "done_batches": 2,
                       "failed_batches": 0, "last_error": None, "kind": None, "steps": [], "elapsed_s": None,
-                      "step_elapsed_s": None, "failed_shots": [], "failed_step": None, "failed_kind": None,
+                      "step_elapsed_s": None, "failed_shots": [], "failed_step": None, "failed_steps": {},
+                      "failed_message": None, "failed_kind": None,
                       "finalize_failed_step": None}
     assert warnings == [] and processor.close(5) == NOTHING_LEFT
 
@@ -5572,6 +5576,17 @@ def stages_of(info, shot):
     return spread["pages"][0]["stages"]
 
 
+def finish_progress_pages(path, shots=("0001", "0002", "0003", "0004")):
+    for shot in shots:
+        put(path, "pages", shot, 200)
+        put(path, "layout", shot, 210, "json")
+        put(path, "html", shot, 250, "html")
+    report = path / "review" / "issues.json"
+    report.parent.mkdir(exist_ok=True)
+    app.write_json(report, {"version": 1, "pages_checked": list(shots), "pages": []})
+    os.utime(report, (PROGRESS_BASE + 260, PROGRESS_BASE + 260))
+
+
 def test_shelf_json_stays_stable_during_progress(tmp_path, fake_process, monkeypatch):
     library, _ = progress_book(tmp_path, fake_process)
     monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
@@ -5649,6 +5664,20 @@ def test_progress_issues_do_not_hide_old_refine_sidecar(tmp_path):
     assert stages["rebuild"] == "done" and stages["refine"] == "stale"
 
 
+@pytest.mark.parametrize("changed", ("raw", "html"))
+def test_progress_direct_process_issues_require_fresh_report(tmp_path, changed):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    assert not (path / "logs" / "app_issues.json").exists()
+    info = library.book_progress("one")
+    assert stages_of(info, "0001")["issues"] == "done"
+    assert stages_of(info, "0002")["issues"] == "waiting"
+
+    extension = "jpg" if changed == "raw" else "html"
+    put(path, changed, "0001", 300, extension)
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
 def test_progress_includes_raw_only_shots_and_skips_excluded(tmp_path):
     library, path = progress_book(tmp_path, no_process=True)
     make_raw(path, "0005")
@@ -5695,9 +5724,59 @@ def test_progress_running_failed_and_recovery(tmp_path, fake_process, monkeypatc
     wait_idle(processor, done=3)
     status = processor.status()
     assert status["failed_shots"] == [] and status["failed_step"] is None
+    finish_progress_pages(path)
     info = library.book_progress("one")
     assert info["state"] == "done" and info["error"] is None
     processor.close(5)
+
+
+def test_progress_keeps_failed_step_per_shot(tmp_path, fake_process, monkeypatch):
+    library, _ = progress_book(tmp_path, fake_process)
+    processor = library.processor("one")
+    try:
+        monkeypatch.setenv("FAKE_MODE", "fail_ocr")
+        processor.enqueue(["0001"])
+        wait_idle(processor, failed=1)
+        monkeypatch.setenv("FAKE_MODE", "fail")
+        processor.enqueue(["0002"])
+        wait_idle(processor, failed=2)
+        status = processor.status()
+        assert status["failed_shots"] == ["0001", "0002"] and status["failed_step"] == "rebuild"
+        assert status["failed_steps"] == {"0001": "ocr", "0002": "rebuild"}
+        info = library.book_progress("one")
+        assert info["error"]["steps"] == status["failed_steps"]
+        assert stages_of(info, "0001")["ocr"] == "failed"
+        assert stages_of(info, "0001")["rebuild"] == "waiting"
+        assert stages_of(info, "0002")["rebuild"] == "failed"
+
+        monkeypatch.setenv("FAKE_MODE", "ok")
+        processor.enqueue(["0002"])
+        wait_idle(processor, done=1)
+        assert processor.status()["failed_steps"] == {"0001": "ocr"}
+        error = library.book_progress("one")["error"]
+        assert error["step"] == "ocr" and "ocr で止まりました" in error["message"]
+    finally:
+        processor.close(5)
+
+
+def test_progress_empty_finalize_clears_excluded_shot_failure(tmp_path, fake_process, monkeypatch):
+    library = app.App(tmp_path, book="one", process_command=fake_process.command)
+    make_raw(tmp_path / "one", "0001")
+    processor = library.processor("one")
+    try:
+        monkeypatch.setenv("FAKE_MODE", "fail")
+        processor.enqueue(["0001"])
+        wait_idle(processor, failed=1)
+        assert processor.status()["failed_steps"] == {"0001": "rebuild"}
+
+        library.review_exclude({"book": "one", "shot": "0001"})
+        wait_idle(processor, done=1, failed=1)
+        assert processor.status()["failed_steps"] == {}
+        info = library.book_progress("one")
+        assert info["state"] == "done" and info["error"] is None and info["spreads"] == []
+        assert len(fake_process.calls()) == 1
+    finally:
+        processor.close(5)
 
 
 def test_progress_ledger_batch_failure_marks_page_issues(tmp_path, fake_process, monkeypatch):
@@ -5738,6 +5817,7 @@ def test_progress_running_takes_priority_while_retrying(tmp_path, fake_process, 
 
 def test_progress_finalize_failure_and_state_order(tmp_path, fake_process, monkeypatch):
     library, path = progress_book(tmp_path, fake_process)
+    finish_progress_pages(path)
     (path / "pdf").mkdir()
     (path / "pdf" / "book.pdf").write_bytes(b"%PDF")
     info = library.book_progress("one")
@@ -5800,10 +5880,30 @@ def test_progress_history_tail_skips_broken_lines_and_hides_paths(tmp_path):
     assert [row["time"][-14:-9] for row in history[2:]] == [f"10:{index:02d}" for index in range(13, 5, -1)]
     assert app.read_process_history(path / "nowhere") == []
     # 大きな行が続いても、末尾の窓を広げて 10 件に届く。
-    big = [process_line(f"2026-12-07T10:{index:02d}:00+09:00", pages=[f"{n:04d}" for n in range(3000)])
+    big = [process_line(f"2026-12-07T10:{index:02d}:00+09:00", pages=[f"{n:04d}" for n in range(4000)])
            for index in range(12)]
-    (path / "logs" / "process.jsonl").write_text("\n".join(big) + "\n", encoding="utf-8")
-    assert len(app.read_process_history(path)) == 10
+    assert len(("\n".join(big[-10:]) + "\n").encode("utf-8")) > app.PROGRESS_LOG_WINDOW[0]
+    (path / "logs" / "process.jsonl").write_bytes(("\n".join(big) + "\n").encode("utf-8"))
+    assert [row["time"] for row in app.read_process_history(path)] == [
+        f"2026-12-07T10:{index:02d}:00+09:00" for index in range(11, 1, -1)
+    ]
+
+
+def test_progress_history_ignores_unrepresentable_numbers(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path, no_process=True)
+    (path / "logs").mkdir(exist_ok=True)
+    normal = process_line("2026-12-08T10:00:00+09:00")
+    huge = json.loads(process_line("2026-12-08T10:01:00+09:00"))
+    huge["summary"]["elapsed_s"] = huge["summary"]["cost_usd"] = 10**399
+    huge["summary"]["steps"][0]["elapsed_s"] = 10**399
+    (path / "logs" / "process.jsonl").write_text(f"{normal}\n{json.dumps(huge)}\n", encoding="utf-8")
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    status, _, body = app.make_server(library, 8767).send("GET", "/api/book/progress?book=one")
+    assert status == 200
+    invalid, valid = json.loads(body)["history"]
+    assert invalid["elapsed_s"] == 20 and invalid["cost_usd"] == 0
+    assert invalid["steps"][0]["elapsed_s"] == 0
+    assert valid["time"] == "2026-12-08T10:00:00+09:00" and valid["elapsed_s"] == 30
 
 
 def test_progress_eta_uses_history(tmp_path, fake_process, monkeypatch):
@@ -5827,11 +5927,9 @@ def test_progress_eta_uses_history(tmp_path, fake_process, monkeypatch):
 def test_progress_retry_enqueues_remainder_and_refuses_when_nothing_to_do(tmp_path, fake_process, monkeypatch):
     library, path = progress_book(tmp_path, fake_process)
     # すべて済みなら 409 相当（Conflict）。
-    for shot in ("0001", "0002", "0003", "0004"):
-        put(path, "pages", shot, 200)
-        put(path, "html", shot, 300, "html")
+    finish_progress_pages(path)
     info = library.book_progress("one")
-    assert info["can_retry"] is False and info["retry_reason"]
+    assert info["state"] == "done" and info["can_retry"] is False and info["retry_reason"]
     with pytest.raises(app.Conflict):
         library.progress_retry({"book": "one"})
     # html がない撮影と保留の撮影、仕上げの待ちが入る。
@@ -5858,22 +5956,70 @@ def test_progress_retry_enqueues_remainder_and_refuses_when_nothing_to_do(tmp_pa
 
 def test_progress_retry_enqueues_stale_shots_with_raw(tmp_path, monkeypatch):
     library, path = progress_book(tmp_path)
-    for shot in ("0001", "0002", "0003", "0004"):
-        put(path, "pages", shot, 200)
-        put(path, "layout", shot, 210, "json")
-        put(path, "html", shot, 250, "html")
+    finish_progress_pages(path)
     put(path, "raw", "0001", 300, "jpg")
     put(path, "layout", "0002", 150, "json")
     (path / "raw" / "0002.jpg").unlink()
     enqueued = []
-    monkeypatch.setattr(library, "processor", lambda id: SimpleNamespace(enqueue=enqueued.extend))
+    monkeypatch.setattr(library.processor("one"), "enqueue", enqueued.extend)
 
     info = library.book_progress("one")
+    assert info["state"] == "waiting"
     assert info["can_retry"] is True and info["error"] is None and info["interrupted"] == []
     assert stages_of(info, "0001")["correct"] == "stale"
     assert stages_of(info, "0002")["ocr"] == "stale"
     assert library.progress_retry({"book": "one"}) == {"book": "one", "shots": ["0001"], "finalize": False}
     assert enqueued == ["0001"]
+
+
+@pytest.mark.parametrize("missing", ("layout", "raw_only"))
+def test_progress_retry_enqueues_shots_with_unfinished_stages(tmp_path, monkeypatch, missing):
+    library, path = progress_book(tmp_path)
+    finish_progress_pages(path)
+    if missing == "layout":
+        shot, stage = "0001", "ocr"
+        (path / "layout" / "0001.json").unlink()
+    else:
+        shot, stage = "0005", "correct"
+        make_raw(path, shot)
+    enqueued = []
+    monkeypatch.setattr(library.processor("one"), "enqueue", enqueued.extend)
+
+    info = library.book_progress("one")
+    assert info["state"] == "waiting" and info["can_retry"] is True
+    assert stages_of(info, shot)[stage] == "waiting"
+    assert library.progress_retry({"book": "one"}) == {"book": "one", "shots": [shot], "finalize": False}
+    assert enqueued == [shot]
+
+
+def test_progress_retry_locks_book_until_processing_is_published(tmp_path, fake_process, monkeypatch):
+    library, path = progress_book(tmp_path, fake_process)
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    lock = path / "scan.lock"
+    with app.capture.book_lock(path):
+        with pytest.raises(app.Conflict, match="使用中"):
+            library.progress_retry({"book": "one"})
+        assert lock.is_file()
+    assert not fake_process.calls()
+
+    processor = library.processor("one")
+    enqueue = processor.enqueue
+
+    def checked_enqueue(shots):
+        assert library.mutations.locked() and lock.is_file()
+        assert list(path.glob("processing-*.lock"))
+        enqueue(shots)
+
+    monkeypatch.setattr(processor, "enqueue", checked_enqueue)
+    try:
+        library.progress_retry({"book": "one"})
+        assert not lock.exists() and list(path.glob("processing-*.lock"))
+        with pytest.raises(ValueError, match="裏の処理"):
+            library.book_delete({"book": "one", "mode": "trash"})
+        assert path.is_dir()
+    finally:
+        fake_process.gate.touch()
+        processor.close(5)
 
 
 def test_progress_no_process_and_http(tmp_path, monkeypatch):

@@ -856,14 +856,14 @@ def _iso_ns(ns):
         return None
 
 
-def _page_stage_files(book_dir, page, issued, raw):
+def _page_stage_files(book_dir, page, issued, raw, checked_pages, report_at):
     """1 ページの工程ごとの出力の更新時刻（ns）。無ければ None。
 
     correct は pages/<P>.png、ocr は layout/<P>.json、rebuild は html/<P>.html、
     refine は html/<P>.refine.json。--no-haiku、Haiku で再現していないページ、
     補正に必要な Haiku を呼べなかった場合などは記録を残さないことがある。
     記録がないときだけ、後続の確認一覧が raw 以降なら html の時刻で済んだとみなす。
-    issues は logs/app_issues.json の撮影ごとの時刻。"""
+    issues は logs/app_issues.json の撮影ごとの時刻。アプリの記録がなければ確認一覧の更新時刻。"""
     shot = page[:4]
     png = mtime(book_dir / "pages" / f"{page}.png")
     layout = mtime(book_dir / "layout" / f"{page}.json")
@@ -871,6 +871,11 @@ def _page_stage_files(book_dir, page, issued, raw):
     sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
     at = issued.get(shot)
     checked = None if at is None else int(at * ISO_FIELDS_NS)
+    # issues.py の pages_checked は累積で、ページ別の時刻を持たない。別ページだけの実行でも
+    # 一覧の時刻は進むため、直接実行の記録だけではいつ各ページを調べたかまでは分からない。
+    if (checked is None and page in checked_pages and report_at is not None and html is not None
+            and report_at >= html and (raw is None or report_at >= raw)):
+        checked = report_at
     refine = sidecar
     if refine is None and checked is not None and (raw is None or checked >= raw):
         refine = html
@@ -906,10 +911,14 @@ def _page_stage_states(files, raw):
 def _progress_pages(path, ledger_pages):
     """台帳にあるページと、台帳にまだ載っていない撮影の工程を出す。"""
     issued = read_issued(path)
+    report_path = path / "review" / "issues.json"
+    report_at = mtime(report_path)
+    checked = read_json(report_path, {}).get("pages_checked") if report_at is not None else None
+    checked_pages = {page for page in checked if isinstance(page, str)} if isinstance(checked, list) else set()
 
     def page_row(page, side, label, inferred):
         raw = mtime(path / "raw" / f"{page[:4]}.jpg")
-        files = _page_stage_files(path, page, issued, raw)
+        files = _page_stage_files(path, page, issued, raw, checked_pages, report_at)
         return {"page": page, "side": side, "label": label, "inferred": inferred,
                 "stages": _page_stage_states(files, raw),
                 "updated": {key: _iso_ns(at) for key, at in files.items()}}
@@ -973,7 +982,11 @@ def read_process_history(book_dir, limit=PROGRESS_HISTORY_MAX):
 
 
 def _number(value):
-    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+    if type(value) in (int, float) and value >= 0:
+        with suppress(OverflowError):
+            if math.isfinite(value):
+                return value
+    return None
 
 
 def _history_entry(line):
@@ -1003,9 +1016,11 @@ def _history_entry(line):
             error = PROGRESS_LOG_NOTE
     elapsed = _number(summary.get("elapsed_s"))
     stopped = summary.get("stopped_at")
+    if elapsed is None:
+        elapsed = round(_number(sum(row["elapsed_s"] for row in steps)) or 0, 3)
     return {"time": record["time"], "kind": kind, "spreads": len(shots), "ok": summary["ok"],
             "stopped_at": stopped if isinstance(stopped, str) else None,
-            "elapsed_s": elapsed if elapsed is not None else round(sum(row["elapsed_s"] for row in steps), 3),
+            "elapsed_s": elapsed,
             "cost_usd": _number(summary.get("cost_usd")) or 0, "steps": steps, "error": error}
 
 
@@ -1036,7 +1051,7 @@ def progress_eta(history, now, queued):
     seconds = average[steps[index]] * count / 2 + sum(average[step] for step in steps[index + 1:]) * count
     if now["kind"] != "finalize":
         seconds += sum(average[step] for step in steps) * len(queued)
-    return round(seconds)
+    return round(seconds) if _number(seconds) is not None else None
 
 
 class NullProcessor:
@@ -1108,10 +1123,9 @@ class Processor:
         self.started_at = None
         self.step_started = None
         # 失敗したバッチの撮影と止まった工程。その撮影が後のバッチ（または仕上げ）で成功したら外す。
-        self.failed_shots = []
-        self.failed_step = None
+        self.batch_failures = {}
         # 失敗した仕上げの止まった工程（export / markdown など）。仕上げが成功したら消す。
-        self.finalize_failed_step = None
+        self.finalize_failure = None
 
     def ensure_mark(self):
         """処理中の印を同期的に書く（self.changed の中で呼ぶ）。書けなければ OSError を上げる。
@@ -1265,7 +1279,9 @@ class Processor:
         with self.changed:
             running = self.running and self.started_at is not None
             now = time.monotonic() if running else None
-            failed_kind = ("batch" if self.failed_shots else "finalize" if self.finalize_failed_step else None)
+            finalize_failure = self.finalize_failure or (None, None)
+            step, message = next(reversed(self.batch_failures.values()), finalize_failure)
+            failed_kind = "batch" if self.batch_failures else "finalize" if self.finalize_failure else None
             return {"running": self.running, "step": self.step, "batch": list(self.batch),
                     "queued": list(self.queue), "done_batches": self.done_batches,
                     "failed_batches": self.failed_batches, "last_error": self.last_error,
@@ -1274,10 +1290,10 @@ class Processor:
                     "elapsed_s": round(now - self.started_at, 1) if running else None,
                     "step_elapsed_s": (round(now - self.step_started, 1)
                                        if running and self.step_started is not None else None),
-                    "failed_shots": list(self.failed_shots),
-                    "failed_step": self.failed_step if self.failed_shots else self.finalize_failed_step,
-                    "failed_kind": failed_kind,
-                    "finalize_failed_step": self.finalize_failed_step}
+                    "failed_shots": sorted(self.batch_failures), "failed_step": step,
+                    "failed_steps": {shot: failure[0] for shot, failure in self.batch_failures.items()},
+                    "failed_message": message, "failed_kind": failed_kind,
+                    "finalize_failed_step": finalize_failure[0]}
 
     def _work(self):
         while True:
@@ -1315,7 +1331,11 @@ class Processor:
                         self._finalized()
                         self.done_batches += 1
                         self.last_error = None
-                        self.finalize_failed_step = None
+                        self.finalize_failure = None
+                        self.batch_failures = {
+                            shot: failure for shot, failure in self.batch_failures.items()
+                            if (path / "raw" / f"{shot}.jpg").is_file()
+                        }
                 else:
                     self._run(shots)
             finally:
@@ -1395,8 +1415,8 @@ class Processor:
                 if shots is None:
                     self._finalized()
                     # 全体の処理が通ったので、それまでの失敗の記録は残さない。
-                    self.finalize_failed_step = None
-                    self.failed_shots, self.failed_step = [], None
+                    self.finalize_failure = None
+                    self.batch_failures.clear()
                     # 全体のジョブ（issues も走る）の成功は、そのとき raw にあるすべての撮影の記録になる。
                     raw = self.books_dir / self.book / "raw"
                     try:
@@ -1407,18 +1427,22 @@ class Processor:
                 else:
                     self.update_pending(remove=shots)
                     self._record_issued(shots, started)
-                    self.failed_shots = [shot for shot in self.failed_shots if shot not in shots]
-                    if not self.failed_shots:
-                        self.failed_step = None
+                    for shot in shots:
+                        self.batch_failures.pop(shot, None)
             else:
                 succeeded = False
                 self.failed_batches += 1
                 self.last_error = reason
                 if shots is None:
-                    self.finalize_failed_step = step
+                    self.finalize_failure = (step, reason)
                 else:
-                    self.failed_shots = sorted((set(self.failed_shots) | set(shots)) - self.discarded)
-                    self.failed_step = step if self.failed_shots else None
+                    for shot in self.discarded:
+                        self.batch_failures.pop(shot, None)
+                    for shot in shots:
+                        if shot not in self.discarded:
+                            # 同じ撮影でまた失敗したら、最後の失敗として末尾に入れ直す。
+                            self.batch_failures.pop(shot, None)
+                            self.batch_failures[shot] = (step, reason)
         if succeeded:
             return
         # 失敗しても、始める前に書いた記録（仕上げ・撮影）がそのまま残る。
@@ -3683,30 +3707,30 @@ class App:
         active = self.active
         return active is not None and active.id == id and getattr(active, "kind", None) in CAPTURE_KINDS
 
-    def _retry_plan(self, id, path, book, status, pages_by_shot=None):
+    def _retry_plan(self, id, path, status, pending, pages_by_shot):
         """もう一度処理するときに入れる (理由, 撮影, 仕上げ)。理由が None でなければ押せない。"""
-        if self.no_process:
-            return "この起動では裏の処理をしません", [], False
-        if status.get("running"):
-            return "いま処理している最中です", [], False
-        if self._other_instance_processing(id):
-            return "別のアプリで裏の処理をしている最中です", [], False
-        reg = self.registration
-        if self._retake_or_fill_active(id) or (reg is not None and reg.stage != "done" and reg.book == id):
-            return "撮り直し・撮り足しの最中は処理できません", [], False
-        shots = {name[:4] for name in book.processing if name[:4].isdigit()}
-        shots.update(self.pending_shots(id))
-        shots.update(status.get("failed_shots") or ())
-        if pages_by_shot is None:
-            pages_by_shot = _progress_pages(path, book.derived["pages"])
+        shots = set(pending["shots"])
+        shots.update(status.get("failed_steps", {}))
+        # 見た目の補正の記録だけがなくても、そのために再処理しない。
         shots.update(shot for shot, pages in pages_by_shot.items()
-                     if any("stale" in page["stages"].values() for page in pages))
+                     if any(state == "stale" or (state == "waiting" and key != "refine")
+                            for page in pages for key, state in page["stages"].items()))
         # 撮影の画像がないページは process.py に渡しても処理できない。
         shots = sorted(shot for shot in shots if (path / "raw" / f"{shot}.jpg").is_file())
-        finalize = self.finalize_pending(id) or bool(status.get("finalize_failed_step"))
-        if not shots and not finalize:
-            return "やり直す処理はありません", [], False
-        return None, shots, finalize
+        finalize = pending["finalize"] or bool(status.get("finalize_failed_step"))
+        reg = self.registration
+        reason = None
+        if self.no_process:
+            reason = "この起動では裏の処理をしません"
+        elif status.get("running"):
+            reason = "いま処理している最中です"
+        elif self._other_instance_processing(id):
+            reason = "別のアプリで裏の処理をしている最中です"
+        elif self._retake_or_fill_active(id) or (reg is not None and reg.stage != "done" and reg.book == id):
+            reason = "撮り直し・撮り足しの最中は処理できません"
+        elif not shots and not finalize:
+            reason = "やり直す処理はありません"
+        return reason, shots, finalize
 
     def book_progress(self, id):
         path, book = self._progress_book(id)
@@ -3725,20 +3749,21 @@ class App:
         running_shots = set(now["shots"]) if now else set()
         running_step = now["step"] if now else None
         running_stage = "issues" if running_step == "ledger" else running_step
-        failed_shots = set(status.get("failed_shots") or ())
-        failed_step = status.get("failed_step")
-        failed_stage = "issues" if failed_step == "ledger" else failed_step
+        failed_steps = status.get("failed_steps", {})
 
         ledger_pages = book.derived["pages"]
         grouped = _progress_pages(path, ledger_pages)
-        reason, _shots, _finalize = self._retry_plan(id, path, book, status, grouped)
+        pending = read_pending(path)
+        reason, remaining, _finalize = self._retry_plan(id, path, status, pending, grouped)
         for shot, pages in grouped.items():
+            failed_step = failed_steps.get(shot)
+            failed_stage = "issues" if failed_step == "ledger" else failed_step
             for page in pages:
                 states = page["stages"]
                 if (shot in running_shots and running_stage in states
                         and (running_step == "ledger" or states[running_stage] != "done")):
                     states[running_stage] = "running"
-                if shot in failed_shots and failed_stage in states:
+                if failed_stage in states:
                     state = states[failed_stage]
                     if state != "running" and (failed_step == "ledger" or state != "done"):
                         states[failed_stage] = "failed"
@@ -3749,10 +3774,8 @@ class App:
         counts = {key: sum(1 for spread in spreads for page in spread["pages"]
                            if page["page"] in ledger_ids and page["stages"][key] == "done") for key in stage_keys}
 
-        pending = read_pending(path)
-        batch_failed = bool(failed_shots)
         finalize_failed = status.get("finalize_failed_step")
-        failed = batch_failed or bool(finalize_failed)
+        failed = bool(failed_steps or finalize_failed)
         pdf, markdown = path / "pdf" / "book.pdf", path / "md" / "book.md"
         step = status.get("step") if now and now["kind"] == "finalize" else (finalize_failed if finalize_failed else None)
         final = {"state": "none", "step": step if step in ("export", "markdown") else None,
@@ -3776,15 +3799,15 @@ class App:
             state = "failed"
         elif pending["finalize"]:
             state = "finalize_pending"
-        elif queued or interrupted:
+        elif queued or interrupted or remaining:
             state = "waiting"
         else:
             state = "done"
         error = None
         if failed and not self.no_process:
-            error = {"step": failed_step,
-                     "message": status.get("last_error") or f"{failed_step} で止まりました",
-                     "shots": sorted(failed_shots)}
+            step = status.get("failed_step")
+            error = {"step": step, "message": status.get("failed_message") or f"{step} で止まりました",
+                     "shots": sorted(failed_steps), "steps": failed_steps}
         return {"book": id, "title": book.title, "no_process": self.no_process, "state": state, "now": now,
                 "queued": queued, "interrupted": interrupted, "error": error, "finalize": final,
                 "stages": [{"key": key, "label": label} for key, label in PROGRESS_STAGES],
@@ -3793,16 +3816,43 @@ class App:
 
     def progress_retry(self, data):
         id = data.get("book")
-        path, book = self._progress_book(id)
-        status = self.processing(id) or {}
-        reason, shots, finalize = self._retry_plan(id, path, book, status)
-        if reason is not None:
-            raise Conflict(reason)
-        processor = self.processor(id)
-        if shots:
-            processor.enqueue(shots)
-        if finalize:
-            processor.finalize()
+        with self.mutations:
+            path = self.path(id, must_exist=False)
+            if not self.is_book(path):
+                raise NotFound("本棚にその本がありません")
+            if self.finished.is_set():
+                raise Conflict("画面を終了しています")
+            # 読書・撮影や登録で自分が持っている scan.lock は取り直さない。
+            held = (self.active is not None and self.active.id == id) or (
+                self.registration is not None and self.registration.stage != "done" and self.registration.book == id)
+            try:
+                guard = None if held else self._lock_existing_book(path)
+            except RuntimeError as exc:
+                raise Conflict(str(exc)) from None
+            try:
+                path, book = self._progress_book(id)
+                processor = self.processor(id)
+                # 処理状態の確認から予約まで、ワーカーに待ち行列を取り出させない。
+                with processor.changed:
+                    status = {} if self.no_process else processor.status()
+                    pending = read_pending(path)
+                    pages = _progress_pages(path, book.derived["pages"])
+                    reason, shots, finalize = self._retry_plan(id, path, status, pending, pages)
+                    if reason is not None:
+                        raise Conflict(reason)
+                    try:
+                        processor.ensure_mark()
+                        if shots:
+                            processor.enqueue(shots)
+                        if finalize:
+                            processor.finalize()
+                    except OSError as exc:
+                        raise Conflict(f"処理を予約できませんでした（{cli.safe_message(exc)}）") from None
+                    finally:
+                        processor._sync_mark()
+            finally:
+                if guard is not None:
+                    guard.__exit__(None, None, None)
         return {"book": id, "shots": shots, "finalize": finalize}
 
     def book_update(self, data):

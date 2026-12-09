@@ -957,7 +957,7 @@ button.book-badge:hover { background: color-mix(in srgb, var(--state-color) 42%,
   background: color-mix(in srgb, var(--gap) 18%, var(--surface));
 }
 .progress-banner p { margin-top: 3px; font-size: .88rem; }
-.progress-queue-row .progress-retry { margin-top: 6px; }
+.progress-section .progress-retry { margin-top: 6px; }
 .progress-retry .reason { margin-top: 3px; }
 
 .progress-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
