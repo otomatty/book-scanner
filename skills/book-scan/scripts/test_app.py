@@ -5843,6 +5843,114 @@ def test_progress_direct_process_issues_compare_html_with_end_time(tmp_path):
     assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
 
 
+def progress_with_direct_log(tmp_path, line):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    (path / "logs" / "process.jsonl").write_text(line + "\n", encoding="utf-8")
+    return library, path
+
+
+def set_time(path, kind, name, when, ext):
+    file = path / kind / f"{name}.{ext}"
+    os.utime(file, (PROGRESS_BASE + when, PROGRESS_BASE + when))
+
+
+def set_chain(path, raw, png, layout, html):
+    for kind, name, when, ext in (("raw", "0001", raw, "jpg"), ("pages", "0001", png, "png"),
+                                  ("layout", "0001", layout, "json"), ("html", "0001", html, "html")):
+        set_time(path, kind, name, when, ext)
+
+
+def test_progress_direct_process_subsecond_start_compares_with_raw(tmp_path):
+    line = process_issues_line(260.5, ("0001",), elapsed=0.3, finished=260.9)
+    library, path = progress_with_direct_log(tmp_path, line)
+    set_chain(path, 260.1, 260.2, 260.3, 260.4)
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+    set_chain(path, 260.8, 260.85, 260.86, 260.87)
+    stages = stages_of(library.book_progress("one"), "0001")
+    assert stages["rebuild"] == "done" and stages["issues"] != "done"
+
+
+def test_progress_direct_process_finished_time_covers_html_written_in_same_run(tmp_path):
+    # time + elapsed_s は 260.5 + 0.2 = 260.7 だが、実際の終わり（finished）は 260.9。
+    line = process_issues_line(260.5, ("0001",), elapsed=0.2, finished=260.9)
+    library, path = progress_with_direct_log(tmp_path, line)
+    set_time(path, "html", "0001", 260.85, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+    set_time(path, "html", "0001", 261.5, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
+def test_progress_direct_process_old_second_format_does_not_accept_same_second_raw(tmp_path):
+    line = process_issues_line(260, ("0001",), elapsed=0.3)
+    library, path = progress_with_direct_log(tmp_path, line)
+    set_chain(path, 260.05, 260.1, 260.15, 260.2)
+    stages = stages_of(library.book_progress("one"), "0001")
+    assert stages["rebuild"] == "done" and stages["issues"] != "done"
+    set_chain(path, 259.9, 260.0, 260.1, 260.2)
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+
+
+def test_progress_app_record_with_end_time_is_compared_with_html(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    (path / "logs" / "process.jsonl").unlink()
+    zone = timezone.utc
+
+    def record(start, end):
+        stamp = lambda when: datetime.fromtimestamp(PROGRESS_BASE + when, zone).isoformat()
+        app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": {"start": stamp(start), "end": stamp(end)}}})
+
+    record(200, 270)
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+    assert app.read_issued(path) == {"0001": PROGRESS_BASE + 200}
+    # 記録の終わりより後に html が作り直された（確認一覧の前で失敗した直接実行）。
+    set_time(path, "html", "0001", 300, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+    # 古い形式（開始時刻だけ）は html と比べず、raw とだけ比べる。
+    app.write_json(path / "logs" / "app_issues.json",
+                   {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 200, zone).isoformat()}})
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+
+
+def test_record_issued_writes_start_and_end(tmp_path, fake_process):
+    library, path = progress_book(tmp_path, fake_process)
+    (path / "logs").mkdir(exist_ok=True)
+    started = datetime.fromtimestamp(PROGRESS_BASE + 200, timezone.utc).isoformat()
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0002": started}})
+    with library.processor("one").changed:
+        library.processor("one")._record_issued(["0001", "0002"], datetime.fromtimestamp(PROGRESS_BASE + 300, timezone.utc).isoformat())
+    rows = app.read_json(path / "logs" / "app_issues.json", {})["shots"]
+    assert set(rows["0001"]) == {"start", "end"} and rows["0002"]["start"].startswith(rows["0001"]["start"][:10])
+    assert app.session_time(rows["0001"]["end"]) >= app.session_time(rows["0001"]["start"])
+    assert app.read_issued(path)["0001"] == PROGRESS_BASE + 300
+
+
+def test_progress_refine_sidecar_matches_content_hash(tmp_path):
+    import hashlib
+
+    import refine
+
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    html = path / "html" / "0001.html"
+    html.write_text("<meta name='rebuild' content='haiku'><p>本文</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 250, PROGRESS_BASE + 250))
+    base = hashlib.sha256(refine.strip_refine(html.read_text(encoding="utf-8")).encode("utf-8")).hexdigest()
+    sidecar = path / "html" / "0001.refine.json"
+    app.write_json(sidecar, {"base_sha256": base})
+    os.utime(sidecar, (PROGRESS_BASE + 100, PROGRESS_BASE + 100))
+    info = library.book_progress("one")
+    stages = stages_of(info, "0001")
+    assert stages["refine"] == "done" and stages["issues"] == "done"
+    assert info["can_retry"] is False
+
+    app.write_json(sidecar, {"base_sha256": "0" * 64})
+    os.utime(sidecar, (PROGRESS_BASE + 101, PROGRESS_BASE + 101))
+    stages = stages_of(library.book_progress("one"), "0001")
+    assert stages["refine"] == "stale" and stages["issues"] == "stale"
+
+
 @pytest.mark.parametrize("haiku", (False, True))
 def test_progress_ignores_old_refine_sidecar_for_non_haiku_html(tmp_path, haiku):
     library, path = progress_book(tmp_path, no_process=True)
@@ -6115,12 +6223,15 @@ def process_line(time_text="2026-12-08T10:00:00+09:00", *, ok=True, argv=("--boo
         "steps": [{"step": name, "ok": True, "elapsed_s": sec} for name, sec in steps]}}, ensure_ascii=False)
 
 
-def process_issues_line(when, pages, *, ok=True, elapsed=None):
-    recorded = datetime.fromtimestamp(PROGRESS_BASE + when, timezone(timedelta(hours=9))).isoformat()
+def process_issues_line(when, pages, *, ok=True, elapsed=None, finished=None):
+    zone = timezone(timedelta(hours=9))
+    recorded = datetime.fromtimestamp(PROGRESS_BASE + when, zone).isoformat()
     record = json.loads(process_line(recorded, ok=ok, pages=pages, steps=(("issues", 1),)))
     record["steps"] = {"issues": {"ok": ok, "pages": list(pages)}}
     if elapsed is not None:
         record["summary"]["elapsed_s"] = elapsed
+    if finished is not None:
+        record["finished"] = datetime.fromtimestamp(PROGRESS_BASE + finished, zone).isoformat()
     return json.dumps(record)
 
 

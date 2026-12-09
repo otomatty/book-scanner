@@ -804,16 +804,26 @@ def _pending_on_disk(book_dir, exclude=()):
             if name not in exclude and (book_dir / "raw" / f"{name}.jpg").is_file()]
 
 
-def read_issued(book_dir):
-    """logs/app_issues.json を {撮影番号: 確認一覧まで処理が成功したバッチの開始時刻（秒）} に読む。"""
+def _read_issued_rows(book_dir):
+    """logs/app_issues.json を {撮影番号: (開始秒, 終わり秒 または None)} に読む。
+
+    値は古い形式の開始時刻だけの文字列か、{"start": 開始, "end": 終わり} のどちらでもよい。"""
     data = read_json(Path(book_dir) / "logs" / ISSUED_FILE, {})
     rows = data.get("shots") if isinstance(data, dict) else None
     found = {}
     for shot, value in (rows.items() if isinstance(rows, dict) else ()):
-        at = session_time(value)
-        if at is not None:
-            found[shot] = at
+        if isinstance(value, dict):
+            start, end = session_time(value.get("start")), session_time(value.get("end"))
+        else:
+            start, end = session_time(value), None
+        if start is not None:
+            found[shot] = (start, end)
     return found
+
+
+def read_issued(book_dir):
+    """logs/app_issues.json を {撮影番号: 確認一覧まで処理が成功したバッチの開始時刻（秒）} に読む。"""
+    return {shot: start for shot, (start, _end) in _read_issued_rows(book_dir).items()}
 
 
 def read_pending(book_dir):
@@ -874,7 +884,12 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     html = mtime(book_dir / "html" / f"{page}.html")
     sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
     at = issued.get(shot)
+    # issued の値は開始秒、または (開始秒, 終わり秒 または None)。終わりがない古い記録は raw とだけ比べる。
+    at, at_end = at if isinstance(at, tuple) else (at, None)
     checked = None if at is None else int(at * ISO_FIELDS_NS)
+    if checked is not None and at_end is not None and html is not None and int(at_end * ISO_FIELDS_NS) < html:
+        # 記録のあとに html が作り直された（確認一覧の前で失敗した直接実行など）。この記録は html を覆わない。
+        checked = None
     # アプリの記録は成功したバッチの開始時刻。処理ログの記録（直接実行も含む）は、
     # 開始時刻が raw 以降で、終わりの時刻が html 以降なら有効とし、2 つのうち新しい方を使う。
     logged = checked_pages.get(page)
@@ -953,6 +968,38 @@ def _page_stage_matches(book_dir, page, stage, png_mtime):
         return False
 
 
+@lru_cache(maxsize=512)
+def _refine_base_matches(html_path, html_size, html_mtime_ns, sidecar_path, sidecar_size, sidecar_mtime_ns):
+    # 補正の依存は、読むときだけ読み込む。読めない・壊れているときは一致しない。
+    try:
+        import hashlib
+
+        import refine
+
+        saved = json.loads(Path(sidecar_path).read_text(encoding="utf-8"))
+        recorded = saved.get("base_sha256") if isinstance(saved, dict) else None
+        if not isinstance(recorded, str):
+            return False
+        base = refine.strip_refine(Path(html_path).read_bytes().decode("utf-8"))
+        return hashlib.sha256(base.encode("utf-8")).hexdigest() == recorded
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _page_refine_matches(book_dir, page):
+    """sidecar が html より古くても、sidecar の base_sha256 が今の html（補正を除いた中身）と同じなら True。
+
+    refine は中身が同じなら sidecar を書き直さずに使い回すので、時刻だけでは「古い」ままになる。"""
+    html_path = book_dir / "html" / f"{page}.html"
+    sidecar_path = book_dir / "html" / f"{page}.refine.json"
+    try:
+        html_stat, sidecar_stat = html_path.stat(), sidecar_path.stat()
+    except OSError:
+        return False
+    return _refine_base_matches(str(html_path), html_stat.st_size, html_stat.st_mtime_ns,
+                                str(sidecar_path), sidecar_stat.st_size, sidecar_stat.st_mtime_ns)
+
+
 def _page_stage_states(book_dir, page, files, raw):
     """工程ごとの状態（done / waiting / stale）。
 
@@ -974,7 +1021,8 @@ def _page_stage_states(book_dir, page, files, raw):
         elif at < files[previous] - (REFINE_SLACK_NS if key == "refine" else 0):
             # refine の記録は html を書き換える直前に書くので、少し古くても済みとみなす。
             state = "stale"
-            if key in ("ocr", "rebuild") and _page_stage_matches(book_dir, page, key, files["correct"]):
+            if ((key in ("ocr", "rebuild") and _page_stage_matches(book_dir, page, key, files["correct"]))
+                    or (key == "refine" and _page_refine_matches(book_dir, page))):
                 # 中身が同じでも出力時刻は変えない。次の工程は、再利用された出力自身の時刻と比べる。
                 state = "done"
         else:
@@ -986,7 +1034,7 @@ def _page_stage_states(book_dir, page, files, raw):
 
 def _progress_pages(path, ledger_pages):
     """台帳にあるページと、台帳にまだ載っていない撮影の工程を出す。"""
-    issued = read_issued(path)
+    issued = _read_issued_rows(path)
     checked_pages = _read_process_issue_times(path)
 
     def page_row(page, side, label, inferred):
@@ -1068,7 +1116,7 @@ def _process_issue_times(path, size, mtime_ns):
         if not isinstance(issues, dict) or issues.get("ok") is not True or not isinstance(issues.get("pages"), list):
             continue
         try:
-            # process.py は実行開始時に、UTC オフセット付きで秒まで記録する。
+            # process.py は実行開始時に、UTC オフセット付きで記録する（古い記録は秒まで）。
             at = datetime.fromisoformat(record.get("time", ""))
             if at.tzinfo is None:
                 continue
@@ -1079,6 +1127,14 @@ def _process_issue_times(path, size, mtime_ns):
             if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not 0 <= elapsed < 86400 * 7:
                 elapsed = 0
             end = stamp + int(elapsed * ISO_FIELDS_NS)
+            # 新しい記録は、行を書く直前の時刻（finished）を持つ。あればそれを終わりの時刻にする。
+            # 古い秒単位の記録は time が切り捨てなので、開始は raw と比べて同じ秒を済みにせず（そのまま比べる）、
+            # 終わりは time + elapsed_s にする（未確認の入力を誤って済みにしない側）。
+            finished = record.get("finished")
+            if isinstance(finished, str):
+                done_at = datetime.fromisoformat(finished)
+                if done_at.tzinfo is not None:
+                    end = int(done_at.timestamp() * ISO_FIELDS_NS)
         except (TypeError, ValueError, OSError, OverflowError, AttributeError):
             continue
         for page in issues["pages"]:
@@ -1358,10 +1414,14 @@ class Processor:
         try:
             current = read_json(path, {}).get("shots")
             rows = {shot: value for shot, value in (current.items() if isinstance(current, dict) else ())
-                    if isinstance(value, str)}
+                    if isinstance(value, str) or (isinstance(value, dict) and isinstance(value.get("start"), str))}
+            # 開始時刻と終わりの時刻の両方を持つ。終わりは、あとで作り直した html との比較に使う。
+            ended = timestamp()
             for shot in shots:
-                if shot not in rows or rows[shot] < started:
-                    rows[shot] = started
+                before = rows.get(shot)
+                before = before.get("start") if isinstance(before, dict) else before
+                if before is None or before < started:
+                    rows[shot] = {"start": started, "end": ended}
             path.parent.mkdir(exist_ok=True)
             write_json(path, {"shots": rows})
         except OSError as exc:
