@@ -942,7 +942,7 @@ function drawBookPage(row, info) {
   bookMarkup(node.querySelector(".book-page-controls"), `
     ${entry.review ? `<div class="book-review-note"><span class="book-badge state-review">${bookMark("review")} 確認が必要</span>
       ${link(hash("review", info.id, null, entry.page), "確認する", "button book-page-button")}</div>` : ""}
-    ${mode === "processing" ? `<div class="book-processing-note"><p>${bookMark("processing")} 再現を作っています</p>
+    ${mode === "processing" ? `<div class="book-processing-note"><p>${bookMark("processing")} ${entry.number_pending ? "ページ番号が未確定" : "再現を作っています"}</p>
       ${link(progressLink(info), "処理の進み具合")}</div>`
       : entry.image || entry.raw ? button("book-page-view", toggle, "book-page-view book-page-button",
         "", `aria-label="${escape(label + " の" + toggle + "に切り替える")}"`) : ""}`);

@@ -875,17 +875,40 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     sidecar = mtime(book_dir / "html" / f"{page}.refine.json")
     at = issued.get(shot)
     checked = None if at is None else int(at * ISO_FIELDS_NS)
-    # アプリの記録は成功したバッチの開始時刻なので、raw 以降なら従来どおり有効とする。
-    # アプリ経由でも直接実行でも、処理ログの issues がこのページで成功し、
-    # その実行の開始時刻が raw と HTML 以降なら、こちらの記録でも済みとみなす。
+    # アプリの記録は成功したバッチの開始時刻。処理ログの記録（直接実行も含む）は、
+    # 開始時刻が raw 以降で、終わりの時刻が html 以降なら有効とし、2 つのうち新しい方を使う。
     logged = checked_pages.get(page)
-    if (logged is not None and html is not None and logged >= html and (raw is None or logged >= raw)
-            and (checked is None or logged > checked)):
-        checked = logged
+    if logged is not None and html is not None:
+        started, finished = logged
+        if finished >= html and (raw is None or started >= raw) and (checked is None or started > checked):
+            checked = started
     refine = sidecar
+    if (sidecar is not None and html is not None and sidecar < html - REFINE_SLACK_NS
+            and not _page_is_haiku_html(book_dir / "html" / f"{page}.html")):
+        # Haiku で作った再現でなければ見た目の補正は当てはまらず、古い sidecar は残るだけ。
+        refine = None
     if refine is None and checked is not None and (raw is None or checked >= raw):
         refine = html
     return {"correct": png, "ocr": layout, "rebuild": html, "refine": refine, "issues": checked}
+
+
+@lru_cache(maxsize=512)
+def _html_is_haiku(path, size, mtime_ns):
+    # 再現用の依存は、読むときだけ読み込む。読めないときは Haiku の再現として扱う（今までどおり）。
+    try:
+        from rebuild import _read_rebuild_meta
+
+        return bool(_read_rebuild_meta(Path(path)).haiku)
+    except (OSError, ValueError, ImportError, RecursionError, AssertionError, KeyError, TypeError):
+        return True
+
+
+def _page_is_haiku_html(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return True
+    return _html_is_haiku(path, stat.st_size, stat.st_mtime_ns)
 
 
 @lru_cache(maxsize=512)
@@ -1050,12 +1073,20 @@ def _process_issue_times(path, size, mtime_ns):
             if at.tzinfo is None:
                 continue
             stamp = int(at.timestamp() * ISO_FIELDS_NS)
-        except (TypeError, ValueError, OSError, OverflowError):
+            # 記録の時刻は開始時刻。同じ実行で作り直した html は後に書かれるので、終わりの時刻も持つ。
+            summary = record.get("summary")
+            elapsed = summary.get("elapsed_s") if isinstance(summary, dict) else None
+            if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not 0 <= elapsed < 86400 * 7:
+                elapsed = 0
+            end = stamp + int(elapsed * ISO_FIELDS_NS)
+        except (TypeError, ValueError, OSError, OverflowError, AttributeError):
             continue
         for page in issues["pages"]:
             if isinstance(page, str) and PAGE_ID.fullmatch(page):
                 # 並行した実行では行が書かれた順と開始時刻の順が異なる。
-                checked[page] = max(stamp, checked.get(page, stamp))
+                # (開始, 終わり) のうち、終わりが新しい実行を残す。
+                if page not in checked or (end, stamp) > (checked[page][1], checked[page][0]):
+                    checked[page] = (stamp, end)
     return checked
 
 
@@ -1888,7 +1919,8 @@ class Book:
             name = page["page"]
             html = self.html_files.get(f"{name}.html")
             png = self.page_images.get(f"{name}.png")
-            if html is None or (png is not None and html < png):
+            if html is None or (png is not None and html < png
+                                and not _page_stage_matches(self.path, name, "rebuild", png)):
                 self.processing.add(name)
 
     def decision(self, page):

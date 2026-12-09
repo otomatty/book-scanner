@@ -5710,6 +5710,9 @@ def test_progress_issues_do_not_hide_old_refine_sidecar(tmp_path):
     assert stages_of(library.book_progress("one"), "0001")["refine"] == "done"
 
     put(path, "html", "0001.refine", 220, "json")
+    html = path / "html" / "0001.html"
+    html.write_text("<meta name='rebuild' content='haiku'>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 240, PROGRESS_BASE + 240))
     stages = stages_of(library.book_progress("one"), "0001")
     assert stages["rebuild"] == "done" and stages["refine"] == "stale"
 
@@ -5809,6 +5812,69 @@ def test_progress_direct_process_issues_require_fresh_log_entry(tmp_path, change
     extension = "jpg" if changed == "raw" else "html"
     put(path, changed, "0001", 300, extension)
     assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
+def test_progress_uses_newer_of_app_record_and_direct_process_record(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001", "0002"))
+    log = path / "logs" / "process.jsonl"
+    log.write_text(process_issues_line(260, ("0002",)) + "\n", encoding="utf-8")
+    old = datetime.fromtimestamp(PROGRESS_BASE + 50, timezone.utc).isoformat()
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": old}})
+    info = library.book_progress("one")
+    assert stages_of(info, "0001")["issues"] == "stale"
+    log.write_text(process_issues_line(260, ("0001",)) + "\n", encoding="utf-8")
+    info = library.book_progress("one")
+    assert stages_of(info, "0001")["issues"] == "done" and stages_of(info, "0001")["refine"] == "done"
+    assert stages_of(info, "0002")["issues"] == "waiting"
+
+
+def test_progress_direct_process_issues_compare_html_with_end_time(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    log = path / "logs" / "process.jsonl"
+    log.write_text(process_issues_line(260, ("0001",), elapsed=40) + "\n", encoding="utf-8")
+    put(path, "html", "0001", 280, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+    put(path, "html", "0001", 310, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+    put(path, "raw", "0001", 270, "jpg")
+    put(path, "html", "0001", 280, "html")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
+@pytest.mark.parametrize("haiku", (False, True))
+def test_progress_ignores_old_refine_sidecar_for_non_haiku_html(tmp_path, haiku):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    put(path, "html", "0001.refine", 100, "json")
+    html = path / "html" / "0001.html"
+    html.write_text("<meta name='rebuild' content='haiku'>" if haiku else "<p>画像のページ</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 250, PROGRESS_BASE + 250))
+    stages = stages_of(library.book_progress("one"), "0001")
+    if haiku:
+        assert stages["refine"] == "stale" and stages["issues"] == "stale"
+    else:
+        assert stages["refine"] == "done" and stages["issues"] == "done"
+        assert library.book_progress("one")["spreads"][0]["pages"][0]["stages"]["issues"] == "done"
+
+
+def test_book_pages_keep_reproduction_when_identical_png_is_rewritten(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path, no_process=True)
+    png = progress_page_inputs(path)
+    os.utime(png, (PROGRESS_BASE + 280, PROGRESS_BASE + 280))
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+
+    def first_page():
+        entries = json.loads(send("GET", "/api/book/pages?book=one")[2])["entries"]
+        return next(row for row in entries if row["type"] == "page" and row["page"] == "0001")
+
+    row = first_page()
+    assert not row["processing"] and row["html"].startswith("/book/one/html/0001.html?")
+    png.write_bytes(cv2.imencode(".png", np.full((8, 8, 3), 255, np.uint8))[1].tobytes())
+    os.utime(png, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    assert first_page()["processing"]
 
 
 def test_progress_retries_retake_until_issues_succeed_for_that_page(tmp_path, monkeypatch):
@@ -6049,10 +6115,12 @@ def process_line(time_text="2026-12-08T10:00:00+09:00", *, ok=True, argv=("--boo
         "steps": [{"step": name, "ok": True, "elapsed_s": sec} for name, sec in steps]}}, ensure_ascii=False)
 
 
-def process_issues_line(when, pages, *, ok=True):
+def process_issues_line(when, pages, *, ok=True, elapsed=None):
     recorded = datetime.fromtimestamp(PROGRESS_BASE + when, timezone(timedelta(hours=9))).isoformat()
     record = json.loads(process_line(recorded, ok=ok, pages=pages, steps=(("issues", 1),)))
     record["steps"] = {"issues": {"ok": ok, "pages": list(pages)}}
+    if elapsed is not None:
+        record["summary"]["elapsed_s"] = elapsed
     return json.dumps(record)
 
 
