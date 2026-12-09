@@ -890,6 +890,8 @@ function bookMedia(row) {
   const original = (row.view ?? detailUi.view) === "original" && (entry.image || entry.raw);
   const mode = entry.processing || !entry.html ? "processing" : original ? "original" : "reproduction";
   paper.dataset.mode = mode;
+  // ページ番号が未確定の撮影は、案内を残したまま元ページの画像を通常の大きさで出す。
+  paper.toggleAttribute("data-pending", Boolean(entry.number_pending));
   if (!row.near && !node.contains(document.activeElement)) return;
   const label = bookPageLabel(entry);
   const source = entry.image ?? entry.raw;

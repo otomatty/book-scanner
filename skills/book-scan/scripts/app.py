@@ -900,8 +900,13 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     # 開始時刻が raw 以降で、終わりの時刻が html 以降なら有効とし、2 つのうち新しい方を使う。
     logged = checked_pages.get(page)
     if logged is not None and html is not None:
-        started, finished = logged
-        if finished >= html and (raw is None or started >= raw) and (checked is None or started > checked):
+        started, finished, html_sha256 = logged
+        if html_sha256 is not None:
+            # 新しい記録は確認した html の識別を持つ。今の html と一致するときだけ有効（時刻は比べない）。
+            valid = _page_html_sha256(book_dir, page) == html_sha256
+        else:
+            valid = finished >= html
+        if valid and (raw is None or started >= raw) and (checked is None or started > checked):
             checked = started
     refine = sidecar
     if (sidecar is not None and html is not None and sidecar < html - REFINE_SLACK_NS
@@ -911,6 +916,24 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     if refine is None and checked is not None and (raw is None or checked >= raw):
         refine = html
     return {"correct": png, "ocr": layout, "rebuild": html, "refine": refine, "issues": checked}
+
+
+@lru_cache(maxsize=512)
+def _html_sha256(path, size, mtime_ns):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _page_html_sha256(book_dir, page):
+    """html 全体の sha256（確認一覧の成功の記録と比べる）。(パス, サイズ, mtime_ns) で使い回す。"""
+    path = book_dir / "html" / f"{page}.html"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _html_sha256(str(path), stat.st_size, stat.st_mtime_ns)
 
 
 @lru_cache(maxsize=512)
@@ -1006,16 +1029,53 @@ def _page_refine_matches(book_dir, page):
                                 str(sidecar_path), sidecar_stat.st_size, sidecar_stat.st_mtime_ns)
 
 
+def _stat_key(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+@lru_cache(maxsize=512)
+def _correct_reusable(book_dir, page, raw_key, pages_key, guides_key):
+    # 補正の依存は app.py が読み込み済みの correct。raw の中身とガイドが記録と一致すれば補正は再利用される。
+    try:
+        book = Path(book_dir)
+        stem = page[:4]
+        source = ocr.source_fingerprint(book / "raw" / f"{stem}.jpg")
+        if source["bytes"] != raw_key[0]:
+            return False
+        guide = correct.read_guides(book / "raw", []).get(stem)
+        metadata = read_json(book / "pages" / "pages.json", {})
+        return page in correct.existing_page_ids(stem, book / "pages", metadata.get(stem), source, guide)
+    except (OSError, ValueError, RecursionError, AssertionError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _page_correct_matches(book_dir, page):
+    """png が raw より古くても、raw の中身とガイドが補正の記録と一致するなら True。
+
+    correct は一致すれば png を書き換えずに成功するので、同じ中身で raw を保存し直しても時刻は古いまま。"""
+    raw_key = _stat_key(book_dir / "raw" / f"{page[:4]}.jpg")
+    if raw_key is None:
+        return False
+    return _correct_reusable(str(book_dir), page, raw_key, _stat_key(book_dir / "pages" / "pages.json"),
+                             _stat_key(book_dir / "raw" / "guides.json"))
+
+
 def _page_stage_states(book_dir, page, files, raw):
     """工程ごとの状態（done / waiting / stale）。
 
-    撮り直しで raw が新しければ stale。OCR と再現は時刻が古くても、入力が一致すれば done。"""
+    撮り直しで raw が新しければ stale。補正・OCR・再現は時刻が古くても、入力が一致すれば done。"""
     states = {}
     previous = None
     for key, _label in PROGRESS_STAGES:
         at = files[key]
         if key == "correct":
             state = "waiting" if at is None else "stale" if raw is not None and at < raw else "done"
+            if state == "stale" and _page_correct_matches(book_dir, page):
+                state = "done"
         elif key == "issues":
             state = "waiting" if at is None else "stale" if raw is not None and at < raw else "done"
             if state == "done" and states[previous] != "done":
@@ -1143,12 +1203,14 @@ def _process_issue_times(path, size, mtime_ns):
                     end = int(done_at.timestamp() * ISO_FIELDS_NS)
         except (TypeError, ValueError, OSError, OverflowError, AttributeError):
             continue
+        hashes = issues.get("html_sha256")
         for page in issues["pages"]:
             if isinstance(page, str) and PAGE_ID.fullmatch(page):
                 # 並行した実行では行が書かれた順と開始時刻の順が異なる。
                 # (開始, 終わり) のうち、終わりが新しい実行を残す。
                 if page not in checked or (end, stamp) > (checked[page][1], checked[page][0]):
-                    checked[page] = (stamp, end)
+                    digest = hashes.get(page) if isinstance(hashes, dict) else None
+                    checked[page] = (stamp, end, digest if isinstance(digest, str) and digest else None)
     return checked
 
 
@@ -2176,25 +2238,28 @@ class Book:
         entries = []
         last_pages = {row["shot"]: row["page"] for row in self.derived["pages"]}
         pending = {Path(name).stem for name in raw_files} - last_pages.keys()
-        available = pending | last_pages.keys()
-        pending_after = defaultdict(list)
-        for shot in sorted(pending):
-            anchor = self.captures.get(shot, {}).get("after")
-            pending_after[anchor if anchor in available else None].append(shot)
+        # 台帳にある未確定の撮影は、ページの行がなくても台帳の撮影順に、直前のページのある撮影の後ろへ置く。
+        # 台帳にない raw だけが末尾。
+        order = ledger.shot_order(self.captures)
+        placed = defaultdict(list)
+        current = None
+        for shot in order:
+            if shot in last_pages:
+                current = shot
+            elif shot in pending:
+                placed[current].append(shot)
+        placed["end"] = sorted(pending - set(order))
 
         def add_pending(anchor):
-            # 未確定の撮影を置き場所に指定した場合も、親から順に並べる。
-            stack = list(reversed(pending_after.get(anchor, ())))
-            while stack:
-                shot = stack.pop()
+            for shot in placed.get(anchor, ()):
                 entries.append({
                     "type": "page", "page": shot, "shot": shot, "side": "", "label": None, "inferred": False,
                     "html": None, "image": None, "raw": url("raw", f"{shot}.jpg", raw_files),
                     "processing": True, "review": False, "today": shot in shots, "number_pending": True,
                 })
-                stack.extend(reversed(pending_after.get(shot, ())))
 
         last = None
+        add_pending(None)
         for row in self.derived["pages"]:
             page, shot = row["page"], row["shot"]
             image = url("pages", f"{page}.png", self.page_images)
@@ -2211,7 +2276,7 @@ class Book:
                 add_pending(shot)
             if row["numbering"] == "arabic":
                 last = max(last or 0, row["number"])
-        add_pending(None)
+        add_pending("end")
         if last is not None and self.total and last < self.total:
             first = last + 1
             entries.append({"type": "rest", "label": (f"p.{first}〜{self.total}" if first < self.total else f"p.{first}"),
@@ -3909,12 +3974,15 @@ class App:
         raw_files = file_stamps(path / "raw", scan.SHOT_NAME)
         info = self._book_info(path, book, raw_files=raw_files)
         session = self.current_sessions.get(id)
+        entries = book.page_entries(session, info["last_read"], raw_files)
         return {
             "info": info,
             "map": book.page_map(session, has_shots=info["has_shots"]),
-            "entries": book.page_entries(session, info["last_read"], raw_files),
-            "counts": {"unread": info["unread"], "missing": info["missing"],
-                       "review": info["review"], "processing": info["processing_left"]},
+            "entries": entries,
+            # 本の中身の「処理中」は、台帳にない撮影も含めて返す項目から数える（本棚の件数は変えない）。
+            "counts": {"unread": info["unread"], "missing": info["missing"], "review": info["review"],
+                       "processing": sum(1 for entry in entries
+                                         if entry["type"] == "page" and entry["processing"])},
         }
 
     def _progress_book(self, id):

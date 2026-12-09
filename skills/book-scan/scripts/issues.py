@@ -217,6 +217,14 @@ def _page_issues(
     return items, info
 
 
+def _html_sha256(book: Path, page: str) -> str | None:
+    """確認する html 全体（補正を除く前）の sha256。読めなければ None。"""
+    try:
+        return hashlib.sha256((book / "html" / f"{page}.html").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _read_shots(path: Path, notes: list[str]) -> dict[str, dict]:
     shots = {}
     try:
@@ -406,7 +414,12 @@ def run(args: argparse.Namespace) -> int:
     shots = _read_shots(book / "scan_log.jsonl", notes)
     overflow_pages = _read_overflow_pages(book, args.pdf_name, notes)
     findings_by_page = {}
+    html_hashes = {}
     for page in sorted(selected):
+        # 確認の前に識別を取る。確認の途中で html が変わっても、記録は今の html と一致せず「済み」にならない。
+        digest = _html_sha256(book, page)
+        if digest is not None:
+            html_hashes[page] = digest
         items, info = _page_issues(
             book, page, args.min_confidence, overflow_pages.get(page),
         )
@@ -453,7 +466,7 @@ def run(args: argparse.Namespace) -> int:
     return cli.emit_summary(
         "issues", args.book, started, pages=sorted(selected),
         review_pages=[row["page"] for row in pages if row["items"]],
-        counts=counts, info_counts=info_counts, output=OUTPUT,
+        counts=counts, info_counts=info_counts, output=OUTPUT, html_sha256=html_hashes,
         ledger=ledger_summary, warnings=notes + ledger_summary["messages"],
     )
 

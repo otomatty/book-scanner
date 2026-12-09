@@ -675,9 +675,13 @@ def test_book_pages_http_includes_retakes_without_page_numbers(tmp_path, monkeyp
     send = app.make_server(library, 8767).send
     status, _, body = send("GET", "/api/book/pages?book=retaken")
     assert status == 200
-    entries = json.loads(body)["entries"]
+    payload = json.loads(body)
+    entries = payload["entries"]
     pages = {row["page"]: row for row in entries if row["type"] == "page"}
-    assert list(pages) == ["0001", "0002", "0003", "0005", "0004", "0006"]
+    # 台帳にある 0004 は台帳の撮影順（0003 の後ろ）に置き、台帳にない 0006 だけが末尾。
+    assert list(pages) == ["0001", "0002", "0003", "0004", "0005", "0006"]
+    # 本の中身の「処理中」の件数は、返す項目の処理中を数える（未確定の撮影を含む）。
+    assert payload["counts"]["processing"] == sum(row["processing"] for row in pages.values()) >= 3
     assert entries[-1]["type"] == "rest"
     for shot in ("0002", "0004", "0006"):
         row = pages[shot]
@@ -5778,7 +5782,9 @@ def test_progress_only_hashes_older_outputs_and_reuses_hashes(tmp_path, monkeypa
 
     raw = path / "raw" / "0001.jpg"
     os.utime(raw, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
-    assert stages_of(library.book_progress("one"), "0001")["ocr"] == "stale" and hashed == [png]
+    assert stages_of(library.book_progress("one"), "0001")["ocr"] == "stale"
+    # raw が新しい補正だけ、raw の中身を確かめる（補正が再利用されるか）。OCR 側の確認は増えない。
+    assert hashed == [png, raw]
     assert len(hashed_layouts) == 1
 
 
@@ -5994,6 +6000,68 @@ def test_book_pages_keep_reproduction_when_identical_png_is_rewritten(tmp_path, 
     png.write_bytes(cv2.imencode(".png", np.full((8, 8, 3), 255, np.uint8))[1].tobytes())
     os.utime(png, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
     assert first_page()["processing"]
+
+
+def issues_line_with_hash(path, when, shots_pages, *, finished=None):
+    """html の sha256 を持つ確認一覧の成功の記録（新しい形式）。"""
+    import hashlib
+
+    line = json.loads(process_issues_line(when, shots_pages, finished=finished))
+    line["steps"]["issues"]["html_sha256"] = {
+        page: hashlib.sha256((path / "html" / f"{page}.html").read_bytes()).hexdigest() for page in shots_pages
+    }
+    return json.dumps(line)
+
+
+def test_progress_issues_success_is_tied_to_the_html_that_was_read(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    html = path / "html" / "0001.html"
+    html.write_text("<p>確認した html</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 250, PROGRESS_BASE + 250))
+    log = path / "logs" / "process.jsonl"
+    # 実行 A の終わり（Markdown のあと）は、別の直接実行 B が html を作り直した時刻より後。
+    log.write_text(issues_line_with_hash(path, 240, ("0001",), finished=400) + "\n", encoding="utf-8")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+
+    # B が html を作り直して確認一覧の前で止まった。A の範囲に入るが、読んだ html とは違うので済みにしない。
+    html.write_text("<p>作り直した html</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "waiting"
+
+    # 識別のない古い記録は、今までどおり時刻で比べる。
+    log.write_text(process_issues_line(240, ("0001",), finished=400) + "\n", encoding="utf-8")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+
+
+def test_progress_correct_is_done_when_raw_is_resaved_with_same_content(tmp_path):
+    from correct import CROP_VERSION
+
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    raw = path / "raw" / "0001.jpg"
+    png = path / "pages" / "0001.png"
+    put(path, "pages", "0001", 200)
+    stem = "0001"
+    source = app.ocr.source_fingerprint(raw)
+    app.write_json(path / "pages" / "pages.json", {stem: {
+        "complete": True, "source": source, "crop_version": CROP_VERSION, "guide": None, "pages": [{"id": stem}],
+    }})
+    os.utime(raw, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    assert stages_of(library.book_progress("one"), "0001")["correct"] == "done"
+
+    # ガイドが記録と違えば補正は作り直されるので、今までどおり stale。
+    app.write_json(path / "raw" / "guides.json", {"0001": 0.5})
+    os.utime(path / "raw" / "guides.json", (PROGRESS_BASE + 301, PROGRESS_BASE + 301))
+    assert stages_of(library.book_progress("one"), "0001")["correct"] == "stale"
+    (path / "raw" / "guides.json").unlink()
+    assert stages_of(library.book_progress("one"), "0001")["correct"] == "done"
+
+    # raw の中身が違えば stale。
+    raw.write_bytes(raw.read_bytes() + b"x")
+    os.utime(raw, (PROGRESS_BASE + 302, PROGRESS_BASE + 302))
+    assert stages_of(library.book_progress("one"), "0001")["correct"] == "stale"
+    assert png.is_file()
 
 
 def test_progress_retries_retake_until_issues_succeed_for_that_page(tmp_path, monkeypatch):
