@@ -6034,6 +6034,26 @@ def test_progress_issues_success_is_tied_to_the_html_that_was_read(tmp_path):
     assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
 
 
+def test_progress_hashed_log_record_overrides_app_record(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    finish_progress_pages(path, ("0001",))
+    html = path / "html" / "0001.html"
+    html.write_text("<p>確認した html</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 250, PROGRESS_BASE + 250))
+    stamp = lambda when: datetime.fromtimestamp(PROGRESS_BASE + when, timezone.utc).isoformat()
+    # 新しい形式のアプリの記録（終わりが html より後）。
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": {"start": stamp(240), "end": stamp(400)}}})
+    log = path / "logs" / "process.jsonl"
+    log.write_text(issues_line_with_hash(path, 240, ("0001",), finished=400) + "\n", encoding="utf-8")
+    assert stages_of(library.book_progress("one"), "0001")["issues"] == "done"
+
+    # A の処理中に直接実行 B が html を作り直した。アプリの記録は html より後でも、ハッシュが不一致なら済みにしない。
+    html.write_text("<p>作り直した html</p>", encoding="utf-8")
+    os.utime(html, (PROGRESS_BASE + 300, PROGRESS_BASE + 300))
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": {"start": stamp(240), "end": stamp(400)}}})
+    assert stages_of(library.book_progress("one"), "0001")["issues"] != "done"
+
+
 def test_progress_correct_is_done_when_raw_is_resaved_with_same_content(tmp_path):
     from correct import CROP_VERSION
 

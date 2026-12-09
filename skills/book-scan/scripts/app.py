@@ -902,12 +902,20 @@ def _page_stage_files(book_dir, page, issued, raw, checked_pages):
     if logged is not None and html is not None:
         started, finished, html_sha256 = logged
         if html_sha256 is not None:
-            # 新しい記録は確認した html の識別を持つ。今の html と一致するときだけ有効（時刻は比べない）。
-            valid = _page_html_sha256(book_dir, page) == html_sha256
+            # 新しい記録は確認した html の識別を持つ。アプリの処理も process.py を通るので、
+            # このページの記録がハッシュを持つなら、それだけで決める。
+            # 一致すれば有効（時刻は比べない）。不一致なら、確認一覧のあとで html が変わったので、
+            # アプリの記録（終わりの時刻が html より前に見える）も使わず、済みにしない。
+            # ハッシュのない古いログは時刻でしか判断できず、直接実行の作り直しを見分けられない制約がある。
+            if _page_html_sha256(book_dir, page) == html_sha256:
+                if (raw is None or started >= raw) and (checked is None or started > checked):
+                    checked = started
+            else:
+                checked = None
         else:
             valid = finished >= html
-        if valid and (raw is None or started >= raw) and (checked is None or started > checked):
-            checked = started
+            if valid and (raw is None or started >= raw) and (checked is None or started > checked):
+                checked = started
     refine = sidecar
     if (sidecar is not None and html is not None and sidecar < html - REFINE_SLACK_NS
             and not _page_is_haiku_html(book_dir / "html" / f"{page}.html")):
