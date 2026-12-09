@@ -42,7 +42,6 @@ let currentKey = "";
 let active = null;
 let data = null;
 let dataKey = "";
-let selected = null;
 let timer;
 let controlsTimer;
 let quitTimer;
@@ -60,6 +59,8 @@ let noteTimer;
 let capture = null;
 let captureIntent = false;
 let returnTimer;
+let progressUi;
+let progressTicker;
 
 class RequestError extends Error {
   constructor(message, status) {
@@ -166,10 +167,6 @@ function processingNote(processing) {
   }
   if (processing.last_error) return `<p class="processing-note">処理が止まりました: ${escape(processing.last_error)}</p>`;
   return "";
-}
-
-function readButton(item) {
-  return button("read", item.has_shots ? "続きを読む" : "読み始める", "primary", item.id);
 }
 
 const fileSize = bytes => {
@@ -320,29 +317,37 @@ function showToast(text, undo = null, title = "") {
   toastTimer = setTimeout(() => { toast = null; drawToast(); }, 9000);
 }
 
-// 本の詳細（8-64）
-let detailUi = { face: "front", editing: false };
+// 本の情報
+let detailUi;
 
-function detailView(item) {
-  const weak = key => item.uncertain?.includes(key);
-  const mark = key => weak(key) ? ' <small class="weak-note">確認してください</small>' : "";
-  const id = encodeURIComponent(item.id);
+function bookInfoCover(item) {
   const front = item.covers?.front;
   const back = item.covers?.back;
   const face = detailUi.face === "back"
     ? (back ? coverBox(item, `${back}&size=640`, "big", `${item.title}の裏表紙`)
       : '<span class="cv big empty-cv"><span>裏表紙の画像がありません</span></span>')
     : coverBox(item, front && `${front}&size=640`, "big", `${item.title}の表紙`);
+  return `<div class="d-face">${face}</div>
+    <div class="seg" role="group" aria-label="表紙と裏表紙">
+      ${button("face", "表紙", "", "", `data-index="front" aria-pressed="${detailUi.face === "front"}"`)}
+      ${button("face", "裏表紙", "", "", `data-index="back" aria-pressed="${detailUi.face === "back"}"`)}
+    </div>`;
+}
+
+function bookInfo(item) {
+  const weak = key => item.uncertain?.includes(key);
+  const mark = key => weak(key) ? ' <small class="weak-note">確認してください</small>' : "";
+  const id = encodeURIComponent(item.id);
   const titleBlock = detailUi.editing
     ? `<form class="edit-grid" data-form="edit">
-        <label>書名<input name="title" value="${escape(item.title)}" maxlength="200" required autofocus></label>
+        <label>書名<input name="title" value="${escape(item.title)}" maxlength="200" required></label>
         <label>著者<input name="author" value="${escape(item.author ?? "")}" maxlength="200"></label>
         <label>出版社<input name="publisher" value="${escape(item.publisher ?? "")}" maxlength="200"></label>
         <label>総ページ数<input name="total_pages" type="number" min="1" step="1" value="${escape(item.total_pages ?? "")}"></label>
         <div class="form-error" role="status"></div>
         <div class="actions"><button type="submit" class="primary" aria-label="保存する">保存する</button>${button("cancel-edit", "やめる")}</div>
       </form>`
-    : `<div><h1 class="d-title ${weak("title") ? "weak" : ""}">${escape(item.title)}</h1>${mark("title")}
+    : `<div><h3 class="d-title ${weak("title") ? "weak" : ""}">${escape(item.title)}</h3>${mark("title")}
         <p class="d-author ${weak("author") ? "weak" : ""}">${escape(item.author || "著者の記録なし")}</p>${mark("author")}</div>`;
   const progress = item.total_pages
     ? `<div class="progress-line"><strong>${item.pages} / ${item.total_pages} ページ</strong><span>${item.percent}%</span></div>
@@ -366,13 +371,7 @@ function detailView(item) {
   const papers = item.papers.map(paper => `<option value="${escape(paper)}"${paper === item.paper ? " selected" : ""}>${escape(paper === "B5" ? "B5（JIS）" : paper)}</option>`).join("");
   const reason = item.deletable ? ""
     : `<p class="reason" id="delete-reason">削除できません: ${escape(item.delete_reason ?? "いまは操作できません")}。終わってから削除してください。</p>`;
-  return frame(`<section class="detail">
-    <div class="d-cover">
-      <div class="d-face">${face}</div>
-      <div class="seg" role="group" aria-label="表紙と裏表紙">
-        ${button("face", "表紙", "", "", `data-index="front" aria-pressed="${detailUi.face === "front"}"`)}${button("face", "裏表紙", "", "", `data-index="back" aria-pressed="${detailUi.face === "back"}"`)}
-      </div>
-    </div>
+  return `<div class="d-cover">${bookInfoCover(item)}</div>
     <div class="d-main">
       ${titleBlock}
       <dl class="meta">
@@ -380,7 +379,14 @@ function detailView(item) {
         <div><dt>ISBN</dt><dd>${escape(item.isbn || "—")}</dd></div>
         <div><dt>総ページ数</dt><dd>${item.total_pages ?? "—"}</dd></div>
         <div><dt>登録日</dt><dd>${dateLabel(item.created_at, true)}</dd></div>
+        <div><dt>本の ID</dt><dd>${escape(item.id)} ${item.renamable
+          ? button("edit-book-id", "ID を変更する", "plain small", "", `aria-expanded="${detailUi.renaming}"`) : ""}</dd></div>
       </dl>
+      ${detailUi.renaming ? `<form class="inline-edit" data-form="rename-book">
+        <label>新しい ID<input name="new_id" value="${escape(item.id)}" required pattern="[A-Za-z0-9_\\-]+"></label>
+        <div class="form-error" role="status"></div>
+        <div class="actions"><button type="submit" class="primary">保存する</button>${button("edit-book-id", "やめる")}</div>
+      </form>` : ""}
       <section class="status" aria-label="読書の状態"><h2>読書の状態</h2>
         ${progress}
         <dl class="counts">${counts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
@@ -388,10 +394,7 @@ function detailView(item) {
       </section>
       ${notices.join("")}
       <div class="actions main-actions">
-        ${button("read", item.has_shots ? "続きを読む" : "読み始める", "primary big-button", item.id)}
-        ${link(hash("book", item.id), "1 冊の全体", "button")}
-        ${item.review >= 1 ? link(hash("review", item.id), `確認が必要なページ（${item.review}）`, "button")
-    : button("none", "確認が必要なページ（0）", "plain", "", "disabled")}
+        ${link(hash("progress", item.id), "処理の進み具合", "button plain")}
         ${item.unclosed ? link(hash("close", item.id, item.unclosed.session), "読み終えの画面を開く", "button plain unclosed") : ""}
       </div>
       <section class="files" aria-label="書き出したファイル"><h2>書き出したファイル</h2>
@@ -404,9 +407,7 @@ function detailView(item) {
       <div class="danger-zone">
         ${button("ask-delete", "この本を削除する…", "danger", item.id, item.deletable ? "" : 'disabled aria-describedby="delete-reason"')}${reason}
       </div>
-    </div>
-    ${deleteDialog(item)}
-  </section>`);
+    </div>`;
 }
 
 function deleteDialog(item) {
@@ -434,7 +435,7 @@ function updateDeleteDialog() {
   submit.textContent = permanent ? "完全に削除する" : "ごみ箱に移す";
   submit.setAttribute("aria-label", submit.textContent);
   submit.classList.toggle("danger-solid", permanent);
-  submit.disabled = permanent && form.elements.confirm_title.value.trim() !== data.title;
+  submit.disabled = permanent && form.elements.confirm_title.value.trim() !== data.info.title;
 }
 
 function fillButton(book, after, before) {
@@ -451,7 +452,7 @@ function closeView(item) {
     : "<strong>なし</strong>";
   return frame(`<section class="close-page">
     ${heading("今日はここまで", `${dateLabel(item.started_at, true)} <span class="divider">／</span> ${escape(item.title)}`,
-      link(hash("book", item.book), "1 冊の全体", "button plain"))}
+      link(hash("detail", item.book), "本の中身", "button plain"))}
     <div class="day-stats">
       <div><span>今日読んだ範囲</span><strong>${escape(item.range || "番号の記録なし")}</strong></div>
       <div><span>読書時間</span><strong>${item.minutes == null ? "—" : `${item.minutes} <small>分</small>`}</strong></div>
@@ -462,70 +463,638 @@ function closeView(item) {
       <div class="close-row"><h2>未読</h2><div><strong>${escape(item.skipped.join("、") || "なし")}</strong><p>拾い読みで飛ばした範囲。読んだときに撮れる</p></div></div>
       <div class="close-row"><h2>確認が必要</h2><div><strong>${item.review} ページ</strong><p>後で確認できる</p>
         ${item.review >= 1 ? link(hash("review", item.book), "今確認する", "button plain") : ""}</div></div>
-      <div class="close-row"><h2>処理の残り</h2><div><strong>${item.processing_left} ページ</strong>${processingNote(item.processing)}</div></div>
+      <div class="close-row"><h2>処理の残り</h2><div><strong>${item.processing_left} ページ</strong>${processingNote(item.processing)}
+        ${link(hash("progress", item.book), "処理の進み具合", "button plain")}</div></div>
     </div>
     <footer class="close-footer"><div><b>エージェントへの要約</b><p>${escape(item.summary)}</p></div>
       ${button("close", "本を閉じる", "primary", item.book)}</footer>
   </section>`);
 }
 
-function cellLabel(cell) {
-  return `p.${cell.label} ${states[cell.state]}${cell.inferred ? "（推定）" : ""}${cell.duplicate ? "（重複）" : ""}`;
+const bookNarrow = matchMedia("(max-width: 840px)");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const bookMarks = { read: "✓", today: "●", unread: "−", gap: "!", review: "?", processing: "◐", bookmark: "▾" };
+const bookMark = state => `<span class="book-mark state-${state}" aria-hidden="true">${bookMarks[state]}</span>`;
+const bookPageLabel = entry => entry.label == null ? entry.page : `p.${entry.label}`;
+const progressLink = item => hash("progress", item.id);
+
+const progressStates = {
+  off: ["－", "処理しない"], failed: ["!", "止まりました"], running: ["◐", "処理中"],
+  finalize_pending: ["…", "仕上げ待ち"], waiting: ["…", "待ち"], done: ["✓", "すべて済み"],
+};
+const progressMarks = {
+  done: ["✓", "済み"], running: ["◐", "処理中"], waiting: ["・", "待ち"],
+  failed: ["!", "止まった"], stale: ["↻", "撮り直し後で古い"],
+};
+const progressFilters = { open: "済んでいないものだけ", all: "すべて", failed: "止まったもの" };
+const progressShortNames = { refine: "見た目", issues: "確認", markdown: "MD" };
+const progressStepName = step => Object.hasOwn(stepNames, step) ? stepNames[step] : step || "準備";
+const progressSide = { L: "左ページ", R: "右ページ", "": "左右未判定" };
+const progressTime = new Intl.DateTimeFormat("ja-JP", {
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+function progressDate(value) {
+  const date = new Date(value);
+  if (!value || !Number.isFinite(date.getTime())) return "—";
+  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${progressTime.format(date)}`;
 }
 
-function mapView(item) {
-  const legend = [...Object.entries(states), ["estimated", "推定（番号なし）"], ["duplicate", "重複"]]
-    .map(([key, label]) => `<span><i class="${key}" aria-hidden="true"></i>${label}</span>`).join("");
-  let offset = 0;
-  const bands = item.bands.map(band => {
-    const first = offset;
-    const cells = band.cells.map(cell => {
-      const index = offset++;
-      const css = `map-cell ${cell.state}${cell.current ? " current" : ""}${cell.inferred ? " estimated" : ""}${cell.duplicate ? " duplicate" : ""}`;
-      return `<button type="button" class="${css}" data-action="page" data-index="${index}"
-        aria-pressed="${selected === index}" tabindex="${selected === index || (index === first && selected >= first + band.cells.length)
-        || (index === first && selected < first) ? 0 : -1}"
-        title="${escape(cellLabel(cell))}" aria-label="${escape(cellLabel(cell))}">${escape(cell.label)}</button>`;
-    });
-    return `<div class="chapter"><h2>${escape(band.title)}</h2><div class="ribbon" role="group" aria-label="${escape(band.title)}">${cells.join("")}</div></div>`;
+function progressDuration(seconds) {
+  if (seconds == null) return "—";
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  const remainder = whole % 60;
+  if (!minutes) return `${remainder} 秒`;
+  return `${minutes} 分${remainder ? ` ${remainder} 秒` : ""}`;
+}
+
+// 撮影番号は連続するものをまとめ、ページ番号は台帳の表示を使う。
+function progressShotText(shots, byShot) {
+  const groups = [];
+  for (const shot of [...shots].sort()) {
+    const last = groups.at(-1);
+    if (last && Number(last.at(-1)) + 1 === Number(shot)) last.push(shot);
+    else groups.push([shot]);
+  }
+  return groups.map(group => {
+    const shotRange = group.length === 1 ? group[0] : `${group[0]}〜${group.at(-1)}`;
+    const labels = group.map(shot => byShot.get(shot)?.label);
+    const pages = labels.map(label => /^p\.(\d+)(?:〜(?:p\.)?(\d+))?$/.exec(label));
+    const contiguous = pages.every((page, i) => page && (!i || Number(page[1]) === Number(pages[i - 1][2] ?? pages[i - 1][1]) + 1));
+    const pageRange = group.length > 1 && contiguous
+      ? `p.${pages[0][1]}〜${pages.at(-1)[2] ?? pages.at(-1)[1]}`
+      : labels.filter(Boolean).join("・");
+    return pageRange ? `${shotRange}（${pageRange}）` : shotRange;
+  }).join("・");
+}
+
+function progressRetry(item, label, index) {
+  const reasonId = `progress-retry-${index}`;
+  return `<div class="progress-retry">
+    ${button("progress-retry", label, "primary", item.book,
+    `data-index="${index}"${item.can_retry ? "" : ` disabled aria-describedby="${reasonId}"`}`)}
+    ${!item.can_retry ? `<p id="${reasonId}" class="reason">${escape(item.retry_reason)}</p>` : ""}
+  </div>`;
+}
+
+function progressNow(item, byShot) {
+  const { now } = item;
+  if (item.no_process) {
+    return `<p class="progress-note"><strong>この起動では裏の処理をしません。</strong>アプリを <code>--no-process</code> で起動したため、撮れた見開きは待ったまま。処理するには、このオプションを付けずに起動し直す。</p>`;
+  }
+  if (!now) {
+    const pending = item.state === "finalize_pending" ? "仕上げの順番を待っている。" : "";
+    return `<p class="progress-note">いま処理しているものはありません。${pending}</p>`;
+  }
+  const index = now.steps.indexOf(now.step);
+  const steps = now.steps.map((step, i) => {
+    const state = i < index ? "done" : i === index ? "running" : "waiting";
+    const [mark, status] = { done: ["✓", "済み"], running: ["◐", "いま"], waiting: ["", "まだ"] }[state];
+    return `<li class="progress-step is-${state}"${i === index ? ' aria-current="step"' : ""}>
+      <span class="progress-step-mark" aria-hidden="true">${mark}</span><b>${escape(progressStepName(step))}</b>
+      <span>${status}</span>${i === index ? "<small data-progress-elapsed hidden></small>" : ""}</li>`;
   }).join("");
-  return frame(`<section class="ledger">
-    ${heading("1 冊の全体", escape(item.title) + (item.total_pages ? ` <span class="divider">／</span> 全 ${item.total_pages} ページ` : ""), readButton(item))}
-    <div class="legend" aria-label="凡例">${legend}</div>
-    <div class="ledger-map">${bands}${item.unnumbered ? `<p class="unnumbered">番号のないページ ${item.unnumbered}</p>` : ""}</div>
-    <div class="page-detail" role="status"></div>
-  </section>`);
+  const target = now.kind === "finalize"
+    ? `本全体（${escape(item.total_pages)} ページ）` : `撮影 ${escape(progressShotText(now.shots, byShot))}`;
+  return `<ol class="progress-steps" aria-label="工程">${steps}</ol>
+    <p class="progress-now-line">${index === -1 ? "準備しています" :
+    `${escape(progressStepName(now.step))}${now.kind === "finalize" && ["export", "markdown"].includes(now.step) ? "を作っています" : "をしています"}`}<span data-progress-elapsed="parenthesized" hidden></span></p>
+    <p class="progress-now-meta"><span>対象: ${target}</span><span data-progress-eta hidden></span></p>`;
 }
 
-function selectPage(index, focus = false) {
-  const cells = data.bands.flatMap(band => band.cells);
-  const cell = cells[index];
-  if (!cell) return;
-  selected = index;
-  const target = document.querySelector(`.map-cell[data-index="${index}"]`);
-  for (const row of document.querySelectorAll(".ribbon")) {
-    const buttons = [...row.querySelectorAll(".map-cell")];
-    const tab = row.contains(target) ? target : buttons[0];
-    for (const control of buttons) {
-      control.tabIndex = control === tab ? 0 : -1;
-      control.setAttribute("aria-pressed", String(control === target));
+function progressQueue(item, byShot) {
+  const tags = shots => shots.length
+    ? `<ul class="progress-tags">${shots.map(shot => {
+      const spread = byShot.get(shot);
+      const stale = spread?.pages.some(page => Object.values(page.stages).includes("stale"));
+      return `<li${stale ? ' class="is-stale"' : ""}><b>${escape(shot)}</b> ${escape(spread?.label)}${stale ? " <em>撮り直し</em>" : ""}</li>`;
+    }).join("")}</ul>` : '<p class="muted">ありません</p>';
+  return `<div class="progress-queue-row"><h3>待ち行列</h3>${tags(item.queued)}</div>
+    ${item.interrupted.length ? `<div class="progress-queue-row">
+      <h3>前回の残り（アプリを閉じたとき処理が終わっていなかった分）</h3>
+      <div>${tags(item.interrupted)}${progressRetry(item, "処理する", "interrupted")}</div></div>` : ""}`;
+}
+
+function progressFinish(final) {
+  const status = {
+    none: "本を閉じると作ります。",
+    pending: "待ち。",
+    running: final.step ? `作成中（${escape(progressStepName(final.step))}）。` : "作成中。",
+    done: `済み ${escape(progressDate(final.at))}・${escape(final.paper)}`,
+    failed: "止まりました。",
+  }[final.state];
+  const links = final.state === "done"
+    ? `<span class="progress-files">${[[final.pdf, "PDF"], [final.markdown, "Markdown"]].map(([url, label]) => url
+      ? `<a href="${escape(url)}" target="_blank" rel="noopener">${label} を開く</a>` : "").join("")}</span>` : "";
+  return `<p class="progress-finish-line"><span>${status}</span>${links}</p>`;
+}
+
+function progressMark(state, label = "") {
+  const [mark, text] = progressMarks[state];
+  const title = escape(`${label}: ${text}`);
+  return `<span class="progress-mark is-${state}" ${label ? `role="img" aria-label="${title}" title="${title}"` : 'aria-hidden="true"'}>${mark}</span>`;
+}
+
+function progressSpreadSummary(spread, stages) {
+  for (const state of ["failed", "running"]) {
+    const stage = stages.find(({ key }) => spread.pages.some(page => page.stages[key] === state));
+    if (stage) return `${progressMarks[state][1]}（${stage.label}）`;
+  }
+  const states = spread.pages.flatMap(page => Object.values(page.stages));
+  if (states.every(state => state === "done")) return "済み";
+  return states.includes("stale") ? progressMarks.stale[1] : progressMarks.waiting[1];
+}
+
+function progressSpreadDetail(spread, item) {
+  if (!spread) return '<div id="progress-spread-detail" hidden></div>';
+  const rows = item.stages.map(({ key, label }) =>
+    `<tr><th scope="row">${escape(label)}</th>${spread.pages.map(page => {
+      const state = page.stages[key];
+      return `<td>${progressMark(state)} ${progressMarks[state][1]}
+        <small>${escape(progressDate(page.updated[key]))}</small></td>`;
+    }).join("")}</tr>`).join("");
+  const error = item.error?.shots.includes(spread.shot)
+    ? `<p class="progress-reason"><b>止まった理由</b> ${escape(item.error.message)}</p>` : "";
+  return `<div class="progress-spread-detail" id="progress-spread-detail" role="region" aria-label="撮影 ${escape(spread.shot)} の詳しい状態">
+    <div class="progress-section-head"><strong>撮影 ${escape(spread.shot)}${spread.label ? `（${escape(spread.label)}）` : ""}</strong>
+      ${button("progress-close-spread", "閉じる", "plain")}</div>
+    <table><thead><tr><th scope="col">工程</th>${spread.pages.map(page =>
+      `<th scope="col">${escape(progressSide[page.side])}${page.label ? ` ${pageLabel(page.label)}` : ""}（状態・更新時刻）</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody></table>${error}</div>`;
+}
+
+function progressPages(item, byShot) {
+  const { filter, selected } = progressUi;
+  const bars = item.stages.map(({ key, label }) => {
+    const count = escape(item.counts[key]);
+    const total = escape(item.total_pages);
+    return `<li><span>${escape(label)}</span><b>${count} / ${total}</b>
+      <progress value="${count}" max="${escape(item.total_pages || 1)}" aria-label="${escape(label)} ${count} / ${total}"></progress></li>`;
+  }).join("");
+  const filters = Object.entries(progressFilters).map(([value, label]) =>
+    button("progress-filter", label, "progress-chip", "", `data-index="${value}" aria-pressed="${value === filter}"`)).join("");
+  const marks = page => page ? `<span class="progress-marks">${item.stages.map(({ key, label }) =>
+    progressMark(page.stages[key], label)).join("")}</span>` : "—";
+  const head = `<span class="progress-marks progress-marks-head" aria-hidden="true">${item.stages.map(({ key, label }) =>
+    `<span>${escape(progressShortNames[key] ?? label)}</span>`).join("")}</span>`;
+  const rows = item.spreads.filter(spread => {
+    if (filter === "all") return true;
+    return spread.pages.some(page => Object.values(page.stages).some(state =>
+      filter === "failed" ? state === "failed" : state !== "done"));
+  }).map(spread => {
+    const open = selected === spread.shot;
+    const unassigned = spread.pages.find(page => page.side === "");
+    const pages = ["L", "R"].map(side => `<td>${marks(spread.pages.find(page => page.side === side))}</td>`).join("");
+    return `<tr${open ? ' class="is-selected"' : ""}>
+      <th scope="row">${button("progress-spread", spread.shot, "progress-row-button", "",
+      `data-index="${escape(spread.shot)}" aria-expanded="${open}" aria-controls="progress-spread-detail"`)}</th>
+      <td>${spread.inferred ? `<em>${escape(spread.label)}</em> <span class="progress-estimate">推定</span>` : escape(spread.label ?? "—")}</td>
+      ${unassigned ? `<td colspan="2">${marks(unassigned)} <small>左右未判定</small></td>` : pages}
+      <td>${escape(progressSpreadSummary(spread, item.stages))}</td></tr>`;
+  }).join("");
+  const table = rows ? `<div class="progress-table-scroll" role="region" aria-label="見開きの一覧" tabindex="0">
+    <table><caption class="sr">本の順の見開きと、左右のページの工程ごとの状態</caption>
+      <thead><tr><th scope="col">撮影</th><th scope="col">ページ</th><th scope="col">左ページ${head}</th>
+        <th scope="col">右ページ${head}</th><th scope="col">状態</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<p class="progress-note">${filter === "failed" ? "止まったものはありません。" : "すべて済んでいます。"}</p>`;
+  return `<section class="progress-section" aria-labelledby="progress-pages">
+    <div class="progress-section-head"><h2 id="progress-pages">ページごとの進み具合</h2>
+      <div class="progress-chips" role="group" aria-label="絞り込み">${filters}</div></div>
+    <ul class="progress-bars" aria-label="工程ごとの集計">${bars}</ul>
+    <div class="legend" aria-label="印の意味">${Object.entries(progressMarks).map(([state, [, label]]) =>
+    `<span>${progressMark(state)}${label}</span>`).join("")}</div>
+    ${table}${progressSpreadDetail(byShot.get(selected), item)}</section>`;
+}
+
+function progressHistory(entries) {
+  const legend = Object.entries(stepNames).map(([key, label]) =>
+    `<span><i class="progress-segment segment-${key}" aria-hidden="true"></i>${escape(label)}</span>`).join("");
+  const occurrences = new Map();
+  const rows = entries.map(entry => {
+    const time = progressDate(entry.time);
+    const kind = entry.kind === "finalize" ? "仕上げ" : `見開き ${entry.spreads} 件`;
+    const result = entry.ok ? "✓ 済み" : `! 止まった${entry.stopped_at ? `（${progressStepName(entry.stopped_at)}）` : ""}`;
+    const cost = entry.cost_usd ? `$${entry.cost_usd.toFixed(3)}` : "—";
+    const stepTime = row => `${progressStepName(row.step)} ${progressDuration(row.elapsed_s)}`;
+    const segments = entry.steps.filter(row => row.elapsed_s > 0).map(row => {
+      const color = Object.hasOwn(stepNames, row.step) ? ` segment-${row.step}` : "";
+      return `<span class="progress-segment${color}" data-progress-seconds="${escape(row.elapsed_s)}" title="${escape(stepTime(row))}">
+        ${escape(progressShortNames[row.step] ?? progressStepName(row.step))}</span>`;
+    }).join("");
+    const breakdown = entry.steps.map(stepTime).join("、") || "記録なし";
+    const fields = `<span>${escape(time)}</span><span>${escape(kind)}</span><span class="progress-result">${escape(result)}</span>
+      <span>${progressDuration(entry.elapsed_s)}</span><span>${escape(cost)}</span>
+      <span class="progress-stack" role="img" aria-label="工程ごとの所要時間: ${escape(breakdown)}">${segments}</span>`;
+    if (entry.ok) return `<li><div class="progress-history-row">${fields}</div></li>`;
+    const record = JSON.stringify(entry);
+    const occurrence = occurrences.get(record) ?? 0;
+    occurrences.set(record, occurrence + 1);
+    const key = `${occurrence}:${record}`;
+    const open = progressUi.openHistory.has(key);
+    return `<li><button type="button" class="progress-history-row" data-action="progress-history" data-index="${escape(key)}"
+      aria-expanded="${open}" aria-label="${escape(`${time}、${kind}、${result}、${progressDuration(entry.elapsed_s)}、費用 ${cost}。工程ごとの所要時間: ${breakdown}。理由を${open ? "閉じる" : "開く"}`)}">${fields}</button>
+      ${open ? `<p class="progress-reason">${escape(entry.error)}</p>` : ""}</li>`;
+  }).join("");
+  return `<section class="progress-section" aria-labelledby="progress-history"><h2 id="progress-history">これまでの実行</h2>
+    ${rows ? `<div class="legend" aria-label="工程の色">${legend}</div><ol class="progress-history">${rows}</ol>
+      <p class="progress-history-note">記録は <code>logs/process.jsonl</code>。新しい順に最大 10 件。費用は Haiku を呼んだ分。</p>`
+    : '<p class="progress-note">実行の記録はありません。</p>'}</section>`;
+}
+
+function progressView(item) {
+  const byShot = new Map(item.spreads.map(spread => [spread.shot, spread]));
+  const [mark, status] = progressStates[item.state];
+  const error = item.state === "failed" && item.error ? `<section class="progress-banner" aria-label="止まった処理">
+    <div><strong>${escape(progressStepName(item.error.step))}で止まりました: ${escape(item.error.message)}</strong>
+      <p>止まった理由を確かめてから、もう一度処理する。</p></div>
+    ${progressRetry(item, "もう一度処理する", "error")}</section>` : "";
+  return `<main class="frame progress-scene">
+    <header class="heading progress-heading"><div>${link(hash("detail", item.book), "← 本", "button plain")}
+      <h1>${escape(item.title)} <span>処理の進み具合</span></h1></div>
+      <span class="progress-state is-${escape(item.state)}"><span aria-hidden="true">${mark}</span> ${status}</span></header>
+    ${error}
+    <section class="progress-section" aria-labelledby="progress-now"><h2 id="progress-now">いまの処理</h2>${progressNow(item, byShot)}</section>
+    <section class="progress-section" aria-labelledby="progress-queue"><h2 id="progress-queue">待っている撮影</h2>${progressQueue(item, byShot)}</section>
+    <section class="progress-section" aria-labelledby="progress-finish"><h2 id="progress-finish">仕上げ（PDF と Markdown）</h2>${progressFinish(item.finalize)}</section>
+    ${progressPages(item, byShot)}${progressHistory(item.history)}</main>`;
+}
+
+function updateProgressClock() {
+  const elapsed = data?.now?.step_elapsed_s;
+  const text = elapsed == null ? "" : progressDuration(elapsed + (performance.now() - progressUi.receivedAt) / 1000);
+  for (const clock of app.querySelectorAll("[data-progress-elapsed]")) {
+    clock.hidden = elapsed == null;
+    clock.textContent = clock.dataset.progressElapsed === "parenthesized" && text ? `（${text}）` : text;
+  }
+}
+
+function updateProgressTiming() {
+  updateProgressClock();
+  const target = app.querySelector("[data-progress-eta]");
+  if (!target) return;
+  const eta = data.now?.eta_s;
+  target.hidden = eta == null;
+  target.textContent = eta == null ? "" :
+    eta < 60 ? "目安: あと 1 分足らず" : `目安: あと約 ${Math.round(eta / 60)} 分`;
+}
+
+function renderProgress() {
+  preserveView(progressView);
+  // style 属性のインライン指定は CSP で止まるため、描画後に割合を設定する。
+  for (const segment of app.querySelectorAll("[data-progress-seconds]")) {
+    segment.style.flexGrow = segment.dataset.progressSeconds;
+  }
+  updateProgressTiming();
+}
+
+function bookReadLabel(info) {
+  if (!info.has_shots) return "読み始める";
+  const next = info.bookmark?.next_label;
+  return next == null ? "続きを読む" : `続きを読む（p.${next} から）`;
+}
+
+function bookPreference(key, fallback, alternate) {
+  try {
+    if (localStorage.getItem(key) === alternate) return alternate;
+  } catch {
+    // 保存できない環境では初期値を使う。
+  }
+  return fallback;
+}
+
+function bookHeader({ info, entries, counts }) {
+  const badges = [["unread", "unread"], ["missing", "gap"], ["review", "review"], ["processing", "processing"]]
+    .filter(([key]) => counts[key] > 0).map(([key, state]) => {
+      const target = [...detailUi.entries].find(([, row]) => row.entry.type === key
+        || (row.entry.type === "page" && row.entry[key]));
+      return `<button type="button" class="book-badge state-${state}" data-action="book-jump"
+        data-index="${escape(key)}" data-target="${escape(target?.[0])}" ${target ? "" : "disabled"}>
+        ${bookMark(state)} ${states[state]} <b>${escape(counts[key])}</b></button>`;
+    }).join("");
+  const toggle = (label, key, options, current) => `<div class="book-toggle" role="group" aria-label="${label}">
+    ${options.map(([value, text]) => button(key, text, "", "", `data-index="${value}"
+      aria-pressed="${value === current}" ${key === "book-layout" && value === "spread" && bookNarrow.matches ? "disabled" : ""}`)).join("")}</div>`;
+  return `<div class="book-header-inner"><div class="book-heading">
+    ${link(hash("shelf"), "← 本棚", "book-back")}
+    <div class="book-identity"><h1>${escape(info.title)}</h1>${info.author ? `<p>${escape(info.author)}</p>` : ""}</div>
+    <div class="actions book-actions">${button("read", bookReadLabel(info), "primary", info.id)}
+      ${button("book-info", "本の情報", "", "", 'aria-haspopup="dialog"')}</div>
+    </div>${entries.length ? `<div class="book-tools">
+      <div class="book-badges">${badges}</div><div class="book-toggles">
+        ${toggle("ページの表示", "book-view", [["reproduction", "再現"], ["original", "元ページ"]], detailUi.view)}
+        ${toggle("ページの並べ方", "book-layout", [["spread", "見開き"], ["single", "1 ページ"]],
+          bookNarrow.matches ? "single" : detailUi.layout)}
+      </div></div>` : ""}</div>`;
+}
+
+function bookMap(map, entries, bookmark) {
+  const cells = map.bands.flatMap(band => band.cells);
+  const positions = new Map(cells.map((cell, index) => [cell.label, index]));
+  const pages = new Map();
+  const bands = new Map();
+  for (const [key, { entry }] of entries) {
+    if (entry.type === "page" && entry.label != null) {
+      const refs = pages.get(entry.label) ?? [];
+      refs.push([key, entry.page]);
+      pages.set(entry.label, refs);
+    } else if (["missing", "unread", "rest"].includes(entry.type)) {
+      const [first, last = first] = entry.label.slice(2).split(/[–〜]/);
+      for (let index = positions.get(first); index <= positions.get(last); index++) {
+        bands.set(cells[index].label, key);
+      }
     }
   }
-  const notes = [states[cell.state]];
-  if (cell.shots.length) notes.push(`撮影 ${cell.shots.join("、")}`);
-  if (cell.today && cell.state !== "today") notes.push(states.today);
-  if (cell.processing && cell.state !== "processing") notes.push(states.processing);
-  if (cell.inferred) notes.push("前後のページから推定");
-  if (cell.duplicate) notes.push("同じ番号を複数撮影");
-  const check = cell.review_pages?.length
-    ? link(hash("review", data.id, null, cell.review_pages[0]), "確認する", "button plain") : "";
-  const fill = cell.state === "gap" && cell.after_shot
-    ? button("fill", "撮り足す", "plain", data.id,
-      `data-after="${escape(cell.after_shot)}" data-before="${escape(cell.before_shot ?? "")}"`) : "";
-  document.querySelector(".page-detail").innerHTML =
-    `<strong>${pageLabel(cell.label)}${cell.inferred ? ' <span class="estimate-label">推定</span>' : ""}</strong><span>${escape(notes.join(" · "))}</span>${check}${fill}`;
-  if (focus) target.focus();
+  const legend = [...Object.entries(states), ["bookmark", "栞"]].map(([state, label]) =>
+    `<span>${bookMark(state)} ${label}</span>`).join("");
+  return `<h2>ページの地図 ${map.total_pages ? `<small>全 ${escape(map.total_pages)} ページ</small>` : ""}</h2>
+    <div class="book-legend" aria-label="凡例">${legend}<span>点線は推定</span></div>
+    ${map.bands.map(band => {
+      let first = true;
+      const buttons = band.cells.map(cell => {
+        const refs = pages.get(cell.label);
+        const preferred = cell.current ? bookmark?.page : cell.review_pages[0];
+        const target = refs?.find(([, page]) => page === preferred)?.[0] ?? refs?.[0][0] ?? bands.get(cell.label);
+        const tab = target && first;
+        if (tab) first = false;
+        const label = `p.${cell.label} ${states[cell.state]}${cell.inferred ? "（推定）" : ""}${cell.duplicate ? "（重複）" : ""}${cell.current ? "・栞" : ""}`;
+        return `<button type="button" class="book-cell state-${escape(cell.state)}${cell.inferred ? " estimated" : ""}"
+          data-action="book-jump" data-index="map-${escape(cell.label)}" data-target="${escape(target)}"
+          aria-label="${escape(label)}" title="${escape(label)}" tabindex="${tab ? 0 : -1}" ${target ? "" : "disabled"}>
+          ${bookMark(cell.current ? "bookmark" : cell.state)}</button>`;
+      }).join("");
+      return `<section class="book-map-band"><h3>${escape(band.title)}</h3>
+        <div class="book-map-cells" role="group" aria-label="${escape(band.title)}">${buttons}</div></section>`;
+    }).join("")}
+    ${map.unnumbered ? `<p>番号のないページ ${escape(map.unnumbered)}</p>` : ""}`;
 }
+
+const bookFocus = 'button, a, input, select, summary, [tabindex="-1"]';
+function bookControlKey(element) {
+  return [element.tagName, element.dataset.action, element.dataset.index, element.name, element.getAttribute("href")].join("|");
+}
+
+function bookMarkup(element, markup) {
+  if (element.bookMarkup === markup) return;
+  const focused = element.contains(document.activeElement) ? document.activeElement : null;
+  element.innerHTML = markup;
+  element.bookMarkup = markup;
+  if (focused) {
+    const replacement = [...element.querySelectorAll(bookFocus)].find(control =>
+      !control.disabled && bookControlKey(control) === bookControlKey(focused));
+    if (replacement?.classList.contains("book-cell")) {
+      for (const cell of replacement.parentElement.children) cell.tabIndex = cell === replacement ? 0 : -1;
+    }
+    (replacement ?? element.closest("[tabindex]") ?? element.querySelector(bookFocus))?.focus({ preventScroll: true });
+  }
+}
+
+function bookBand(entry, info) {
+  if (entry.type === "bookmark") {
+    return `${bookMark("bookmark")} <span>ここまで読みました${entry.date ? `（${dateLabel(entry.date, true)}）` : ""}</span>
+      ${button("read", "続きを読む", "", info.id)}`;
+  }
+  const gap = entry.type === "missing";
+  const label = `${entry.label} ${gap ? "が抜けているようです" : "は未読"}（${entry.count} ページ）`;
+  return `${bookMark(gap ? "gap" : "unread")} <p>${escape(label)}${entry.cause === "double_turn" ? "。2 枚同時にめくった可能性があります。" : ""}</p>
+    ${gap && entry.after_shot ? button("fill", "撮り足す", "plain", info.id,
+    `data-after="${escape(entry.after_shot)}" data-before="${escape(entry.before_shot)}"`) : ""}`;
+}
+
+function fitBookFrame(paper) {
+  const image = paper.querySelector("img[data-corrected]");
+  const frameElement = paper.querySelector("iframe");
+  if (!frameElement) return;
+  if (!image?.naturalWidth) {
+    frameElement.removeAttribute("style");
+    return;
+  }
+  // 確認の画面と同じく、再現の用紙寸法を補正画像の画素数から求める。
+  const width = image.naturalWidth / 11.7 * 96 / 25.4;
+  const height = image.naturalHeight / 11.7 * 96 / 25.4;
+  const scale = Math.min(paper.clientWidth / width, paper.clientHeight / height);
+  frameElement.style.cssText = `width:${width}px;height:${height}px;transform:scale(${scale});
+    left:${(paper.clientWidth - width * scale) / 2}px;top:${(paper.clientHeight - height * scale) / 2}px`;
+}
+
+function bookMedia(row) {
+  const { entry, node } = row;
+  const paper = node.querySelector(".book-paper");
+  const original = entry.html && (row.view ?? detailUi.view) === "original" && (entry.image || entry.raw);
+  paper.dataset.mode = entry.html ? (original ? "original" : "reproduction") : "processing";
+  if (!row.near) return;
+  const label = bookPageLabel(entry);
+  const source = entry.image ?? entry.raw;
+  let image = paper.querySelector("img");
+  if (image?.getAttribute("src") !== (source || undefined)) {
+    image?.remove();
+    if (source) {
+      image = document.createElement("img");
+      image.toggleAttribute("data-corrected", Boolean(entry.image));
+      image.addEventListener("load", () => fitBookFrame(paper));
+      image.src = source;
+      paper.prepend(image);
+    }
+  }
+  if (source) {
+    image.alt = `元ページ ${label}`;
+    image.hidden = paper.dataset.mode === "reproduction";
+  }
+  let frameElement = paper.querySelector("iframe");
+  if (frameElement && frameElement.getAttribute("src") !== entry.html) {
+    frameElement.remove();
+    frameElement = null;
+  }
+  if (paper.dataset.mode === "reproduction" && !frameElement) {
+    frameElement = document.createElement("iframe");
+    frameElement.setAttribute("sandbox", "allow-scripts");
+    frameElement.src = entry.html;
+    paper.prepend(frameElement);
+  }
+  if (frameElement) {
+    frameElement.title = `再現 ${label}`;
+    frameElement.hidden = Boolean(original);
+    fitBookFrame(paper);
+  }
+}
+
+function drawBookPage(row, info) {
+  const { entry, node } = row;
+  const label = bookPageLabel(entry);
+  node.setAttribute("aria-label", label + (entry.inferred ? "（推定）" : ""));
+  bookMedia(row);
+  const original = node.querySelector(".book-paper").dataset.mode === "original";
+  const toggle = original ? "再現" : "元ページ";
+  bookMarkup(node.querySelector(".book-page-controls"), `
+    ${entry.review ? `<div class="book-review-note"><span class="book-badge state-review">${bookMark("review")} 確認が必要</span>
+      ${link(hash("review", info.id, null, entry.page), "確認する", "button book-page-button")}</div>` : ""}
+    ${!entry.html ? `<div class="book-processing-note"><p>${bookMark("processing")} 再現を作っています</p>
+      ${link(progressLink(info), "処理の進み具合")}</div>`
+      : entry.image || entry.raw ? button("book-page-view", toggle, "book-page-view book-page-button",
+        "", `aria-label="${escape(label + " の" + toggle + "に切り替える")}"`) : ""}`);
+  bookMarkup(node.querySelector("footer"), `<span${entry.inferred ? ' class="estimated-number"' : ""}>${escape(label)}</span>
+    ${entry.inferred ? '<span class="estimate-label">推定</span>' : ""}`);
+}
+
+function drawBookEntries(flow, entries, info) {
+  const old = detailUi.entries;
+  const next = new Map();
+  const occurrences = new Map();
+  let previousPage = "";
+  for (const entry of entries) {
+    if (entry.type === "page") previousPage = entry.page;
+    const base = entry.type === "page" ? entry.page : `${entry.type}:${previousPage}`;
+    const occurrence = occurrences.get(base) ?? 0;
+    occurrences.set(base, occurrence + 1);
+    const key = occurrence ? `${base}:${occurrence}` : base;
+    let row = old.get(key);
+    if (!row) {
+      const page = entry.type === "page";
+      const node = document.createElement(page ? "article" : "div");
+      node.dataset.entry = key;
+      node.tabIndex = -1;
+      node.className = page ? "book-page" : `book-band state-${{ missing: "gap", bookmark: "bookmark" }[entry.type] ?? "unread"}`;
+      if (page) node.innerHTML = '<div class="book-paper"><div class="book-page-controls"></div></div><footer class="book-page-number"></footer>';
+      row = { node };
+      if (page) detailUi.observer.observe(node.querySelector(".book-paper"));
+    }
+    if (JSON.stringify(row.entry) !== JSON.stringify(entry)) {
+      row.entry = entry;
+      if (entry.type === "page") drawBookPage(row, info);
+      else bookMarkup(row.node, bookBand(entry, info));
+    }
+    next.set(key, row);
+  }
+  for (const [key, { node }] of old) {
+    if (next.has(key)) continue;
+    const paper = node.querySelector(".book-paper");
+    if (paper) {
+      detailUi.observer.unobserve(paper);
+      detailUi.resize.unobserve(paper);
+    }
+    node.remove();
+  }
+  let cursor = flow.firstElementChild;
+  for (const { node } of next.values()) {
+    if (node === cursor) cursor = cursor.nextElementSibling;
+    else if (node.parentNode === flow && flow.moveBefore) flow.moveBefore(node, cursor);
+    else flow.insertBefore(node, cursor);
+  }
+  detailUi.entries = next;
+}
+
+function drawBookInfo() {
+  const body = app.querySelector(".book-info-body");
+  const scroll = body.scrollTop;
+  bookMarkup(body, bookInfo(data.info));
+  body.scrollTop = scroll;
+}
+
+function mountBook() {
+  app.innerHTML = `<main class="book-scene">
+    <header class="book-header"></header><div class="book-workspace">
+      <aside class="book-sidebar"><details class="book-map" ${bookNarrow.matches ? "" : "open"}>
+        <summary>ページの地図</summary><div class="book-map-body"></div></details></aside>
+      <section class="book-reader" aria-label="本の中身" tabindex="0">
+        <div class="book-empty"></div><div class="book-flow"></div></section>
+    </div>
+    <dialog class="book-info-drawer" aria-labelledby="book-info-title">
+      <div class="book-info-panel"><header class="book-info-heading"><h2 id="book-info-title">本の情報</h2>
+        ${button("cancel", "閉じる", "", "", "autofocus")}</header>
+        <div class="book-info-body"></div></div>
+    </dialog><div class="book-delete"></div></main>`;
+  const ui = detailUi;
+  const reader = app.querySelector(".book-reader");
+  const drawer = app.querySelector(".book-info-drawer");
+  drawer.addEventListener("close", () => {
+    if (drawer.isConnected) app.querySelector('[data-action="book-info"]').focus({ preventScroll: true });
+  });
+  drawer.addEventListener("click", event => {
+    if (event.target === drawer || event.target.closest('a[href^="#scene=progress"]')) drawer.close();
+  });
+  ui.resize = new ResizeObserver(changes => {
+    for (const { target } of changes) fitBookFrame(target);
+  });
+  ui.observer = new IntersectionObserver(changes => {
+    for (const change of changes) {
+      if (!change.isIntersecting || detailUi !== ui) continue;
+      const row = ui.entries.get(change.target.closest(".book-page").dataset.entry);
+      if (!row || row.node.querySelector(".book-paper") !== change.target) continue;
+      row.near = true;
+      bookMedia(row);
+      ui.resize.observe(change.target);
+      ui.observer.unobserve(change.target);
+    }
+  }, { root: reader, rootMargin: "240px 0px" });
+}
+
+function drawBookHeader() {
+  app.querySelector(".book-reader").dataset.layout = bookNarrow.matches ? "single" : detailUi.layout;
+  bookMarkup(app.querySelector(".book-header"), bookHeader(data));
+}
+
+function updateBook(result) {
+  if (!detailUi.observer) mountBook();
+  const { info, entries, map } = result;
+  const reader = app.querySelector(".book-reader");
+  const flow = reader.querySelector(".book-flow");
+  const sidebar = app.querySelector(".book-sidebar");
+  const scroll = reader.scrollTop;
+  const top = reader.getBoundingClientRect().top;
+  const visible = scroll > 0 && [...flow.children].find(node => node.getBoundingClientRect().bottom > top);
+  const offset = visible ? visible.getBoundingClientRect().top - top : 0;
+  const mapScroll = sidebar.scrollTop;
+  const mapBody = sidebar.querySelector(".book-map-body");
+  const narrowMapScroll = mapBody.scrollTop;
+  const empty = app.querySelector(".book-empty");
+  empty.hidden = Boolean(entries.length);
+  sidebar.hidden = !entries.length;
+  reader.parentElement.classList.toggle("empty-workspace", !entries.length);
+  if (!entries.length) {
+    bookMarkup(empty, `${coverBox(info, info.cover && `${info.cover}&size=480`, "big", `${info.title}の表紙`)}
+      <div><p>${info.has_shots ? "まだページを取り込んでいません" : "まだページを撮っていません"}</p>
+      ${button("read", bookReadLabel(info), "primary", info.id)}</div>`);
+  }
+  drawBookEntries(flow, entries, info);
+  drawBookHeader();
+  bookMarkup(mapBody, entries.length ? bookMap(map, detailUi.entries, info.bookmark) : "");
+  if (!detailUi.editing && !detailUi.renaming) drawBookInfo();
+  if (!app.querySelector("#delete-book[open]")) bookMarkup(app.querySelector(".book-delete"), deleteDialog(info));
+  if (visible?.isConnected) reader.scrollTop += visible.getBoundingClientRect().top - reader.getBoundingClientRect().top - offset;
+  else reader.scrollTop = scroll;
+  sidebar.scrollTop = mapScroll;
+  mapBody.scrollTop = narrowMapScroll;
+}
+
+function jumpInBook(key) {
+  const node = detailUi.entries.get(key)?.node;
+  if (!node) return;
+  if (bookNarrow.matches) app.querySelector(".book-map").open = false;
+  node.focus({ preventScroll: true });
+  node.scrollIntoView({ behavior: reducedMotion.matches ? "instant" : "smooth", block: "start" });
+}
+
+function setBookPreference(key, value) {
+  detailUi[key] = value;
+  try {
+    localStorage.setItem(`book-${key}`, value);
+  } catch {
+    // この画面では選んだ値を使う。
+  }
+  if (key === "view") {
+    for (const row of detailUi.entries.values()) {
+      if (row.entry.type !== "page") continue;
+      row.view = null;
+      drawBookPage(row, data.info);
+    }
+  }
+  drawBookHeader();
+}
+
+bookNarrow.addEventListener("change", () => {
+  if (scene?.name !== "detail" || !data) return;
+  app.querySelector(".book-map").open = !bookNarrow.matches;
+  drawBookHeader();
+});
 
 const reasonNames = {
   blur: "ぼけ", fallback: "再現できず画像のページ", not_rebuilt: "再現がない", stale: "再現が古い",
@@ -580,7 +1149,7 @@ function reviewSummary() {
   return frame(`<section class="review review-summary">
     ${heading("確認", escape(data.title))}
     <p class="review-result" role="status">${escape(text)}</p>
-    <div class="actions">${link(hash("shelf"), "本棚へ", "button primary")}${link(hash("book", data.book), "1 冊の全体", "button plain")}</div>
+    <div class="actions">${link(hash("shelf"), "本棚へ", "button primary")}${link(hash("detail", data.book), "本の中身", "button plain")}</div>
   </section>`);
 }
 
@@ -1327,7 +1896,7 @@ function registerDone(r) {
       <div class="fields-wrap"><dl class="fields">${rows.join("")}</dl>
         <p class="form-error" role="status">${escape(r.error)}</p></div>
     </div>
-    <div class="actions">${button("read", "読み始める", "primary big-button", id)}${link(hash("detail", id), "本の詳細", "button")}${link(hash("shelf"), "本棚に戻る", "button")}</div>
+    <div class="actions">${button("read", "読み始める", "primary big-button", id)}${link(hash("detail", id), "本の中身", "button")}${link(hash("shelf"), "本棚に戻る", "button")}</div>
   </section>`;
 }
 
@@ -1459,10 +2028,11 @@ const safeReturn = value => typeof value === "string" && RETURN_SCENE.test(value
 function parseScene(params) {
   const name = params.get("scene");
   const found = {
-    name: ["reading", "close", "book", "review", "capture", "detail", "register"].includes(name) ? name : "shelf",
+    name: ["reading", "close", "book", "review", "capture", "detail", "register", "progress"].includes(name) ? name : "shelf",
     book: params.get("book"), session: params.get("session"), page: params.get("page"),
   };
-  if (found.name === "detail" && !found.book) return { ...found, name: "shelf" };
+  if (found.name === "book") found.name = "detail";
+  if (["detail", "progress"].includes(found.name) && !found.book) return { ...found, name: "shelf" };
   if (found.name !== "capture") return found;
   const kind = params.get("kind");
   const shot = params.get("shot");
@@ -1683,10 +2253,12 @@ function leaveCapture() {
 }
 
 function preserveView(render) {
-  const scroller = document.querySelector(".ledger-map, .close-rows");
-  const scroll = scroller?.scrollTop ?? 0;
+  const scrollSelector = ".close-rows, .progress-table-scroll";
+  const scroller = app.querySelector(scrollSelector);
+  const top = scroller?.scrollTop ?? 0;
+  const left = scroller?.scrollLeft ?? 0;
   const pageY = window.scrollY;
-  const focusable = 'button, a, .pdf-paper select';
+  const focusable = "button, a, .pdf-paper select, .progress-table-scroll";
   const focused = app.contains(document.activeElement) && document.activeElement.matches(focusable)
     ? document.activeElement : null;
   const signature = element => [element.dataset.action, element.dataset.book, element.dataset.index,
@@ -1694,17 +2266,39 @@ function preserveView(render) {
   const focus = focused ? signature(focused) : null;
   const confirming = quitTimer && scene.name === "shelf";
   app.innerHTML = render(data);
-  const updated = document.querySelector(".ledger-map, .close-rows");
-  if (updated) updated.scrollTop = scroll;
+  const updated = app.querySelector(scrollSelector);
+  if (updated) {
+    updated.scrollTop = top;
+    updated.scrollLeft = left;
+  }
   window.scrollTo(0, pageY);
   if (confirming) setQuitPrompt();
-  if (focus) [...app.querySelectorAll(focusable)].find(element => signature(element) === focus)?.focus({ preventScroll: true });
+  if (focus) {
+    const target = [...app.querySelectorAll(focusable)].find(element => !element.disabled && signature(element) === focus);
+    const fallback = scene.name === "progress" ? app.querySelector('.progress-chip[aria-pressed="true"]') : null;
+    (target ?? fallback)?.focus({ preventScroll: true });
+  }
 }
 
 function updatePage(result) {
-  if (document.querySelector("dialog[open]")) return;
-  const key = JSON.stringify(result);
-  if (key === dataKey) return;
+  if (scene.name !== "detail" && document.querySelector("dialog[open]")) return;
+  const isProgress = scene.name === "progress";
+  if (isProgress) {
+    progressUi.receivedAt = performance.now();
+    clearInterval(progressTicker);
+    if (result.now?.step_elapsed_s != null) progressTicker = setInterval(updateProgressClock, 1000);
+  }
+  const key = JSON.stringify(isProgress && result.now ? {
+    ...result,
+    now: { ...result.now, elapsed_s: undefined, step_elapsed_s: undefined, eta_s: undefined },
+  } : result);
+  if (key === dataKey) {
+    if (isProgress) {
+      data = result;
+      updateProgressTiming();
+    }
+    return;
+  }
   data = result;
   dataKey = key;
   if (scene.name === "shelf") {
@@ -1715,23 +2309,17 @@ function updatePage(result) {
       document.querySelector("#new-book")?.showModal();
     }
   }
-  if (scene.name === "detail" && !detailUi.editing) preserveView(detailView);
+  if (scene.name === "detail") updateBook(result);
   if (scene.name === "close") preserveView(closeView);
   if (scene.name === "review") updateReview(result);
-  if (scene.name === "book") {
-    const cells = data.bands.flatMap(band => band.cells);
-    if (selected === null || !cells[selected]) {
-      selected = Math.max(0, cells.findIndex(cell => cell.current));
-    }
-    preserveView(mapView);
-    selectPage(selected);
-  }
+  if (scene.name === "progress") renderProgress();
   clearMessage();
 }
 
 function pagePath({ name, book, session }) {
   if (name === "shelf") return "/api/shelf";
-  if (name === "detail") return `/api/book/info?${query({ book: book || "" })}`;
+  if (name === "detail") return `/api/book/pages?${query({ book: book || "" })}`;
+  if (name === "progress") return `/api/book/progress?${query({ book })}`;
   return `/api/${name}?${query({ book: book || "", ...(session ? { session } : {}) })}`;
 }
 
@@ -1752,6 +2340,8 @@ function schedule(delay = 0) {
 async function poll() {
   const view = scene;
   const { name } = view;
+  const retryVersion = progressUi?.retryVersion;
+  const isCurrent = () => view === scene && !busy && retryVersion === progressUi?.retryVersion;
   try {
     if (name === "capture") {
       const info = await request("/api/reading");
@@ -1771,10 +2361,10 @@ async function poll() {
       if (view === scene && !busy) updateRegister(info);
     } else {
       const result = await request(pagePath(view));
-      if (view === scene && !busy) updatePage(result);
+      if (isCurrent()) updatePage(result);
     }
   } catch (error) {
-    if (view === scene && !busy) {
+    if (isCurrent()) {
       // 開こうとした本がない（消えた）ときは、本棚に戻って知らせる。
       if (name === "detail" && !data && error instanceof RequestError) {
         showToast(error.message);
@@ -1784,14 +2374,15 @@ async function poll() {
       }
     }
   } finally {
-    if (view === scene && !busy) schedule(["reading", "capture", "register"].includes(name) ? 500 : 5000);
+    if (isCurrent()) schedule(["reading", "capture", "register"].includes(name) ? 500 : name === "progress" ? 2000 : 5000);
   }
 }
 
 function enter(next, begin = false) {
+  detailUi?.observer?.disconnect();
+  detailUi?.resize?.disconnect();
   scene = next;
   currentKey = sceneKey(next);
-  selected = null;
   review = null;
   clearTimeout(noteTimer);
   clearTimeout(returnTimer);
@@ -1800,7 +2391,15 @@ function enter(next, begin = false) {
   if (next.name !== "reading") readingPanel = undefined;
   data = null;
   dataKey = "";
-  detailUi = { face: "front", editing: false };
+  clearInterval(progressTicker);
+  progressUi = next.name === "progress" ? {
+    filter: "open", selected: null, openHistory: new Set(), receivedAt: 0, retryVersion: 0,
+  } : null;
+  detailUi = next.name === "detail" ? {
+    face: "front", editing: false, renaming: false, entries: new Map(),
+    view: bookPreference("book-view", "reproduction", "original"),
+    layout: bookPreference("book-layout", "spread", "single"),
+  } : null;
   reg = next.name === "register" ? newReg() : null;
   if (next.name !== "shelf") openNewBookAfterShelf = false;
   clearMessage();
@@ -2000,30 +2599,37 @@ app.addEventListener("click", event => {
       break;
     case "face":
       detailUi.face = control.dataset.index === "back" ? "back" : "front";
-      {
-        // 書誌を直している最中は、入力欄の値を控えて、作り直したあとに戻す。
-        const typed = [...document.querySelectorAll('[data-form="edit"] [name]')].map(input => [input.name, input.value]);
-        preserveView(detailView);
-        for (const [name, value] of typed) {
-          const input = document.querySelector(`[data-form="edit"] [name="${name}"]`);
-          if (input) input.value = value;
-        }
-      }
+      bookMarkup(app.querySelector(".d-cover"), bookInfoCover(data.info));
+      app.querySelector(".book-info-body").bookMarkup = null;
       break;
     case "edit":
       detailUi.editing = true;
-      preserveView(detailView);
+      detailUi.renaming = false;
+      drawBookInfo();
       document.querySelector('[data-form="edit"] input')?.focus();
       break;
     case "cancel-edit":
       detailUi.editing = false;
-      preserveView(detailView);
+      drawBookInfo();
+      app.querySelector('[data-action="edit"]')?.focus();
+      break;
+    case "edit-book-id":
+      detailUi.renaming = !detailUi.renaming;
+      detailUi.editing = false;
+      drawBookInfo();
+      app.querySelector(detailUi.renaming ? '[name="new_id"]' : '[data-action="edit-book-id"]')?.focus();
       break;
     case "ask-delete": {
-      const dialog = document.querySelector("#delete-book");
-      dialog.querySelector("form").reset();
+      bookMarkup(app.querySelector(".book-delete"), deleteDialog(data.info));
+      const current = document.querySelector("#delete-book");
+      current.querySelector("form").reset();
       updateDeleteDialog();
-      dialog.showModal();
+      current.addEventListener("close", () => {
+        if (current.isConnected && app.querySelector(".book-info-drawer[open]")) {
+          app.querySelector('[data-action="ask-delete"]')?.focus({ preventScroll: true });
+        }
+      }, { once: true });
+      current.showModal();
       break;
     }
     case "batch":
@@ -2033,7 +2639,7 @@ app.addEventListener("click", event => {
       control.closest("dialog").close();
       break;
     case "read": {
-      const item = data?.books?.find(row => row.id === id) || data || reg?.book;
+      const item = data?.books?.find(row => row.id === id) || data?.info || data || reg?.book;
       action(() => startReading(id, "reading", item?.title));
       break;
     }
@@ -2064,8 +2670,56 @@ app.addEventListener("click", event => {
     case "enable-sound":
       initializeAudio();
       break;
-    case "page":
-      selectPage(Number(control.dataset.index));
+    case "book-info":
+      app.querySelector(".book-info-drawer").showModal();
+      break;
+    case "book-jump":
+      if (control.classList.contains("book-cell")) {
+        for (const cell of control.parentElement.children) cell.tabIndex = cell === control ? 0 : -1;
+      }
+      jumpInBook(control.dataset.target);
+      break;
+    case "book-view":
+      setBookPreference("view", control.dataset.index);
+      break;
+    case "book-layout":
+      setBookPreference("layout", control.dataset.index);
+      break;
+    case "book-page-view": {
+      const row = detailUi.entries.get(control.closest(".book-page").dataset.entry);
+      row.view = (row.view ?? detailUi.view) === "original" ? "reproduction" : "original";
+      drawBookPage(row, data.info);
+      break;
+    }
+    case "progress-filter":
+      progressUi.filter = control.dataset.index;
+      renderProgress();
+      break;
+    case "progress-spread": {
+      const shot = control.dataset.index;
+      progressUi.selected = progressUi.selected === shot ? null : shot;
+      renderProgress();
+      break;
+    }
+    case "progress-close-spread": {
+      const shot = progressUi.selected;
+      progressUi.selected = null;
+      renderProgress();
+      app.querySelector(`[data-action="progress-spread"][data-index="${CSS.escape(shot)}"]`)?.focus({ preventScroll: true });
+      break;
+    }
+    case "progress-history": {
+      const key = control.dataset.index;
+      if (!progressUi.openHistory.delete(key)) progressUi.openHistory.add(key);
+      renderProgress();
+      break;
+    }
+    case "progress-retry":
+      if (data.can_retry) action(async () => {
+        // やり直し前に始まった読み直しの応答は捨てる。
+        progressUi.retryVersion++;
+        await request("/api/book/progress/retry", { book: id });
+      });
       break;
     case "fill":
       captureIntent = true;
@@ -2107,13 +2761,17 @@ app.addEventListener("click", event => {
 });
 
 app.addEventListener("keydown", event => {
-  const page = event.target.closest(".map-cell");
+  const page = event.target.closest(".book-cell");
   if (!page) return;
-  const across = matchMedia("(max-width: 640px)").matches ? 15 : 30;
-  const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -across, ArrowDown: across }[event.key];
+  const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -12, ArrowDown: 12 }[event.key];
   if (delta === undefined) return;
   event.preventDefault();
-  selectPage(Number(page.dataset.index) + delta, true);
+  const cells = [...page.parentElement.children];
+  let next = cells.indexOf(page) + delta;
+  while (cells[next]?.disabled) next += delta;
+  if (!cells[next]) return;
+  cells.forEach((cell, index) => { cell.tabIndex = index === next ? 0 : -1; });
+  cells[next].focus();
 });
 
 document.addEventListener("keydown", event => {
@@ -2136,7 +2794,7 @@ app.addEventListener("change", event => {
   if (event.target.closest("#delete-book")) updateDeleteDialog();
   if (event.target.matches(".pdf-paper select")) {
     const select = event.target;
-    const item = data;
+    const item = data.info;
     const paper = select.value;
     if (busy || quitting) {
       select.value = item.paper;
@@ -2205,17 +2863,26 @@ app.addEventListener("submit", event => {
       action(async () => {
         const total = values.get("total_pages");
         await request("/api/book/update", {
-          book: data.id, title: values.get("title"), author: values.get("author"),
+          book: data.info.id, title: values.get("title"), author: values.get("author"),
           publisher: values.get("publisher"), total_pages: total ? Number(total) : null,
         });
         detailUi.editing = false;
         await reloadPage();
+        app.querySelector('[data-action="edit"]')?.focus();
+      }, fail);
+      break;
+    case "rename-book":
+      action(async () => {
+        const { id } = await request("/api/book/rename", { book: data.info.id, new_id: values.get("new_id").trim() });
+        detailUi.renaming = false;
+        if (id === data.info.id) drawBookInfo();
+        else go("detail", id, null, true);
       }, fail);
       break;
     case "delete":
       action(async () => {
         const mode = values.get("how") === "permanent" ? "permanent" : "trash";
-        const { id, title } = data;
+        const { id, title } = data.info;
         const result = await request("/api/book/delete", {
           book: id, mode, ...(mode === "permanent" ? { confirm_title: values.get("confirm_title") ?? "" } : {}),
         });
@@ -2280,7 +2947,7 @@ app.addEventListener("input", event => {
   }
 });
 
-// --book で起動したときは、その本の詳細を最初に開く。
+// --book で起動したときは、その本の中身を最初に開く。
 async function openPreferred() {
   if (location.hash) return;
   try {

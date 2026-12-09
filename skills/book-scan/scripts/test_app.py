@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -612,6 +613,49 @@ def test_http(map_app, monkeypatch):
     assert json.loads(send("GET", "/api/status")[2])["phase"] == "shelf"
 
 
+def test_book_pages_http(map_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(map_app, 8767).send
+    path = tmp_path / "map"
+    (path / "raw").mkdir(exist_ok=True)
+    (path / "raw" / "0008.jpg").touch()
+    (path / "pages" / "0008.png").unlink()
+    (path / "pages" / "0009.png").unlink()
+    (path / "html" / "0009.html").unlink()
+
+    endpoint = "/api/book/pages"
+    status, _, body = send("GET", endpoint + "?book=map")
+    assert status == 200
+    result = json.loads(body)
+    assert result["info"] == json.loads(send("GET", "/api/book/info?book=map")[2])
+    old_map = json.loads(send("GET", "/api/book?book=map")[2])
+    old_map.pop("processing")
+    assert result["map"] == old_map
+    entries = result["entries"]
+    assert [(row["type"], row.get("page", row["label"])) for row in entries] == [
+        ("page", "0001"), ("page", "0002"), ("missing", "p.2–3"), ("page", "0003"),
+        ("unread", "p.5–7"), ("page", "0004"), ("page", "0005"), ("page", "0006"),
+        ("unread", "p.11–13"), ("page", "0007"), ("page", "0008"), ("page", "0009"),
+        ("bookmark", "14"), ("rest", "p.15〜32"),
+    ]
+    pages = {row["page"]: row for row in entries if row["type"] == "page"}
+    assert pages["0001"]["html"].startswith("/book/map/html/0001.html?")
+    assert pages["0001"]["image"].startswith("/book/map/pages/0001.png?")
+    assert "raw" not in pages["0001"] and not pages["0001"]["today"]
+    assert pages["0006"]["html"] is None and pages["0006"]["processing"]
+    assert pages["0007"]["review"] and pages["0007"]["processing"] and pages["0007"]["today"]
+    assert pages["0008"]["image"] is None and pages["0008"]["raw"].startswith("/book/map/raw/0008.jpg?")
+    assert pages["0009"]["html"] is pages["0009"]["image"] is pages["0009"]["raw"] is None
+    assert entries[2]["after_shot"] == "0002" and entries[2]["before_shot"] == "0003"
+    assert entries[-2]["next_label"] == "15" and entries[-2]["date"] == result["info"]["last_read"]
+    assert entries[-1]["count"] == 18
+    assert result["counts"] == {"unread": 6, "missing": 2, "review": 1, "processing": 3}
+    assert send("GET", endpoint + "?book=absent")[0] == 404
+    assert send("GET", endpoint + "?book=../map")[0] == 400
+    map_app.create({"title": "撮影前", "id": "empty", "total_pages": 42})
+    assert json.loads(send("GET", endpoint + "?book=empty")[2])["entries"] == []
+
+
 def test_cli_summary(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
     argv = ["--books-dir", str(tmp_path), "--no-browser"]
@@ -725,7 +769,9 @@ def test_processor_batches_and_dedupes(tmp_path, fake_process, monkeypatch):
     assert second[4:] == ["--pages", "0003,0002", "--no-export"]
     status = processor.status()
     assert status == {"running": False, "step": None, "batch": [], "queued": [], "done_batches": 2,
-                      "failed_batches": 0, "last_error": None}
+                      "failed_batches": 0, "last_error": None, "kind": None, "steps": [], "elapsed_s": None,
+                      "step_elapsed_s": None, "failed_shots": [], "failed_step": None, "failed_kind": None,
+                      "finalize_failed_step": None}
     assert warnings == [] and processor.close(5) == NOTHING_LEFT
 
 
@@ -5495,3 +5541,354 @@ def test_register_ndl_outage_does_not_send_images_to_haiku(register_app, monkeyp
     assert status["isbn"] == ISBN_FOR_TEST and status["source"] == "manual"
     done = library.register_confirm({"title": "手で入れた"})
     assert app.read_json(root / done["result"]["id"] / "book.json", {})["isbn"] == ISBN_FOR_TEST
+
+
+# ---- 処理の進み具合（/api/book/progress）----
+
+PROGRESS_BASE = 1_700_000_000  # Windows は 1970 年ごろの時刻をローカル時刻に直せないことがある
+
+
+def progress_book(tmp_path, fake=None, **options):
+    library = app.App(tmp_path, book="one", process_command=None if fake is None else fake.command, **options)
+    path = tmp_path / "one"
+    for shot, label in (("0001", "1"), ("0002", "2"), ("0003", "3"), ("0004", "4")):
+        add_page(path, shot, label, TODAY)
+    make_raw(path, "0001", "0002", "0003", "0004")
+    for shot in ("0001", "0002", "0003", "0004"):
+        os.utime(path / "raw" / f"{shot}.jpg", (PROGRESS_BASE + 100, PROGRESS_BASE + 100))
+    return library, path
+
+
+def put(path, kind, name, when, ext="png"):
+    folder = path / kind
+    folder.mkdir(exist_ok=True)
+    file = folder / f"{name}.{ext}"
+    file.write_text("x", encoding="utf-8")
+    os.utime(file, (PROGRESS_BASE + when, PROGRESS_BASE + when))
+
+
+def stages_of(info, shot):
+    (spread,) = [row for row in info["spreads"] if row["shot"] == shot]
+    return spread["pages"][0]["stages"]
+
+
+def test_shelf_json_stays_stable_during_progress(tmp_path, fake_process, monkeypatch):
+    library, _ = progress_book(tmp_path, fake_process)
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    processor = library.processor("one")
+    try:
+        processor.enqueue(["0001"])
+        wait_until(lambda: bool(fake_process.calls()))
+        status, _, first = send("GET", "/api/shelf")
+        assert status == 200
+        before = library.book_progress("one")["now"]
+        with processor.changed:
+            processor.started_at -= 5
+            processor.step_started -= 5
+        after = library.book_progress("one")["now"]
+        assert after["elapsed_s"] > before["elapsed_s"]
+        assert after["step_elapsed_s"] > before["step_elapsed_s"]
+        status, _, second = send("GET", "/api/shelf")
+        assert status == 200 and second == first
+        processing = json.loads(second)["books"][0]["processing"]
+        assert processing["running"]
+        assert "elapsed_s" not in processing and "step_elapsed_s" not in processing
+    finally:
+        fake_process.gate.touch()
+        processor.close(5)
+
+
+def test_progress_page_states_follow_files(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    # 0001: 補正から再現まで済み。refine の記録と確認一覧もある。
+    put(path, "pages", "0001", 200)
+    put(path, "layout", "0001", 210, "json")
+    put(path, "html", "0001", 220, "html")
+    put(path, "html", "0001.refine", 219, "json")
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": datetime.fromtimestamp(PROGRESS_BASE + 200, timezone.utc).isoformat()}}) \
+        if (path / "logs").mkdir(exist_ok=True) is None else None
+    # 0002: 補正だけ済み。
+    put(path, "pages", "0002", 200)
+    # 0003: 撮り直し後で、補正の出力が raw より古い。
+    put(path, "pages", "0003", 50)
+    put(path, "layout", "0003", 210, "json")
+    # 0004: layout が png より古い。
+    put(path, "pages", "0004", 200)
+    put(path, "layout", "0004", 150, "json")
+    info = library.book_progress("one")
+    assert stages_of(info, "0001") == {"correct": "done", "ocr": "done", "rebuild": "done", "refine": "done",
+                                       "issues": "done"}
+    assert stages_of(info, "0002") == {"correct": "done", "ocr": "waiting", "rebuild": "waiting",
+                                       "refine": "waiting", "issues": "waiting"}
+    third = stages_of(info, "0003")
+    assert third["correct"] == "stale" and third["ocr"] == "stale" and third["rebuild"] == "waiting"
+    assert stages_of(info, "0004")["ocr"] == "stale"
+    assert info["counts"] == {"correct": 3, "ocr": 1, "rebuild": 1, "refine": 1, "issues": 1}
+    assert info["total_pages"] == 4 and info["state"] == "off" and info["no_process"] is True
+    first = info["spreads"][0]
+    assert first["label"] == "p.1" and first["pages"][0]["updated"]["correct"] is not None
+    assert first["pages"][0]["updated"]["issues"] is not None
+    assert info["spreads"][1]["pages"][0]["updated"]["ocr"] is None
+    assert [stage["key"] for stage in info["stages"]] == ["correct", "ocr", "rebuild", "refine", "issues"]
+
+
+def test_progress_issues_do_not_hide_old_refine_sidecar(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    put(path, "pages", "0001", 200)
+    put(path, "layout", "0001", 210, "json")
+    put(path, "html", "0001", 240, "html")
+    (path / "logs").mkdir(exist_ok=True)
+    checked = datetime.fromtimestamp(PROGRESS_BASE + 250, timezone.utc).isoformat()
+    app.write_json(path / "logs" / "app_issues.json", {"shots": {"0001": checked}})
+    assert stages_of(library.book_progress("one"), "0001")["refine"] == "done"
+
+    put(path, "html", "0001.refine", 220, "json")
+    stages = stages_of(library.book_progress("one"), "0001")
+    assert stages["rebuild"] == "done" and stages["refine"] == "stale"
+
+
+def test_progress_includes_raw_only_shots_and_skips_excluded(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    make_raw(path, "0005")
+    (path / app.EXCLUDED_DIR / "0009").mkdir(parents=True)
+    make_raw(path / app.EXCLUDED_DIR / "0009", "0009")
+    info = library.book_progress("one")
+    assert [row["shot"] for row in info["spreads"]] == ["0001", "0002", "0003", "0004", "0005"]
+    assert info["total_pages"] == 4
+    assert info["spreads"][-1]["pages"][0]["stages"]["correct"] == "waiting"
+
+
+def test_progress_running_failed_and_recovery(tmp_path, fake_process, monkeypatch):
+    library, path = progress_book(tmp_path, fake_process)
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    processor = library.processor("one")
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    info = library.book_progress("one")
+    now = info["now"]
+    assert info["state"] == "running" and now["kind"] == "batch" and now["shots"] == ["0001", "0002"]
+    assert now["step"] == "correct" and "export" not in now["steps"] and now["steps"][0] == "correct"
+    assert now["elapsed_s"] is not None and now["step_elapsed_s"] is not None and now["eta_s"] is None
+    assert stages_of(info, "0001")["correct"] == "running" and stages_of(info, "0003")["correct"] == "waiting"
+    assert stages_of(info, "0002")["ocr"] == "waiting"
+    fake_process.gate.touch()
+    wait_idle(processor, done=1)
+    # 失敗: 止まった工程が failed、状態は failed。
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    processor.enqueue(["0003", "0004"])
+    wait_idle(processor, failed=1)
+    info = library.book_progress("one")
+    assert info["state"] == "failed" and info["now"] is None
+    assert info["error"]["step"] == "rebuild" and info["error"]["shots"] == ["0003", "0004"]
+    assert "rebuild で止まりました" in info["error"]["message"]
+    assert stages_of(info, "0003")["rebuild"] == "failed" and stages_of(info, "0001")["rebuild"] == "waiting"
+    status = processor.status()
+    assert status["failed_shots"] == ["0003", "0004"] and status["failed_step"] == "rebuild"
+    # 一部の撮影が後のバッチで成功すると、その撮影だけ外れる。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.enqueue(["0003"])
+    wait_idle(processor, done=2)
+    assert processor.status()["failed_shots"] == ["0004"]
+    processor.enqueue(["0004"])
+    wait_idle(processor, done=3)
+    status = processor.status()
+    assert status["failed_shots"] == [] and status["failed_step"] is None
+    info = library.book_progress("one")
+    assert info["state"] == "done" and info["error"] is None
+    processor.close(5)
+
+
+def test_progress_ledger_batch_failure_marks_page_issues(tmp_path, fake_process, monkeypatch):
+    library, _ = progress_book(tmp_path, fake_process)
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor = library.processor("one")
+    try:
+        processor.enqueue(["0002"])
+        wait_idle(processor, failed=1)
+        info = library.book_progress("one")
+        assert info["error"]["step"] == "ledger"
+        assert stages_of(info, "0002")["issues"] == "failed"
+        assert stages_of(info, "0001")["issues"] == "waiting"
+    finally:
+        processor.close(5)
+
+
+def test_progress_running_takes_priority_while_retrying(tmp_path, fake_process, monkeypatch):
+    library, _ = progress_book(tmp_path, fake_process)
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    processor = library.processor("one")
+    try:
+        processor.enqueue(["0001"])
+        wait_idle(processor, failed=1)
+        assert library.book_progress("one")["state"] == "failed"
+
+        monkeypatch.setenv("FAKE_MODE", "ok")
+        monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+        library.progress_retry({"book": "one"})
+        wait_until(lambda: len(fake_process.calls()) >= 2)
+        info = library.book_progress("one")
+        assert info["state"] == "running" and "0001" in info["now"]["shots"]
+        assert info["error"]["shots"] == ["0001"]
+    finally:
+        fake_process.gate.touch()
+        processor.close(5)
+
+
+def test_progress_finalize_failure_and_state_order(tmp_path, fake_process, monkeypatch):
+    library, path = progress_book(tmp_path, fake_process)
+    (path / "pdf").mkdir()
+    (path / "pdf" / "book.pdf").write_bytes(b"%PDF")
+    info = library.book_progress("one")
+    assert info["state"] == "done" and info["finalize"]["state"] == "done"
+    assert info["finalize"]["pdf"] == "/book/one/pdf/book.pdf" and info["finalize"]["markdown"] is None
+    assert info["finalize"]["paper"] == "A4" and info["finalize"]["at"]
+    # 仕上げの待ち、前回の残りの順。
+    app.write_json(path / "logs" / "app_pending.json", {"finalize": True, "shots": ["0002"]}) \
+        if (path / "logs").mkdir(exist_ok=True) is None else None
+    info = library.book_progress("one")
+    assert info["state"] == "finalize_pending" and info["interrupted"] == ["0002"]
+    assert info["finalize"]["state"] == "pending"
+    app.write_json(path / "logs" / "app_pending.json", {"finalize": False, "shots": ["0002"]})
+    assert library.book_progress("one")["state"] == "waiting"
+    (path / "logs" / "app_pending.json").unlink()
+    # 仕上げの失敗: export で止まる。
+    monkeypatch.setenv("FAKE_MODE", "fail_late")
+    processor = library.processor("one")
+    processor.finalize()
+    wait_idle(processor, failed=1)
+    info = library.book_progress("one")
+    assert info["state"] == "failed" and info["finalize"]["state"] == "failed"
+    assert info["error"]["step"] == "ledger" and info["error"]["shots"] == []
+    # 仕上げが成功すると、仕上げの失敗が消える。
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    processor.finalize()
+    wait_idle(processor, done=1)
+    assert processor.status()["finalize_failed_step"] is None
+    assert library.book_progress("one")["state"] == "done"
+    processor.close(5)
+
+
+def process_line(time_text="2026-12-08T10:00:00+09:00", *, ok=True, argv=("--book", "one", "--pages=0001,0002", "--no-export"),
+                 steps=(("correct", 10), ("ocr", 20)), error=None, cost=0.01, pages=("0001", "0002")):
+    return json.dumps({"time": time_text, "argv": list(argv), "summary": {
+        "ok": ok, "stopped_at": None if ok else "rebuild", "error": error, "pages": list(pages), "cost_usd": cost,
+        "elapsed_s": sum(sec for _, sec in steps),
+        "steps": [{"step": name, "ok": True, "elapsed_s": sec} for name, sec in steps]}}, ensure_ascii=False)
+
+
+def test_progress_history_tail_skips_broken_lines_and_hides_paths(tmp_path):
+    library, path = progress_book(tmp_path, no_process=True)
+    (path / "logs").mkdir(exist_ok=True)
+    lines = [process_line(f"2026-12-08T10:{index:02d}:00+09:00") for index in range(14)]
+    lines.insert(5, "{broken")
+    lines.insert(9, json.dumps({"summary": 3}))
+    lines.insert(11, json.dumps({"time": "t", "summary": {"ok": "yes"}}))
+    lines.append(process_line("2026-12-08T11:00:00+09:00", ok=False, error="rebuild で止まりました: C:\\secret\\x.png を読めません"))
+    lines.append(process_line("2026-12-08T11:01:00+09:00", argv=("--book", "one"), pages=("0001", "0001L", "0002"),
+                              steps=(("correct", 1), ("export", 2))))
+    (path / "logs" / "process.jsonl").write_text("\n".join(lines) + "\n{partial", encoding="utf-8")
+    history = library.book_progress("one")["history"]
+    assert len(history) == 10
+    assert history[0]["time"] == "2026-12-08T11:01:00+09:00" and history[0]["kind"] == "finalize"
+    assert history[0]["spreads"] == 2 and history[0]["steps"][1] == {"step": "export", "ok": True, "elapsed_s": 2}
+    assert history[1]["ok"] is False and history[1]["stopped_at"] == "rebuild"
+    assert history[1]["error"] == "詳細は logs/process.jsonl を見てください"
+    assert history[2]["kind"] == "batch" and history[2]["spreads"] == 2 and history[2]["error"] is None
+    assert history[2]["cost_usd"] == 0.01 and history[2]["elapsed_s"] == 30
+    assert [row["time"][-14:-9] for row in history[2:]] == [f"10:{index:02d}" for index in range(13, 5, -1)]
+    assert app.read_process_history(path / "nowhere") == []
+    # 大きな行が続いても、末尾の窓を広げて 10 件に届く。
+    big = [process_line(f"2026-12-07T10:{index:02d}:00+09:00", pages=[f"{n:04d}" for n in range(3000)])
+           for index in range(12)]
+    (path / "logs" / "process.jsonl").write_text("\n".join(big) + "\n", encoding="utf-8")
+    assert len(app.read_process_history(path)) == 10
+
+
+def test_progress_eta_uses_history(tmp_path, fake_process, monkeypatch):
+    library, path = progress_book(tmp_path, fake_process)
+    processor = library.processor("one")
+    monkeypatch.setenv("FAKE_GATE", str(fake_process.gate))
+    processor.enqueue(["0001", "0002"])
+    wait_until(lambda: processor.status()["running"] and fake_process.calls())
+    assert library.book_progress("one")["now"]["eta_s"] is None
+    names = [("correct", 10), ("ocr", 20), ("rebuild", 30), ("refine", 10), ("ledger", 2), ("issues", 6)]
+    (path / "logs").mkdir(exist_ok=True)
+    (path / "logs" / "process.jsonl").write_text(process_line(steps=names) + "\n", encoding="utf-8")
+    now = library.book_progress("one")["now"]
+    # 2 撮影のバッチ。1 撮影あたりの秒数は合計 78/2、いまの工程（補正）は半分、残りの工程は 2 撮影分。
+    assert now["eta_s"] == round(5 * 2 / 2 + (20 + 30 + 10 + 2 + 6) / 2 * 2)
+    fake_process.gate.touch()
+    wait_idle(processor, done=1)
+    processor.close(5)
+
+
+def test_progress_retry_enqueues_remainder_and_refuses_when_nothing_to_do(tmp_path, fake_process, monkeypatch):
+    library, path = progress_book(tmp_path, fake_process)
+    # すべて済みなら 409 相当（Conflict）。
+    for shot in ("0001", "0002", "0003", "0004"):
+        put(path, "pages", shot, 200)
+        put(path, "html", shot, 300, "html")
+    info = library.book_progress("one")
+    assert info["can_retry"] is False and info["retry_reason"]
+    with pytest.raises(app.Conflict):
+        library.progress_retry({"book": "one"})
+    # html がない撮影と保留の撮影、仕上げの待ちが入る。
+    (path / "html" / "0003.html").unlink()
+    (path / "logs").mkdir(exist_ok=True)
+    app.write_json(path / "logs" / "app_pending.json", {"finalize": True, "shots": ["0004"]})
+    assert library.book_progress("one")["can_retry"] is True
+    result = library.progress_retry({"book": "one"})
+    assert result == {"book": "one", "shots": ["0003", "0004"], "finalize": True}
+    processor = library.processor("one")
+    wait_until(lambda: processor.status()["done_batches"] >= 2)
+    wait_idle(processor)
+    pages = {page for call in fake_process.calls() if "--pages" in call
+             for page in call[call.index("--pages") + 1].split(",")}
+    assert pages == {"0003", "0004"} and any("--pages" not in call for call in fake_process.calls())
+    processor.close(5)
+    # 撮り直し・撮り足しの最中・別のアプリの処理中は押せない。
+    library.active = SimpleNamespace(id="one", kind="retake")
+    assert library.book_progress("one")["retry_reason"] == "撮り直し・撮り足しの最中は処理できません"
+    library.active = None
+    monkeypatch.setattr(library, "_other_instance_processing", lambda id: True)
+    assert "別のアプリ" in library.book_progress("one")["retry_reason"]
+
+
+def test_progress_retry_enqueues_stale_shots_with_raw(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path)
+    for shot in ("0001", "0002", "0003", "0004"):
+        put(path, "pages", shot, 200)
+        put(path, "layout", shot, 210, "json")
+        put(path, "html", shot, 250, "html")
+    put(path, "raw", "0001", 300, "jpg")
+    put(path, "layout", "0002", 150, "json")
+    (path / "raw" / "0002.jpg").unlink()
+    enqueued = []
+    monkeypatch.setattr(library, "processor", lambda id: SimpleNamespace(enqueue=enqueued.extend))
+
+    info = library.book_progress("one")
+    assert info["can_retry"] is True and info["error"] is None and info["interrupted"] == []
+    assert stages_of(info, "0001")["correct"] == "stale"
+    assert stages_of(info, "0002")["ocr"] == "stale"
+    assert library.progress_retry({"book": "one"}) == {"book": "one", "shots": ["0001"], "finalize": False}
+    assert enqueued == ["0001"]
+
+
+def test_progress_no_process_and_http(tmp_path, monkeypatch):
+    library, path = progress_book(tmp_path, no_process=True)
+    monkeypatch.setattr(app, "ThreadingHTTPServer", MemoryServer)
+    send = app.make_server(library, 8767).send
+    token = re.search(rb'<meta name="scan-token" content="([^"]+)"', send("GET", "/")[2])[1].decode()
+    headers = {"X-Scan-Token": token, "Content-Type": "application/json"}
+    status, _, body = send("GET", "/api/book/progress?book=one")
+    data = json.loads(body)
+    assert status == 200 and data["state"] == "off" and data["can_retry"] is False and data["book"] == "one"
+    assert send("GET", "/api/book/progress?book=nothing")[0] == 404
+    assert send("GET", "/api/book/progress?book=../one")[0] == 400
+    assert send("GET", "/api/book/progress")[0] == 400
+    status, _, body = send("POST", "/api/book/progress/retry", headers=headers, body=json.dumps({"book": "one"}))
+    assert status == 409 and "裏の処理" in json.loads(body)["error"]
+    assert send("POST", "/api/book/progress/retry", headers={"Content-Type": "application/json"}, body="{}")[0] == 403
+    assert send("POST", "/api/book/progress/retry", headers=headers, body=json.dumps({"book": "nothing"}))[0] == 404
